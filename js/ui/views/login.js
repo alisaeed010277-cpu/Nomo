@@ -7,7 +7,7 @@
 import { el, clear, field, textInput, button, progressBar, inlineError } from '../components.js';
 import { t } from '../../i18n/ar.js';
 import * as api from '../../sync/api.js';
-import { validateBase, setApiBase, apiBase } from '../../config/backend.js';
+import { validateBase, setApiBase, apiBase, PROTOCOL_VERSION } from '../../config/backend.js';
 import { saveSession, getSession, readQuickUnlock, verifyQuickUnlock, derivePinHash } from '../../auth/session.js';
 import { toast } from '../toast.js';
 import { openBackupDatabase, saveSnapshot, buildBackupFile, downloadText, backupFileName } from '../../backup.js';
@@ -202,6 +202,7 @@ export function openSetupFlow({ db, store, engine, session, onDone }) {
         const exported = await exportBackupNow(db).catch(() => null);
         if (exported) toast(t('sync.backupDone', { file: exported }), { tone: 'success' });
         const response = await api.setup({
+          protocolVersion: PROTOCOL_VERSION,
           setupKey: state.setupKey.trim(),
           username: state.username.trim(),
           displayName: state.displayName.trim() || state.username.trim(),
@@ -382,6 +383,7 @@ export function openDeviceLogin({ db, store, engine, onDone, reason }) {
       submit.disabled = true;
       try {
         const response = await api.login({
+          protocolVersion: PROTOCOL_VERSION,
           username: state.username.trim(),
           pin: state.pin,
           deviceId: (await store.getMeta('deviceId', null)) || undefined,

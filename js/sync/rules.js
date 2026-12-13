@@ -17,6 +17,14 @@
 
 // ===== RULES-DATA BEGIN =====
 export const SYNC_LIMITS = {
+  // M3 protocol guard. The client sends PROTOCOL_VERSION on pull/push; the server
+  // returns minClientProtocol from /health and /me. A client below the minimum pauses
+  // sync (reads and local work continue) and shows 'يلزم تحديث التطبيق'.
+  // Bump minClientProtocol whenever a synced record changes shape in a way an old
+  // client could damage by writing. It ships as 2 so the deployed M2 apps keep
+  // syncing; raise it to 3 once every device runs M3.
+  minClientProtocol: 2,
+  protocolVersion: 3,
   maxChangesPerPush: 200,
   maxPushBytes: 1048576,
   maxPullLimit: 500,
@@ -64,6 +72,7 @@ export const STORE_RULES = {
       address: 'string',
       notes: 'text',
       creditLimit: 'money|null',
+      creditDays: 'int|null',
       isCustomer: 'bool',
       isSupplier: 'bool',
       linkGroupId: 'id|null',
@@ -110,6 +119,7 @@ export const STORE_RULES = {
       invoiceDiscount: 'invoiceDiscount',
       paidNow: 'money|null',
       paidAccountId: 'id|null',
+      paidMethod: 'string|null',
       notes: 'text',
       sourceDocumentId: 'id|null',
       status: 'string',
@@ -128,13 +138,15 @@ export const STORE_RULES = {
       direction: 'direction',
       amount: 'money',
       discount: 'money|null',
-      accountId: 'id',
+      // A cheque has no account until it is cleared, so accountId is optional for it.
+      accountId: 'id|null',
       method: 'string',
+      cheque: 'cheque|null',
       date: 'date',
       note: 'text',
       allocations: 'allocations',
     },
-    required: ['partyId', 'direction', 'amount', 'accountId', 'date'],
+    required: ['partyId', 'direction', 'amount', 'date'],
   },
   accounts: {
     scope: 'division',
@@ -224,6 +236,11 @@ export const STORE_RULES = {
       negativeStockAllowed: 'bool',
       chicksDefaultTracksStock: 'bool',
       nearExpiryThresholds: 'intArray',
+      creditDaysCustomer: 'int|null',
+      creditDaysSupplier: 'int|null',
+      chequeBalanceAt: 'string',
+      medsExpiryRequired: 'bool',
+      showInvoiceBalances: 'bool',
       categories: 'json',
       divisionNames: 'json',
     },
@@ -246,7 +263,7 @@ const TYPE_CHECKS = {
   division: (value) => DIVISION_VALUES.indexOf(value) !== -1,
   role: (value) => value === 'customer' || value === 'supplier',
   direction: (value) => value === 'in' || value === 'out',
-  accountKind: (value) => value === 'cash' || value === 'bank',
+  accountKind: (value) => value === 'cash' || value === 'bank' || value === 'postal',
   scopeValue: (value) => value === 'shared' || value === 'chicks' || value === 'feed' || value === 'meds',
   docType: (value) => DOCUMENT_TYPE_VALUES.indexOf(value) !== -1,
   allocationMethod: (value) => ['fixedPercent', 'salesShare', 'equal', 'none'].indexOf(value) !== -1,
@@ -272,6 +289,13 @@ const TYPE_CHECKS = {
     && (row.sourceLineIndex === undefined || row.sourceLineIndex === null || Number.isInteger(row.sourceLineIndex))),
   allocations: (value) => Array.isArray(value) && value.length <= 300 && value.every((row) => isPlainObject(row)
     && TYPE_CHECKS.id(row.documentId) && Number.isInteger(row.amount)),
+  cheque: (value) => isPlainObject(value)
+    && (value.number === undefined || value.number === null || (typeof value.number === 'string' && value.number.length <= 60))
+    && (value.bankName === undefined || value.bankName === null || (typeof value.bankName === 'string' && value.bankName.length <= 120))
+    && typeof value.dueDate === 'string' && value.dueDate.length <= 40
+    && ['pending', 'cleared', 'bounced', 'cancelled'].indexOf(value.status) !== -1
+    && (value.statusDate === undefined || value.statusDate === null || (typeof value.statusDate === 'string' && value.statusDate.length <= 40))
+    && (value.clearedAccountId === undefined || value.clearedAccountId === null || TYPE_CHECKS.id(value.clearedAccountId)),
   invoiceDiscount: (value) => isPlainObject(value)
     && (value.type === 'amount' || value.type === 'percent')
     && (value.value === null || value.value === undefined || Number.isInteger(value.value)),

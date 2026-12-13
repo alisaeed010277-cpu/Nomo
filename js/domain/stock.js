@@ -1,5 +1,16 @@
 // Stock replay: weighted-average cost per item, computed by a deterministic pass
 // over documents ordered by (date, createdAt, id). Derived only; never synced.
+//
+// M3 (owner's addendum A): medicines carry an expiry month/year and NO lots.
+// On-hand quantity per (item, expiry) is derived inside this replay and never stored:
+//   purchases add to their expiry bucket;
+//   sales consume buckets FEFO (earliest expiry first), in replay order;
+//   a sale return linked to its sale line goes back to the buckets it was taken from,
+//   otherwise to the expiry the user typed on the return line;
+//   a purchase return removes from the expiry typed on the return line;
+//   a sale with nothing on hand leaves the rest unallocated ('بدون تاريخ صلاحية')
+//   until a purchase replayed before it can cover it.
+// Cost stays a weighted average per item; expiry never changes the cost.
 
 import { costFor, divRoundHalfUp, lineTotal } from './money.js';
 import { toBaseQty3 } from './qty.js';
@@ -75,13 +86,62 @@ function lineCost(item, state, line, document, baseQty3, context) {
   return { costMilli: state.costMilli, provisional: state.provisional };
 }
 
-function lotKey(lotNo, expiry) {
-  return `${lotNo || ''}|${expiry || ''}`;
+/* --------------------------------------------------------------- expiry buckets */
+
+function newExpiryState() {
+  // dated: Map('YYYY-MM-DD' -> qty3), undated: qty3 with no expiry, unallocated: qty3
+  // that left the item with no expiry to charge it to (negative stock).
+  return { dated: new Map(), undated: 0, unallocated: 0 };
+}
+
+function expiryKey(value) {
+  const text = String(value || '').slice(0, 10);
+  return /^\d{4}-\d{2}-\d{2}$/.test(text) ? text : '';
+}
+
+function addToBucket(expiryState, expiry, qty3) {
+  const key = expiryKey(expiry);
+  if (!key) {
+    expiryState.undated += qty3;
+    return;
+  }
+  expiryState.dated.set(key, (expiryState.dated.get(key) || 0) + qty3);
+}
+
+/** Consumes FEFO: earliest expiry first, then undated stock. Returns what it took. */
+function consumeFefo(expiryState, qty3) {
+  const allocation = [];
+  let left = qty3;
+  const keys = [...expiryState.dated.keys()]
+    .filter((key) => expiryState.dated.get(key) > 0)
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  for (const key of keys) {
+    if (left <= 0) break;
+    const available = expiryState.dated.get(key);
+    const take = Math.min(available, left);
+    expiryState.dated.set(key, available - take);
+    allocation.push({ expiry: key, qty3: take });
+    left -= take;
+  }
+  if (left > 0 && expiryState.undated > 0) {
+    const take = Math.min(expiryState.undated, left);
+    expiryState.undated -= take;
+    allocation.push({ expiry: null, qty3: take });
+    left -= take;
+  }
+  if (left > 0) {
+    // Nothing left to charge: the rest is negative stock with no expiry.
+    expiryState.unallocated -= left;
+    allocation.push({ expiry: null, qty3: left, unallocated: true });
+    left = 0;
+  }
+  return allocation;
 }
 
 /**
  * Replays every document for every item.
- * Returns { movements, itemState, docCosts, lots }.
+ * Returns { movements, itemState, docCosts, expiry }.
+ * expiry: Map(itemId -> { dated: Map(expiry -> qty3), undated, unallocated }).
  */
 export function replayStock({ documents, items }) {
   const itemMap = new Map((items || []).map((item) => [item.id, item]));
@@ -89,9 +149,14 @@ export function replayStock({ documents, items }) {
   for (const item of items || []) state.set(item.id, initialState(item));
   const movements = [];
   const docCosts = new Map();
-  const lots = new Map();
+  const expiry = new Map();
   const ordered = sortDocuments((documents || []).filter((document) => document.status !== 'draft'));
   const context = { documents: new Map(), itemMap };
+
+  function expiryStateFor(itemId) {
+    if (!expiry.has(itemId)) expiry.set(itemId, newExpiryState());
+    return expiry.get(itemId);
+  }
 
   for (const document of ordered) {
     const totals = computeDocumentTotals(document);
@@ -113,22 +178,32 @@ export function replayStock({ documents, items }) {
       }
       const costInfo = lineCost(item, itemState, line, document, baseQty3, context);
       let costPiasters = 0;
+      const expiryState = expiryStateFor(item.id);
+      let expiryAllocation = null;
       if (effect > 0) {
         // Receipt: value comes from what was paid for the line (after line and invoice discounts).
-        costPiasters = document.type === 'saleReturn' && document.sourceDocumentId
+        const linkedReturn = document.type === 'saleReturn' && document.sourceDocumentId;
+        costPiasters = linkedReturn
           ? costFor(baseQty3, costInfo.costMilli)
           : line.netAfterInvoiceDiscount;
         const receiptMilli = baseQty3 > 0 ? divRoundHalfUp(costPiasters * 1000000, baseQty3) : costInfo.costMilli;
         itemState.qty3 += baseQty3;
         itemState.valuePiasters += costPiasters;
         recomputeCost(itemState);
-        if (document.type === 'purchase' && (line.lotNo || line.expiry)) {
-          const key = lotKey(line.lotNo, line.expiry);
-          const list = lots.get(item.id) || [];
-          const found = list.find((row) => row.key === key);
-          if (found) found.qty3 += baseQty3;
-          else list.push({ key, lotNo: line.lotNo || '', expiry: line.expiry || '', qty3: baseQty3, costMilli: receiptMilli });
-          lots.set(item.id, list);
+        if (document.type === 'purchase') {
+          addToBucket(expiryState, line.expiry, baseQty3);
+        } else if (document.type === 'saleReturn') {
+          // Back to the buckets the original sale took from, when the line is linked.
+          const source = document.sourceDocumentId ? context.documents.get(document.sourceDocumentId) : null;
+          const sourceLine = source
+            ? source.lines.find((row) => row.itemId === line.itemId && (line.sourceLineIndex === undefined || row.index === line.sourceLineIndex))
+            : null;
+          if (sourceLine && Array.isArray(sourceLine.expiryAllocation)) {
+            expiryAllocation = sourceLine.expiryAllocation.map((row) => ({ ...row }));
+            for (const row of sourceLine.expiryAllocation) addToBucket(expiryState, row.expiry, row.qty3);
+          } else {
+            addToBucket(expiryState, line.expiry, baseQty3);
+          }
         }
         const movement = {
           id: `${document.id}:${line.index}`,
@@ -145,12 +220,14 @@ export function replayStock({ documents, items }) {
           valuePiasters: costPiasters,
           qtyAfter3: itemState.qty3,
           costMilliAfter: itemState.costMilli,
-          lotNo: line.lotNo || '',
-          expiry: line.expiry || '',
+          expiry: expiryKey(line.expiry),
           provisional: false,
         };
         movements.push(movement);
-        docRecord.lines.push({ itemId: item.id, index: line.index, baseQty3, costMilli: receiptMilli, costPiasters, provisionalCost: false });
+        docRecord.lines.push({
+          itemId: item.id, index: line.index, baseQty3, costMilli: receiptMilli, costPiasters,
+          provisionalCost: false, expiryAllocation: expiryAllocation || [{ expiry: expiryKey(line.expiry) || null, qty3: baseQty3 }],
+        });
         docRecord.totalCost += costPiasters;
         itemState.lastMovementDate = document.date;
         continue;
@@ -160,7 +237,14 @@ export function replayStock({ documents, items }) {
         itemState.qty3 -= baseQty3;
         itemState.valuePiasters -= costPiasters;
         recomputeCost(itemState);
-        if (item.division === 'meds') consumeLots(lots, item.id, baseQty3);
+        if (document.type === 'purchaseReturn') {
+          const key = expiryKey(line.expiry);
+          if (key) expiryState.dated.set(key, (expiryState.dated.get(key) || 0) - baseQty3);
+          else expiryState.undated -= baseQty3;
+          expiryAllocation = [{ expiry: key || null, qty3: baseQty3 }];
+        } else {
+          expiryAllocation = consumeFefo(expiryState, baseQty3);
+        }
         const movement = {
           id: `${document.id}:${line.index}`,
           itemId: item.id,
@@ -176,12 +260,15 @@ export function replayStock({ documents, items }) {
           valuePiasters: -costPiasters,
           qtyAfter3: itemState.qty3,
           costMilliAfter: itemState.costMilli,
-          lotNo: line.lotNo || '',
-          expiry: line.expiry || '',
+          expiry: expiryKey(line.expiry),
+          expiryAllocation,
           provisional: costInfo.provisional === true,
         };
         movements.push(movement);
-        docRecord.lines.push({ itemId: item.id, index: line.index, baseQty3, costMilli: costInfo.costMilli, costPiasters, provisionalCost: costInfo.provisional === true });
+        docRecord.lines.push({
+          itemId: item.id, index: line.index, baseQty3, costMilli: costInfo.costMilli, costPiasters,
+          provisionalCost: costInfo.provisional === true, expiryAllocation,
+        });
         docRecord.totalCost += costPiasters;
         itemState.lastMovementDate = document.date;
         continue;
@@ -192,55 +279,79 @@ export function replayStock({ documents, items }) {
     docCosts.set(document.id, docRecord);
   }
 
-  return { movements, itemState: state, docCosts, lots };
+  return { movements, itemState: state, docCosts, expiry };
 }
 
-function consumeLots(lots, itemId, qty3) {
-  const list = lots.get(itemId);
-  if (!list) return;
-  let left = qty3;
-  const sorted = list.slice().sort((a, b) => {
-    if (a.expiry === b.expiry) return a.key < b.key ? -1 : 1;
-    if (!a.expiry) return 1;
-    if (!b.expiry) return -1;
-    return a.expiry < b.expiry ? -1 : 1;
-  });
-  for (const lot of sorted) {
-    if (left <= 0) break;
-    const take = Math.min(lot.qty3, left);
-    lot.qty3 -= take;
-    left -= take;
+/* --------------------------------------------------------------- expiry reading */
+
+/** The expiry buckets of one item as rows, earliest expiry first. */
+export function expiryRows(expiryMap, itemId) {
+  const state = expiryMap && expiryMap.get ? expiryMap.get(itemId) : null;
+  if (!state) return [];
+  const rows = [];
+  for (const [expiry, qty3] of state.dated) {
+    if (qty3 === 0) continue;
+    rows.push({ expiry, qty3 });
   }
+  rows.sort((a, b) => (a.expiry < b.expiry ? -1 : a.expiry > b.expiry ? 1 : 0));
+  if (state.undated !== 0) rows.push({ expiry: null, qty3: state.undated, undated: true });
+  if (state.unallocated !== 0) rows.push({ expiry: null, qty3: state.unallocated, unallocated: true });
+  return rows;
 }
 
-/** FEFO suggestion: the earliest-expiry lot that still has stock. */
-export function suggestLot(lots, itemId) {
-  const list = (lots && lots.get(itemId)) || [];
-  const open = list.filter((lot) => lot.qty3 > 0);
-  open.sort((a, b) => {
-    if (!a.expiry) return 1;
-    if (!b.expiry) return -1;
-    return a.expiry < b.expiry ? -1 : a.expiry > b.expiry ? 1 : 0;
-  });
-  return open[0] || null;
+/** Earliest expiry that still has stock on hand, for the sale line hint. */
+export function nearestExpiry(expiryMap, itemId) {
+  const state = expiryMap && expiryMap.get ? expiryMap.get(itemId) : null;
+  if (!state) return null;
+  const keys = [...state.dated.entries()].filter(([, qty3]) => qty3 > 0).map(([expiry]) => expiry).sort();
+  return keys.length ? keys[0] : null;
 }
 
-/** Lots expiring within each threshold, for the near-expiry report and alerts. */
-export function nearExpiryLots(lots, asOf, thresholds) {
+/** Total on-hand quantity of one item across every bucket. */
+export function expiryTotal(expiryMap, itemId) {
+  const rows = expiryRows(expiryMap, itemId);
+  return rows.reduce((sum, row) => sum + row.qty3, 0);
+}
+
+/**
+ * Buckets expiring within each threshold, plus the already-expired ones.
+ * threshold selection: the smallest configured threshold the bucket fits in.
+ */
+export function expiryReport({ items, expiry, asOf, thresholds = [30, 60, 90] }) {
   const today = new Date(`${asOf}T00:00:00Z`).getTime();
-  const out = [];
-  for (const [itemId, list] of lots || []) {
-    for (const lot of list) {
-      if (lot.qty3 <= 0 || !lot.expiry) continue;
-      const expiryTime = new Date(`${lot.expiry}T00:00:00Z`).getTime();
+  const near = [];
+  const expired = [];
+  const undated = [];
+  const unallocated = [];
+  const limits = (thresholds && thresholds.length ? thresholds.slice() : [30, 60, 90]).sort((a, b) => a - b);
+  for (const item of items || []) {
+    if (item.division !== 'meds') continue;
+    for (const row of expiryRows(expiry, item.id)) {
+      if (row.qty3 === 0) continue;
+      if (row.unallocated) {
+        unallocated.push({ itemId: item.id, name: item.name, qty3: row.qty3 });
+        continue;
+      }
+      if (row.undated) {
+        undated.push({ itemId: item.id, name: item.name, qty3: row.qty3 });
+        continue;
+      }
+      const expiryTime = new Date(`${row.expiry}T00:00:00Z`).getTime();
       const daysLeft = Math.floor((expiryTime - today) / (24 * 60 * 60 * 1000));
-      const matched = (thresholds || []).find((threshold) => daysLeft <= threshold);
-      if (matched !== undefined || daysLeft < 0) {
-        out.push({ itemId, lotNo: lot.lotNo, expiry: lot.expiry, qty3: lot.qty3, daysLeft, threshold: daysLeft < 0 ? 'expired' : matched });
+      const bucket = { itemId: item.id, name: item.name, expiry: row.expiry, qty3: row.qty3, daysLeft };
+      if (daysLeft < 0) {
+        expired.push(bucket);
+        continue;
+      }
+      const matched = limits.find((threshold) => daysLeft <= threshold);
+      if (matched !== undefined) {
+        near.push({ ...bucket, threshold: matched });
       }
     }
   }
-  return out.sort((a, b) => a.daysLeft - b.daysLeft);
+  near.sort((a, b) => a.daysLeft - b.daysLeft);
+  expired.sort((a, b) => a.daysLeft - b.daysLeft);
+  return { near, expired, undated, unallocated, thresholds: limits };
 }
 
 /** Average cost of one base unit in piasters (rounded for display). */

@@ -1,0 +1,165 @@
+// Cheques: the state machine, the party-balance effect and the treasury effect.
+// A cheque lives on the payment record as a nested object:
+//   payment.cheque = { number, bankName, dueDate, status, statusDate, clearedAccountId }
+// status is pending | cleared | bounced | cancelled. Nothing is ever deleted.
+//
+// Owner's rules (brief 3.5, open item 1):
+//   a) party balance: the cheque counts from its payment date while pending or cleared;
+//      it stops counting when bounced or cancelled (the debt comes back). With the
+//      setting on 'التحصيل' it counts only once cleared.
+//   b) treasury: a cheque touches an account only when cleared, on statusDate, in
+//      clearedAccountId. Pending, bounced and cancelled never touch any account.
+//   c) status changes are normal edits (rev bump, audit row, synced).
+//   d) pending -> cleared (تحصيل/صرف) | bounced | cancelled; undo needs a typed confirmation.
+
+export const CHEQUE_STATUSES = ['pending', 'cleared', 'bounced', 'cancelled'];
+
+export const CHEQUE_BALANCE_MODES = ['receipt', 'clearing'];
+
+export const CHEQUE_ACTIONS = ['clear', 'bounce', 'cancel', 'undo'];
+
+export function isChequePayment(payment) {
+  return Boolean(payment && payment.method === 'cheque' && payment.cheque && payment.cheque.status);
+}
+
+export function chequeOf(payment) {
+  return (payment && payment.cheque) || null;
+}
+
+export function normaliseChequeMode(mode) {
+  return CHEQUE_BALANCE_MODES.includes(mode) ? mode : 'receipt';
+}
+
+/** Does this payment still move the party's balance, given the cheque setting? */
+export function chequeCountsForParty(payment, mode) {
+  if (!isChequePayment(payment)) return true;
+  const status = payment.cheque.status;
+  if (status === 'bounced' || status === 'cancelled') return false;
+  if (normaliseChequeMode(mode) === 'clearing') return status === 'cleared';
+  return status === 'pending' || status === 'cleared';
+}
+
+/**
+ * The account movement a payment makes, or null when it makes none.
+ * Cheques move money only at clearing; everything else moves on the payment date.
+ */
+export function paymentAccountEffect(payment) {
+  const amount = Math.trunc(payment && payment.amount ? payment.amount : 0);
+  const signed = payment && payment.direction === 'in' ? amount : -amount;
+  if (!isChequePayment(payment)) {
+    if (!payment || !payment.accountId) return null;
+    return { accountId: payment.accountId, date: payment.date, amount: signed };
+  }
+  const cheque = payment.cheque;
+  if (cheque.status !== 'cleared' || !cheque.clearedAccountId) return null;
+  return { accountId: cheque.clearedAccountId, date: cheque.statusDate || payment.date, amount: signed };
+}
+
+/** True when a payment is money actually received/paid in cash terms (for "today" figures). */
+export function isImmediateMethod(method) {
+  return method === 'cash' || method === 'transfer' || method === 'postal';
+}
+
+export const PAYMENT_METHODS = ['cash', 'transfer', 'postal', 'cheque'];
+
+/** Which account kinds each method may use. Cheques pick their account at clearing. */
+export const METHOD_ACCOUNT_KINDS = {
+  cash: ['cash'],
+  transfer: ['bank'],
+  postal: ['postal'],
+  cheque: [],
+};
+
+const ALLOWED_TRANSITIONS = {
+  pending: ['cleared', 'bounced', 'cancelled'],
+  cleared: ['pending'],
+  bounced: ['pending'],
+  cancelled: ['pending'],
+};
+
+/**
+ * Validates and applies one cheque action.
+ * Returns { ok, patch, error } where patch is the record patch to save.
+ * `undo` returns the cheque to pending and clears the clearing date and account.
+ */
+export function applyChequeAction(payment, { action, date, accountId } = {}) {
+  if (!isChequePayment(payment)) return { ok: false, error: 'cheque.missing' };
+  const cheque = { ...payment.cheque };
+  const current = cheque.status;
+  if (action === 'clear') {
+    if (current !== 'pending') return { ok: false, error: 'cheque.notPending' };
+    if (!accountId) return { ok: false, error: 'validation.accountRequired' };
+    if (!date) return { ok: false, error: 'validation.dateRequired' };
+    return {
+      ok: true,
+      patch: { cheque: { ...cheque, status: 'cleared', statusDate: date, clearedAccountId: accountId } },
+    };
+  }
+  if (action === 'bounce' || action === 'cancel') {
+    if (!ALLOWED_TRANSITIONS[current] || !ALLOWED_TRANSITIONS[current].includes(action === 'bounce' ? 'bounced' : 'cancelled')) {
+      return { ok: false, error: 'cheque.badTransition' };
+    }
+    return {
+      ok: true,
+      patch: { cheque: { ...cheque, status: action === 'bounce' ? 'bounced' : 'cancelled', statusDate: date || null, clearedAccountId: null } },
+    };
+  }
+  if (action === 'undo') {
+    if (current === 'pending') return { ok: false, error: 'cheque.alreadyPending' };
+    return { ok: true, patch: { cheque: { ...cheque, status: 'pending', statusDate: null, clearedAccountId: null } } };
+  }
+  return { ok: false, error: 'cheque.unknownAction' };
+}
+
+export function chequeStatusLabelKey(status) {
+  return `cheque.status.${status}`;
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function dayNumber(iso) {
+  const time = new Date(`${String(iso || '').slice(0, 10)}T00:00:00Z`).getTime();
+  return Number.isFinite(time) ? Math.floor(time / DAY_MS) : null;
+}
+
+/**
+ * Cheque alerts, split by direction (received from customers / issued to suppliers).
+ * dueSoon: pending cheques whose due date is within `withinDays` (including today).
+ * overdue: pending cheques whose due date has passed.
+ */
+export function chequeAlerts(payments, asOf, { withinDays = 7 } = {}) {
+  const todayNumber = dayNumber(asOf);
+  const result = { received: { dueSoon: [], overdue: [] }, issued: { dueSoon: [], overdue: [] } };
+  if (todayNumber === null) return result;
+  for (const payment of payments || []) {
+    if (!isChequePayment(payment) || payment.cheque.status !== 'pending') continue;
+    const due = dayNumber(payment.cheque.dueDate);
+    if (due === null) continue;
+    const daysLeft = due - todayNumber;
+    const bucket = payment.direction === 'in' ? result.received : result.issued;
+    const row = {
+      paymentId: payment.id,
+      partyId: payment.partyId,
+      division: payment.division,
+      number: payment.cheque.number || '',
+      bankName: payment.cheque.bankName || '',
+      dueDate: payment.cheque.dueDate,
+      amount: Math.trunc(payment.amount || 0),
+      daysLeft,
+    };
+    if (daysLeft < 0) bucket.overdue.push(row);
+    else if (daysLeft <= withinDays) bucket.dueSoon.push(row);
+  }
+  for (const bucket of [result.received, result.issued]) {
+    bucket.dueSoon.sort((a, b) => a.daysLeft - b.daysLeft);
+    bucket.overdue.sort((a, b) => a.daysLeft - b.daysLeft);
+  }
+  return result;
+}
+
+/** Count of pending cheques that need attention today (due within 7 days or overdue). */
+export function chequeUrgentCount(payments, asOf, options) {
+  const alerts = chequeAlerts(payments, asOf, options);
+  return alerts.received.dueSoon.length + alerts.received.overdue.length
+    + alerts.issued.dueSoon.length + alerts.issued.overdue.length;
+}

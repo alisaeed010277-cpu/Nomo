@@ -1,17 +1,21 @@
-// Collections and supplier payments, with optional allocation to open invoices.
+// Collections and supplier payments: party, amount, method (cash / bank transfer /
+// postal / cheque), the account that matches the method, and optional allocation to
+// open invoices. A cheque carries its number, bank and due date and stays pending until
+// it is cleared from the cheques screen.
 
-import { computeDocumentTotals, computeAging } from '../../domain/ledger.js';
+import { computeAging } from '../../domain/ledger.js';
+import { PAYMENT_METHODS, METHOD_ACCOUNT_KINDS } from '../../domain/cheques.js';
 import { t } from '../../i18n/ar.js';
 import { money, date as fmtDate, today, digits } from '../format.js';
 import {
   el, frag, clear, pageHeader, button, field, textInput, numberInput, textArea,
   searchSelect, emptyState, dataTable, segmented, sectionTitle, chip, afterSave, dateInput,
 } from '../components.js';
-import { openSheet, closeTopSheet, confirmSheet } from '../sheet.js';
+import { openSheet, closeTopSheet } from '../sheet.js';
 import { toast } from '../toast.js';
 
 export async function render(ctx) {
-  const { store, route, container, navigate } = ctx;
+  const { store, route, container } = ctx;
   const division = route.division;
   const dataset = await store.loadDataset();
   const partyById = new Map(dataset.parties.map((party) => [party.id, party]));
@@ -19,13 +23,12 @@ export async function render(ctx) {
     .filter((payment) => division === 'consolidated' || payment.division === division)
     .sort((a, b) => (a.date < b.date ? 1 : -1));
 
+  const newPayment = () => openPaymentSheet(ctx, { division: division === 'consolidated' ? 'chicks' : division });
+
   container.appendChild(pageHeader({
     title: t('nav.payments'),
     subtitle: division === 'consolidated' ? t('common.allDivisions') : t(`divisions.${division}`),
-    actions: button({
-      label: t('payments.new'),
-      onClick: () => openPaymentSheet(ctx, { division: division === 'consolidated' ? 'chicks' : division }),
-    }),
+    actions: button({ label: t('payments.new'), onClick: newPayment }),
   }));
 
   container.appendChild(dataTable({
@@ -33,6 +36,7 @@ export async function render(ctx) {
       { key: 'date', label: t('common.date') },
       { key: 'party', label: t('documents.party') },
       { key: 'direction', label: t('payments.direction') },
+      { key: 'method', label: t('payments.method') },
       { key: 'amount', label: t('common.total'), align: 'end' },
       { key: 'note', label: t('common.notes') },
     ],
@@ -41,7 +45,7 @@ export async function render(ctx) {
       title: t('payments.emptyTitle'),
       hint: t('payments.emptyHint'),
       actionLabel: t('payments.new'),
-      onAction: () => openPaymentSheet(ctx, { division: division === 'consolidated' ? 'chicks' : division }),
+      onAction: newPayment,
     }),
     renderCell: (payment, column) => {
       const party = partyById.get(payment.partyId);
@@ -51,12 +55,19 @@ export async function render(ctx) {
         return `${party ? party.name : t('common.unknown')}${suffix}`;
       }
       if (column.key === 'direction') return chip(payment.direction === 'in' ? t('payments.in') : t('payments.out'), payment.direction === 'in' ? 'positive' : 'negative');
+      if (column.key === 'method') {
+        const label = t(`payments.methods.${payment.method || 'cash'}`);
+        if (payment.method === 'cheque' && payment.cheque) {
+          return frag(label, ' · ', chip(t(`cheque.status.${payment.cheque.status}`), payment.cheque.status === 'cleared' ? 'positive' : payment.cheque.status === 'bounced' ? 'negative' : 'neutral'));
+        }
+        return label;
+      }
       if (column.key === 'amount') return money(payment.amount);
       return payment.note || '—';
     },
   }));
 
-  if (route.id === 'new') openPaymentSheet(ctx, { division: division === 'consolidated' ? 'chicks' : division });
+  if (route.id === 'new') newPayment();
 }
 
 export async function openPaymentSheet(ctx, { division, partyId, direction }) {
@@ -74,6 +85,7 @@ export async function openPaymentSheet(ctx, { division, partyId, direction }) {
     date: today(),
     note: '',
     allocations: [],
+    cheque: { number: '', bankName: '', dueDate: '' },
   };
   const body = el('div', { class: 'stack' });
   const allocationsNode = el('div', { class: 'stack' });
@@ -116,16 +128,64 @@ export async function openPaymentSheet(ctx, { division, partyId, direction }) {
     }));
   };
 
-  const accountPicker = searchSelect({
-    items: dataset.accounts
-      .filter((account) => account.division === 'shared' || account.division === draft.division)
-      .map((account) => ({ value: account.id, label: account.name, sub: account.kind === 'cash' ? t('accounts.cash') : t('accounts.bank') })),
-    value: draft.accountId,
-    placeholder: t('documents.chooseAccount'),
-    onSelect: (value) => {
-      draft.accountId = value;
-    },
-  });
+  const methodNode = el('div');
+  const accountNode = el('div');
+  const chequeNode = el('div', { class: 'stack' });
+
+  const renderAccount = () => {
+    clear(accountNode);
+    if (draft.method === 'cheque') {
+      accountNode.appendChild(el('p', { class: 'muted' }, t('payments.chequeAccountHint')));
+      return;
+    }
+    const kinds = METHOD_ACCOUNT_KINDS[draft.method] || ['cash'];
+    const options = dataset.accounts.filter((account) => kinds.includes(account.kind) && account.active !== false);
+    if (!options.length) {
+      accountNode.appendChild(el('p', { class: 'inline-error' }, t('payments.noChequeAccount')));
+      return;
+    }
+    const picker = searchSelect({
+      items: options.map((account) => ({ value: account.id, label: account.name, sub: t(`accounts.${account.kind}`) })),
+      value: draft.accountId,
+      placeholder: t('documents.chooseAccount'),
+      onSelect: (value) => {
+        draft.accountId = value;
+      },
+    });
+    accountNode.appendChild(picker.node);
+  };
+
+  const renderCheque = () => {
+    clear(chequeNode);
+    if (draft.method !== 'cheque') return;
+    chequeNode.appendChild(field({
+      label: t('payments.chequeNumber'),
+      control: textInput({ value: draft.cheque.number, onInput: (value) => { draft.cheque.number = value; } }),
+    }));
+    chequeNode.appendChild(field({
+      label: t('payments.chequeBank'),
+      control: textInput({ value: draft.cheque.bankName, onInput: (value) => { draft.cheque.bankName = value; } }),
+    }));
+    chequeNode.appendChild(field({
+      label: t('payments.chequeDueDate'),
+      control: dateInput({ value: draft.cheque.dueDate, onChange: (value) => { draft.cheque.dueDate = value || ''; } }),
+    }));
+  };
+
+  const renderMethod = () => {
+    clear(methodNode);
+    methodNode.appendChild(segmented({
+      options: PAYMENT_METHODS.map((method) => ({ value: method, label: t(`payments.methods.${method}`) })),
+      value: draft.method,
+      onChange: (value) => {
+        draft.method = value;
+        draft.accountId = null;
+        renderMethod();
+        renderAccount();
+        renderCheque();
+      },
+    }));
+  };
 
   function renderAllocations() {
     clear(allocationsNode);
@@ -135,7 +195,7 @@ export async function openPaymentSheet(ctx, { division, partyId, direction }) {
       role: draft.role,
       documents: dataset.documents,
       payments: dataset.payments,
-      openingBalances: dataset.openingBalances,
+      openingBalances: dataset.openBalances || dataset.openingBalances,
       asOf: today(),
     });
     const open = aging.items.filter((item) => item.kind === 'document');
@@ -147,7 +207,7 @@ export async function openPaymentSheet(ctx, { division, partyId, direction }) {
     allocationsNode.appendChild(el('p', { class: 'muted' }, t('payments.allocateHint')));
     for (const invoice of open) {
       const existing = draft.allocations.find((row) => row.documentId === invoice.documentId);
-      const row = el('div', { class: 'alloc-row' },
+      allocationsNode.appendChild(el('div', { class: 'alloc-row' },
         el('span', { class: 'alloc-row__label' }, `${invoice.number} · ${fmtDate(invoice.dueDate)}`),
         el('span', { class: 'muted' }, money(invoice.remaining)),
         numberInput({
@@ -158,8 +218,7 @@ export async function openPaymentSheet(ctx, { division, partyId, direction }) {
             if (found) found.amount = value || 0;
             else draft.allocations.push({ documentId: invoice.documentId, amount: value || 0 });
           },
-        }));
-      allocationsNode.appendChild(row);
+        })));
     }
   }
 
@@ -175,16 +234,9 @@ export async function openPaymentSheet(ctx, { division, partyId, direction }) {
       control: numberInput({ value: draft.discount, scale: 2, onChange: (value) => { draft.discount = value || 0; } }),
       hint: t('payments.discountHint'),
     })));
-  body.appendChild(el('div', { class: 'grid-2' },
-    field({ label: t('documents.paidAccount'), control: accountPicker.node }),
-    field({
-      label: t('payments.method'),
-      control: segmented({
-        options: [{ value: 'cash', label: t('payments.cash') }, { value: 'transfer', label: t('payments.transfer') }],
-        value: draft.method,
-        onChange: (value) => { draft.method = value; },
-      }),
-    })));
+  body.appendChild(field({ label: t('payments.method'), control: methodNode }));
+  body.appendChild(field({ label: t('documents.paidAccount'), control: accountNode, hint: t('payments.accountHint') }));
+  body.appendChild(chequeNode);
   body.appendChild(field({
     label: t('common.date'),
     control: dateInput({ value: draft.date, onChange: (value) => { draft.date = value || ''; } }),
@@ -192,6 +244,9 @@ export async function openPaymentSheet(ctx, { division, partyId, direction }) {
   body.appendChild(field({ label: t('common.notes'), control: textArea({ value: draft.note, onInput: (value) => { draft.note = value; } }) }));
   body.appendChild(allocationsNode);
   renderDirection();
+  renderMethod();
+  renderAccount();
+  renderCheque();
   renderAllocations();
 
   openSheet({
@@ -207,7 +262,9 @@ export async function openPaymentSheet(ctx, { division, partyId, direction }) {
         onClick: async () => {
           try {
             if (!draft.partyId) throw new Error(t('validation.partyRequired'));
-            if (!draft.accountId) throw new Error(t('validation.accountRequired'));
+            const isCheque = draft.method === 'cheque';
+            if (!isCheque && !draft.accountId) throw new Error(t('validation.accountRequired'));
+            if (isCheque && !draft.cheque.dueDate) throw new Error(t('validation.chequeDueDateRequired'));
             const allocations = draft.allocations.filter((row) => row.amount > 0);
             await store.create('payments', {
               division: draft.division,
@@ -216,8 +273,18 @@ export async function openPaymentSheet(ctx, { division, partyId, direction }) {
               direction: draft.direction,
               amount: draft.amount,
               discount: draft.discount,
-              accountId: draft.accountId,
+              accountId: isCheque ? null : draft.accountId,
               method: draft.method,
+              cheque: isCheque
+                ? {
+                  number: draft.cheque.number || '',
+                  bankName: draft.cheque.bankName || '',
+                  dueDate: draft.cheque.dueDate,
+                  status: 'pending',
+                  statusDate: null,
+                  clearedAccountId: null,
+                }
+                : null,
               date: draft.date,
               note: draft.note,
               allocations,

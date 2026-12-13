@@ -8,8 +8,9 @@
 // offline    the device has no connection
 // locked     the token expired or the device was revoked: sign in to sync again
 // error      the last attempt failed (the reason is shown in the sheet)
+// protocol   the server needs a newer app version: sync paused, local work continues
 
-export const SYNC_STATES = ['local', 'synced', 'syncing', 'pending', 'offline', 'error', 'locked'];
+export const SYNC_STATES = ['local', 'synced', 'syncing', 'pending', 'offline', 'error', 'locked', 'protocol'];
 
 export const SYNC_STATE_LABELS = {
   local: 'status.local',
@@ -19,6 +20,7 @@ export const SYNC_STATE_LABELS = {
   offline: 'status.offline',
   error: 'status.error',
   locked: 'status.locked',
+  protocol: 'status.protocol',
 };
 
 export function localStatus(pendingChanges) {

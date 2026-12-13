@@ -15,6 +15,7 @@ import * as api from './api.js';
 import { listPending, markSent, markRejected, pendingCount, batchIdFor } from './outbox.js';
 import { storeRule } from './rules.js';
 import { setServerTime, syncedNow } from './clock.js';
+import { PROTOCOL_VERSION } from '../config/backend.js';
 
 export const SYNC_TIMINGS = {
   pushDebounceMs: 3000,
@@ -107,7 +108,8 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
     }
     let statusState = 'local';
     if (linked) {
-      if (state.blocked && state.blocked.kind === 'revoked') statusState = 'locked';
+      if (state.blocked && state.blocked.kind === 'protocol') statusState = 'protocol';
+      else if (state.blocked && state.blocked.kind === 'revoked') statusState = 'locked';
       else if (state.blocked) statusState = 'error';
       else if (!isOnline()) statusState = 'offline';
       else if (state.running) statusState = 'syncing';
@@ -127,6 +129,18 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
       });
     }
     return statusState;
+  }
+
+  /**
+   * Protocol guard: the server says which client protocol it still accepts. Below it the
+   * engine stops pushing and pulling (local work keeps working) and reports 'protocol'.
+   */
+  function checkProtocol(response) {
+    if (!response) return;
+    const minimum = Number(response.minClientProtocol);
+    if (Number.isFinite(minimum) && minimum > PROTOCOL_VERSION) {
+      throw new api.SyncHttpError(426, 'client-too-old', { minClientProtocol: minimum, clientProtocolVersion: PROTOCOL_VERSION });
+    }
   }
 
   function checkWorkspace(response, session) {
@@ -220,6 +234,7 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
         workspaceId: session.workspaceId,
         changes,
       }, session.token);
+      checkProtocol(response);
       checkWorkspace(response, session);
       setServerTime(response.serverTime);
       await applyPushResults(response.results || [], batch, session);
@@ -264,6 +279,7 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
     let pages = 0;
     for (let guard = 0; guard < SYNC_TIMINGS.maxPullPages; guard += 1) {
       const response = await api.pull({ workspaceId: session.workspaceId, since, limit: SYNC_TIMINGS.pullLimit }, session.token);
+      checkProtocol(response);
       checkWorkspace(response, session);
       setServerTime(response.serverTime);
       const changes = Array.isArray(response.changes) ? response.changes : [];
@@ -297,6 +313,12 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
       if (error.status === 403 && error.code === 'device-revoked') {
         state.blocked = { kind: 'revoked' };
         state.lastError = 'device-revoked';
+        if (onBlocked) onBlocked(state.blocked);
+        return { retry: false };
+      }
+      if (error.status === 426 || error.code === 'client-too-old') {
+        state.blocked = { kind: 'protocol', minClientProtocol: error.payload && error.payload.minClientProtocol };
+        state.lastError = 'client-too-old';
         if (onBlocked) onBlocked(state.blocked);
         return { retry: false };
       }

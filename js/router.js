@@ -20,6 +20,7 @@ import * as conflictsView from './ui/views/conflicts.js';
 import * as launcherView from './ui/views/launcher.js';
 import * as syncView from './ui/views/sync.js';
 import * as devicesView from './ui/views/devices.js';
+import * as chequesView from './ui/views/cheques.js';
 
 export const VALID_DIVISIONS = ['consolidated', ...DIVISION_IDS];
 
@@ -38,6 +39,7 @@ const ROUTES = {
   item: (ctx) => itemsView.renderDetail(ctx),
   payments: (ctx) => paymentsView.render(ctx),
   accounts: (ctx) => accountsView.render(ctx),
+  cheques: (ctx) => chequesView.render(ctx),
   expenses: (ctx) => expensesView.render(ctx),
   reports: (ctx) => reportsView.render(ctx),
   settings: (ctx) => settingsView.render(ctx),

@@ -1,14 +1,19 @@
-// Cash and bank accounts, movements and transfers.
+// Treasury (المجمّع only): accounts with their balances, movements per account,
+// transfers between accounts and the total. A division sheet still records which
+// account the money went to, but balances are shown here only.
 
 import { computeAccountBalances } from '../../domain/ledger.js';
+import { accountTotals, todayFigures } from '../../domain/treasury.js';
 import { t } from '../../i18n/ar.js';
-import { money, date as fmtDate, today, digits } from '../format.js';
+import { money, date as fmtDate, today } from '../format.js';
 import {
   el, frag, clear, pageHeader, card, button, field, textInput, numberInput,
-  searchSelect, emptyState, dataTable, segmented, sectionTitle, chip, afterSave, dateInput,
+  searchSelect, emptyState, dataTable, segmented, kpiCard, dateInput, afterSave,
 } from '../components.js';
-import { openSheet, closeTopSheet, confirmSheet } from '../sheet.js';
+import { openSheet, closeTopSheet } from '../sheet.js';
 import { toast } from '../toast.js';
+
+const KIND_LABEL = { cash: 'accounts.cash', bank: 'accounts.bank', postal: 'accounts.postal' };
 
 export async function render(ctx) {
   const { store, route, container } = ctx;
@@ -16,109 +21,106 @@ export async function render(ctx) {
   const dataset = await store.loadDataset();
   const derived = await store.derived();
   const accounts = dataset.accounts
-    .filter((account) => division === 'consolidated' || account.division === 'shared' || account.division === division)
+    .filter((account) => account.active !== false)
     .sort((a, b) => a.name.localeCompare(b.name, 'ar'));
 
-  let treasury = 0;
-  for (const account of accounts) {
-    const entry = derived.accountBalances.accounts.get(account.id);
-    treasury += entry ? entry.balance : Math.trunc(account.openingBalance || 0);
+  if (division !== 'consolidated') {
+    container.appendChild(pageHeader({ title: t('treasury.title'), subtitle: t('treasury.onlyConsolidated') }));
+    container.appendChild(emptyState({
+      title: t('treasury.onlyConsolidated'),
+      hint: t('treasury.movementsHint'),
+      actionLabel: t('nav.treasury'),
+      onAction: () => ctx.navigate('dashboard'),
+    }));
+    return;
   }
 
+  const totals = accountTotals(derived.accountBalances, accounts);
+  const figures = todayFigures({ documents: dataset.documents, payments: dataset.payments, asOf: today() });
+
   container.appendChild(pageHeader({
-    title: t('nav.accounts'),
-    subtitle: t('accounts.cashBasis'),
+    title: t('treasury.title'),
+    subtitle: t('treasury.cashBasis'),
     actions: frag(
-      button({ label: t('accounts.transfer'), tone: 'ghost', onClick: () => openTransferSheet(ctx, { division, accounts, dataset }) }),
-      button({ label: t('accounts.new'), onClick: () => openAccountSheet(ctx, { division: division === 'consolidated' ? 'shared' : division }) })),
+      button({ label: t('treasury.transfer'), tone: 'ghost', onClick: () => openTransferSheet(ctx, { accounts }) }),
+      button({ label: t('accounts.new'), onClick: () => openAccountSheet(ctx) })),
   }));
 
   container.appendChild(el('div', { class: 'kpi-grid' },
-    el('div', { class: 'kpi kpi--positive' },
-      el('span', { class: 'kpi__label' }, t('accounts.total')),
-      el('strong', { class: 'kpi__value' }, money(treasury)),
-      el('span', { class: 'kpi__hint' }, t('accounts.totalHint')))));
+    kpiCard({ label: t('treasury.total'), value: money(totals.total), hint: t('treasury.totalHint'), tone: 'positive' }),
+    kpiCard({ label: t('treasury.todayCollected'), value: money(figures.collected), hint: t('treasury.cashBasis') }),
+    kpiCard({ label: t('treasury.todayPaid'), value: money(figures.paid) }),
+    kpiCard({ label: t('treasury.chequesReceivedToday'), value: money(figures.chequesReceivedToday), hint: t('treasury.movementsHint') }),
+    kpiCard({ label: t('treasury.chequesIssuedToday'), value: money(figures.chequesIssuedToday) })));
 
   if (accounts.length === 0) {
     container.appendChild(emptyState({
       title: t('accounts.emptyTitle'),
       hint: t('accounts.emptyHint'),
       actionLabel: t('accounts.new'),
-      onAction: () => openAccountSheet(ctx, { division: division === 'consolidated' ? 'shared' : division }),
+      onAction: () => openAccountSheet(ctx),
     }));
     return;
   }
 
   for (const account of accounts) {
-    const entry = derived.accountBalances.accounts.get(account.id) || { balance: 0, movements: [] };
-    const recent = entry.movements.slice().reverse().slice(0, 25);
+    const entry = derived.accountBalances.accounts.get(account.id) || { balance: 0, movements: [], opening: 0, inflows: 0, outflows: 0 };
+    const recent = entry.movements.slice().reverse().slice(0, 30);
     container.appendChild(card({
-      title: `${account.name}${account.division === 'shared' ? ` · ${t('common.shared')}` : ''}`,
-      subtitle: account.kind === 'cash' ? t('accounts.cash') : t('accounts.bank'),
+      title: account.name,
+      subtitle: t(KIND_LABEL[account.kind] || 'accounts.cash'),
       actions: el('strong', { class: `card__amount${entry.balance < 0 ? ' text-negative' : ''}` }, money(entry.balance)),
       children: frag(
         el('div', { class: 'account-summary' },
           el('span', {}, `${t('accounts.opening')}: ${money(entry.opening)}`),
           el('span', { class: 'text-positive' }, `${t('accounts.inflows')}: ${money(entry.inflows)}`),
           el('span', { class: 'text-negative' }, `${t('accounts.outflows')}: ${money(-entry.outflows)}`)),
-        dataTable({
-          columns: [
-            { key: 'date', label: t('common.date') },
-            { key: 'kind', label: t('reports.columns.type') },
-            { key: 'amount', label: t('common.total'), align: 'end' },
-            { key: 'balanceAfter', label: t('reports.columns.balance'), align: 'end' },
-          ],
-          rows: recent,
-          compact: true,
-          renderCell: (movement, column) => {
-            if (column.key === 'date') return fmtDate(movement.date);
-            if (column.key === 'kind') return t(`accounts.kinds.${movement.kind}`);
-            if (column.key === 'amount') {
-              return el('span', { class: movement.amount < 0 ? 'text-negative' : 'text-positive' }, money(movement.amount));
-            }
-            return money(movement.balanceAfter);
-          },
-        })) ,
+        recent.length
+          ? dataTable({
+            columns: [
+              { key: 'date', label: t('common.date') },
+              { key: 'kind', label: t('reports.columns.type') },
+              { key: 'amount', label: t('common.total'), align: 'end' },
+              { key: 'balanceAfter', label: t('reports.columns.balance'), align: 'end' },
+            ],
+            rows: recent,
+            compact: true,
+            renderCell: (movement, column) => {
+              if (column.key === 'date') return fmtDate(movement.date);
+              if (column.key === 'kind') return t(`accounts.kinds.${movement.kind}`);
+              if (column.key === 'amount') return el('span', { class: movement.amount < 0 ? 'text-negative' : 'text-positive' }, money(movement.amount));
+              return money(movement.balanceAfter);
+            },
+          })
+          : el('p', { class: 'muted' }, t('common.noData'))),
     }));
   }
 
-  if (route.id === 'new') openAccountSheet(ctx, { division: division === 'consolidated' ? 'shared' : division });
+  if (route.id === 'new') openAccountSheet(ctx);
 }
 
-function openAccountSheet(ctx, { division }) {
+function openAccountSheet(ctx) {
   const { store } = ctx;
-  const draft = { name: '', kind: 'cash', scope: division, division, openingBalance: 0, active: true };
+  const draft = { name: '', kind: 'cash', scope: 'shared', division: 'shared', openingBalance: 0, active: true };
   const body = el('div', { class: 'stack' });
-  const scopeNode = el('div');
-  const renderScope = () => {
-    clear(scopeNode);
-    scopeNode.appendChild(segmented({
-      options: [
-        { value: 'shared', label: t('common.shared') },
-        { value: 'chicks', label: t('divisions.chicks') },
-        { value: 'feed', label: t('divisions.feed') },
-        { value: 'meds', label: t('divisions.meds') },
-      ],
-      value: draft.division,
-      onChange: (value) => {
-        draft.division = value;
-        draft.scope = value;
-        renderScope();
-      },
-    }));
-  };
   body.appendChild(field({ label: t('accounts.name'), control: textInput({ value: draft.name, onInput: (value) => { draft.name = value; } }) }));
-  body.appendChild(field({ label: t('accounts.kind'), control: segmented({
-    options: [{ value: 'cash', label: t('accounts.cash') }, { value: 'bank', label: t('accounts.bank') }],
-    value: draft.kind,
-    onChange: (value) => { draft.kind = value; },
-  }) }));
-  body.appendChild(field({ label: t('accounts.scope'), control: scopeNode }));
+  body.appendChild(field({
+    label: t('accounts.kind'),
+    control: segmented({
+      options: [
+        { value: 'cash', label: t('accounts.cash') },
+        { value: 'bank', label: t('accounts.bank') },
+        { value: 'postal', label: t('accounts.postal') },
+      ],
+      value: draft.kind,
+      onChange: (value) => { draft.kind = value; },
+    }),
+    hint: t('accounts.newKindHint'),
+  }));
   body.appendChild(field({
     label: t('accounts.opening'),
     control: numberInput({ value: draft.openingBalance, scale: 2, onChange: (value) => { draft.openingBalance = value || 0; } }),
   }));
-  renderScope();
   openSheet({
     title: t('accounts.new'),
     content: body,
@@ -143,18 +145,18 @@ function openAccountSheet(ctx, { division }) {
   });
 }
 
-function openTransferSheet(ctx, { division, accounts, dataset }) {
+function openTransferSheet(ctx, { accounts }) {
   const { store } = ctx;
-  const draft = { fromAccountId: null, toAccountId: null, amount: 0, date: today(), note: '', division: 'shared' };
+  const draft = { fromAccountId: null, toAccountId: null, amount: 0, date: today(), note: '' };
   const body = el('div', { class: 'stack' });
   const fromPicker = searchSelect({
-    items: accounts.map((account) => ({ value: account.id, label: account.name })),
+    items: accounts.map((account) => ({ value: account.id, label: account.name, sub: t(KIND_LABEL[account.kind] || 'accounts.cash') })),
     value: null,
     placeholder: t('accounts.from'),
     onSelect: (value) => { draft.fromAccountId = value; },
   });
   const toPicker = searchSelect({
-    items: accounts.map((account) => ({ value: account.id, label: account.name })),
+    items: accounts.map((account) => ({ value: account.id, label: account.name, sub: t(KIND_LABEL[account.kind] || 'accounts.cash') })),
     value: null,
     placeholder: t('accounts.to'),
     onSelect: (value) => { draft.toAccountId = value; },

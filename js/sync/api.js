@@ -4,7 +4,7 @@
 // HTTP status and the server's error code so the engine can tell "offline" from
 // "revoked" from "wrong workspace".
 
-import { apiBase } from '../config/backend.js';
+import { apiBase, PROTOCOL_VERSION } from '../config/backend.js';
 
 export const ENDPOINTS = {
   health: '/health',
@@ -102,11 +102,11 @@ export async function me(token) {
 }
 
 export async function pull(payload, token) {
-  return request(ENDPOINTS.pull, { method: 'POST', body: payload, token });
+  return request(ENDPOINTS.pull, { method: 'POST', body: { protocolVersion: PROTOCOL_VERSION, ...payload }, token });
 }
 
 export async function push(payload, token) {
-  return request(ENDPOINTS.push, { method: 'POST', body: payload, token });
+  return request(ENDPOINTS.push, { method: 'POST', body: { protocolVersion: PROTOCOL_VERSION, ...payload }, token });
 }
 
 export async function listDevices(token) {

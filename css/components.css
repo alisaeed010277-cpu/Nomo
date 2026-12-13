@@ -1362,3 +1362,58 @@
 .sync-progress {
   display: block;
 }
+
+/* M3: dashboard and cheque alert rows */
+.alert-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.alert-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle, rgba(0, 0, 0, 0.08));
+  border-radius: 10px;
+  background: var(--surface-1, transparent);
+  text-align: start;
+  font: inherit;
+  color: inherit;
+}
+
+.alert-row--clickable {
+  cursor: pointer;
+}
+
+.alert-row:disabled {
+  cursor: default;
+}
+
+.alert-row__text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.alert-row__dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+  background: var(--text-muted, #9aa);
+}
+
+.alert-row__dot--negative {
+  background: #d64545;
+}
+
+.alert-row__dot--warning {
+  background: #d99a1a;
+}
+
+.alert-row__dot--positive {
+  background: #2f9e6a;
+}

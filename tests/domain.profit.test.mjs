@@ -1,18 +1,19 @@
-// Allocation and the profit identity, for every method.
+// The M3 profit model: no allocation. Shared expenses live only under المجمّع and are
+// never split across divisions, so company net = sum of division profits - shared.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { splitAmount, resolvePolicy, policyForCategory, allocateSharedExpenses, isPolicyValid } from '../js/domain/allocation.js';
-import { computeProfit, profitIdentityHolds, netSalesByMonth, incomeStatement } from '../js/domain/profit.js';
+import { computeProfit, computeDivisionRevenue, profitIdentityHolds, incomeStatement, companyIncomeStatement } from '../js/domain/profit.js';
 import { replayStock } from '../js/domain/stock.js';
+import { computeDocumentTotals } from '../js/domain/ledger.js';
 
 const items = [
-  { id: 'i1', division: 'chicks', baseUnit: 'كتكوت', tracksStock: true, defaultCost: 1000, altUnits: [] },
-  { id: 'i2', division: 'feed', baseUnit: 'كيلو', tracksStock: true, defaultCost: 2000, altUnits: [] },
-  { id: 'i3', division: 'meds', baseUnit: 'عبوة', tracksStock: true, defaultCost: 3000, altUnits: [] },
+  { id: 'i1', division: 'chicks', name: 'كتكوت', baseUnit: 'كتكوت', tracksStock: true, defaultCost: 1500, altUnits: [] },
+  { id: 'i2', division: 'feed', name: 'علف', baseUnit: 'شيكارة', tracksStock: true, defaultCost: 95000, altUnits: [] },
+  { id: 'i3', division: 'meds', name: 'دواء', baseUnit: 'عبوة', tracksStock: true, defaultCost: 9000, altUnits: [] },
 ];
 
-function doc(id, type, division, itemId, date, qty3, unitPrice, unit) {
+function doc(id, type, division, itemId, date, qty3, unitPrice, unit, extra = {}) {
   return {
     id,
     type,
@@ -25,16 +26,17 @@ function doc(id, type, division, itemId, date, qty3, unitPrice, unit) {
     paidNow: 0,
     invoiceDiscount: { type: 'amount', value: 0 },
     lines: [{ itemId, qty3, unitPrice, unit, discountType: 'amount', discountValue: 0 }],
+    ...extra,
   };
 }
 
 const documents = [
-  doc('p1', 'purchase', 'chicks', 'i1', '2026-01-02', 1000, 1000, 'كتكوت'),
-  doc('s1', 'sale', 'chicks', 'i1', '2026-01-05', 1000, 2000, 'كتكوت'),
-  doc('p2', 'purchase', 'feed', 'i2', '2026-01-02', 1000, 2000, 'كيلو'),
-  doc('s2', 'sale', 'feed', 'i2', '2026-01-06', 1000, 3000, 'كيلو'),
-  doc('p3', 'purchase', 'meds', 'i3', '2026-01-02', 1000, 3000, 'عبوة'),
-  doc('s3', 'sale', 'meds', 'i3', '2026-01-07', 1000, 5000, 'عبوة'),
+  doc('p1', 'purchase', 'chicks', 'i1', '2026-01-02', 100000, 1000, 'كتكوت'),
+  doc('s1', 'sale', 'chicks', 'i1', '2026-01-05', 100000, 2000, 'كتكوت'),
+  doc('p2', 'purchase', 'feed', 'i2', '2026-01-02', 1000, 90000, 'شيكارة'),
+  doc('s2', 'sale', 'feed', 'i2', '2026-01-06', 1000, 110000, 'شيكارة'),
+  doc('p3', 'purchase', 'meds', 'i3', '2026-01-02', 1000, 9000, 'عبوة'),
+  doc('s3', 'sale', 'meds', 'i3', '2026-01-07', 1000, 14000, 'عبوة'),
 ];
 
 const expenses = [
@@ -45,120 +47,97 @@ const expenses = [
 
 const range = { from: '2026-01-01', to: '2026-01-31' };
 
-function policy(scope, method, basisPoints, effectiveFrom = '2026-01-01') {
-  return { id: `${scope}-${method}-${effectiveFrom}`, scope, method, basisPoints, effectiveFrom };
+function profit() {
+  const stock = replayStock({ documents, items });
+  return computeProfit({ documents, docCosts: stock.docCosts, expenses, range });
 }
 
-test('fixed percent shares always sum to the total', () => {
-  const shares = splitAmount(10000, policy('default', 'fixedPercent', { chicks: 3334, feed: 3333, meds: 3333 }), null);
-  assert.equal(shares.chicks + shares.feed + shares.meds, 10000);
-  const awkward = splitAmount(7, policy('default', 'fixedPercent', { chicks: 3334, feed: 3333, meds: 3333 }), null);
-  assert.equal(awkward.chicks + awkward.feed + awkward.meds, 7);
-});
+test('net sales, gross profit and division profit follow the M3 formulas', () => {
+  const result = profit();
+  const chicks = result.divisions.chicks;
+  assert.equal(chicks.sales, 200000);
+  assert.equal(chicks.cogs, 100000);
+  assert.equal(chicks.netSales, 200000);
+  assert.equal(chicks.grossProfit, 100000);
+  assert.equal(chicks.directExpenses, 0);
+  assert.equal(chicks.divisionProfit, 100000);
 
-test('method none leaves the amount unallocated', () => {
-  assert.equal(splitAmount(5000, policy('default', 'none', null), null), null);
-  assert.equal(splitAmount(5000, null, null), null);
-});
-
-test('policies are versioned by effectiveFrom', () => {
-  const policies = [
-    policy('default', 'equal', null, '2026-01-01'),
-    policy('default', 'salesShare', null, '2026-04-01'),
-  ];
-  assert.equal(resolvePolicy(policies, 'default', '2026-03').method, 'equal');
-  assert.equal(resolvePolicy(policies, 'default', '2026-04').method, 'salesShare');
-  assert.equal(resolvePolicy(policies, 'default', '2025-12'), null);
-});
-
-test('a category override wins over the default policy', () => {
-  const policies = [
-    policy('default', 'equal', null),
-    policy('إيجار', 'fixedPercent', { chicks: 10000, feed: 0, meds: 0 }),
-  ];
-  assert.equal(policyForCategory(policies, 'إيجار', '2026-01').scope, 'إيجار');
-  assert.equal(policyForCategory(policies, 'كهرباء', '2026-01').scope, 'default');
-});
-
-test('fixedPercent policy validity requires 10000 basis points', () => {
-  assert.equal(isPolicyValid(policy('default', 'fixedPercent', { chicks: 5000, feed: 3000, meds: 2000 })), true);
-  assert.equal(isPolicyValid(policy('default', 'fixedPercent', { chicks: 5000, feed: 3000, meds: 1000 })), false);
-  assert.equal(isPolicyValid(policy('default', 'equal', null)), true);
-});
-
-test('shared expenses are allocated per month and category, exactly', () => {
-  const allocation = allocateSharedExpenses({
-    expenses,
-    policies: [policy('default', 'fixedPercent', { chicks: 5000, feed: 3000, meds: 2000 })],
-    salesByDivisionByMonth: { '2026-01': { chicks: 1000, feed: 2000, meds: 3000 } },
-  });
-  assert.equal(allocation.sharedTotal, 15000);
-  assert.equal(allocation.allocatedTotal, 15000);
-  assert.equal(allocation.unallocated, 0);
-  assert.equal(allocation.byDivision.chicks + allocation.byDivision.feed + allocation.byDivision.meds, 15000);
-  assert.equal(allocation.byDivision.chicks, 7500);
-});
-
-test('salesShare uses net sales of the same month', () => {
-  const allocation = allocateSharedExpenses({
-    expenses,
-    policies: [policy('default', 'salesShare', null)],
-    salesByDivisionByMonth: netSalesByMonth(documents, range),
-  });
-  assert.equal(allocation.allocatedTotal, 15000);
-  assert.ok(allocation.byDivision.chicks > 0); // chicks net sales = 2000
-  assert.ok(allocation.byDivision.meds > allocation.byDivision.chicks);
-  assert.equal(allocation.byDivision.chicks + allocation.byDivision.feed + allocation.byDivision.meds, 15000);
-});
-
-test('profit identity holds for fixedPercent, salesShare and equal', () => {
-  for (const method of ['fixedPercent', 'salesShare', 'equal']) {
-    const policies = [policy('default', method, { chicks: 3334, feed: 3333, meds: 3333 })];
-    const stock = replayStock({ documents, items });
-    const profit = computeProfit({ documents, docCosts: stock.docCosts, expenses, policies, range });
-    assert.equal(profit.unallocatedShared, 0, `${method} must allocate everything`);
-    assert.equal(profitIdentityHolds(profit), true, `${method} must satisfy the identity`);
-    const sum = ['chicks', 'feed', 'meds'].reduce((acc, division) => acc + profit.divisions[division].netProfit, 0);
-    assert.equal(sum, profit.companyNetProfit);
-  }
-});
-
-test('company net profit does not depend on the allocation method', () => {
-  const results = ['fixedPercent', 'salesShare', 'equal', 'none'].map((method) => {
-    const stock = replayStock({ documents, items });
-    const policies = [policy('default', method, { chicks: 5000, feed: 3000, meds: 2000 })];
-    return computeProfit({ documents, docCosts: stock.docCosts, expenses, policies, range }).companyNetProfit;
-  });
-  assert.equal(new Set(results).size, 1);
-});
-
-test('without a policy the identity reports unallocated shared expenses', () => {
-  const stock = replayStock({ documents, items });
-  const profit = computeProfit({ documents, docCosts: stock.docCosts, expenses, policies: [], range });
-  assert.equal(profit.policyConfigured, false);
-  assert.equal(profit.unallocatedShared, 15000);
-  assert.equal(profitIdentityHolds(profit), false);
-  assert.equal(profit.companyNetProfit, profit.contributionTotal - profit.sharedExpenses);
-});
-
-test('contribution margin excludes shared expenses and includes direct ones', () => {
-  const stock = replayStock({ documents, items });
-  const profit = computeProfit({ documents, docCosts: stock.docCosts, expenses, policies: [policy('default', 'equal', null)], range });
-  const feed = profit.divisions.feed;
+  const feed = result.divisions.feed;
+  assert.equal(feed.netSales, 110000);
+  assert.equal(feed.cogs, 90000);
+  assert.equal(feed.grossProfit, 20000);
   assert.equal(feed.directExpenses, 2000);
-  assert.equal(feed.contributionMargin, feed.grossProfit - 2000);
-  assert.equal(profit.divisions.chicks.directExpenses, 0);
+  assert.equal(feed.divisionProfit, 18000);
 });
 
-test('income statement rows reconcile to the division net profit', () => {
-  const stock = replayStock({ documents, items });
-  const statement = incomeStatement({
-    division: 'feed',
-    documents,
-    docCosts: stock.docCosts,
-    expenses,
-    policies: [policy('default', 'equal', null)],
-    range,
-  });
-  assert.equal(statement.netProfit, statement.rows.find((row) => row.key === 'contributionMargin').amount - statement.allocatedShared);
+test('shared expenses never reach a division and are subtracted once from the company', () => {
+  const result = profit();
+  assert.equal(result.sharedExpenses, 15000);
+  const sumOfDivisions = result.divisions.chicks.divisionProfit
+    + result.divisions.feed.divisionProfit
+    + result.divisions.meds.divisionProfit;
+  assert.equal(result.divisionProfitTotal, sumOfDivisions);
+  assert.equal(result.companyNetProfit, sumOfDivisions - 15000);
+  assert.equal(profitIdentityHolds(result), true);
+});
+
+test('the allocation fields are gone from the profit result', () => {
+  const result = profit();
+  assert.equal(result.allocation, undefined);
+  assert.equal(result.unallocatedShared, undefined);
+  assert.equal(result.divisions.chicks.allocatedShared, undefined);
+  assert.equal(result.divisions.chicks.netProfit, undefined);
+});
+
+test('an invoice discount in EGP reduces net sales and the division profit', () => {
+  const discounted = [
+    ...documents,
+    doc('s4', 'sale', 'chicks', 'i1', '2026-01-09', 100000, 2000, 'كتكوت', { invoiceDiscount: { type: 'amount', value: 50000 } }),
+  ];
+  const stock = replayStock({ documents: discounted, items });
+  const result = computeProfit({ documents: discounted, docCosts: stock.docCosts, expenses, range });
+  const totals = computeDocumentTotals(discounted.find((row) => row.id === 's4'));
+  assert.equal(totals.total, 150000);
+  assert.equal(totals.invoiceDiscountAmount, 50000);
+  assert.equal(result.divisions.chicks.sales, 350000);
+  assert.equal(result.divisions.chicks.discounts, 50000);
+  assert.equal(result.divisions.chicks.netSales, 300000);
+});
+
+test('a sale return reduces net sales and gives the cost back', () => {
+  const withReturn = [
+    ...documents,
+    {
+      ...doc('r1', 'saleReturn', 'chicks', 'i1', '2026-01-10', 40000, 2000, 'كتكوت', { sourceDocumentId: 's1' }),
+      lines: [{ itemId: 'i1', qty3: 40000, unitPrice: 2000, unit: 'كتكوت', discountType: 'amount', discountValue: 0, sourceLineIndex: 0 }],
+    },
+  ];
+  const stock = replayStock({ documents: withReturn, items });
+  const result = computeProfit({ documents: withReturn, docCosts: stock.docCosts, expenses, range });
+  assert.equal(result.divisions.chicks.saleReturns, 80000);
+  assert.equal(result.divisions.chicks.netSales, 120000);
+  assert.equal(result.divisions.chicks.cogs, 60000);
+  assert.equal(result.divisions.chicks.divisionProfit, 60000);
+});
+
+test('the division income statement ends at division profit', () => {
+  const statement = incomeStatement({ division: 'feed', documents, docCosts: replayStock({ documents, items }).docCosts, expenses, range });
+  const keys = statement.rows.map((row) => row.key);
+  assert.deepEqual(keys, ['sales', 'discounts', 'saleReturns', 'compensations', 'netSales', 'cogs', 'grossProfit', 'directExpenses', 'divisionProfit']);
+  assert.equal(statement.rows.find((row) => row.key === 'divisionProfit').amount, 18000);
+  assert.equal(statement.divisionProfit, 18000);
+});
+
+test('the consolidated income statement carries the three divisions, shared and company net', () => {
+  const statement = companyIncomeStatement({ documents, docCosts: replayStock({ documents, items }).docCosts, expenses, range });
+  assert.equal(statement.divisions.length, 3);
+  assert.equal(statement.sharedExpenses, 15000);
+  assert.equal(statement.divisionProfitTotal, statement.divisions.reduce((sum, row) => sum + row.divisionProfit, 0));
+  assert.equal(statement.companyNetProfit, statement.divisionProfitTotal - statement.sharedExpenses);
+});
+
+test('a period with no documents yields zeros, not NaN', () => {
+  const empty = computeDivisionRevenue({ division: 'chicks', documents: [], docCosts: new Map(), expenses: [], range });
+  assert.equal(empty.netSales, 0);
+  assert.equal(empty.divisionProfit, 0);
 });

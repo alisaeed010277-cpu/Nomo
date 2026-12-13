@@ -1,15 +1,15 @@
 // Items, stock on hand, stock card and lots.
 
-import { DIVISIONS, DIVISION_IDS, itemAltUnits } from '../../config/divisions.js';
+import { DIVISIONS, DIVISION_IDS, itemAltUnits, itemDisplayName, itemIdentityKey } from '../../config/divisions.js';
 import { normalizeArabic } from '../../domain/search.js';
 import { can } from '../../auth/permissions.js';
 import { unitsForItem } from '../../domain/qty.js';
-import { costPerBaseUnit } from '../../domain/stock.js';
+import { costPerBaseUnit, expiryRows } from '../../domain/stock.js';
 import { t } from '../../i18n/ar.js';
 import { money, qty, date as fmtDate, digits, today } from '../format.js';
 import {
   el, frag, clear, pageHeader, card, button, iconButton, field, textInput, numberInput,
-  emptyState, chip, dataTable, segmented, sectionTitle, afterSave,
+  emptyState, chip, dataTable, segmented, sectionTitle, afterSave, selectInput,
 } from '../components.js';
 import { openSheet, confirmSheet, closeTopSheet } from '../sheet.js';
 import { toast } from '../toast.js';
@@ -27,12 +27,12 @@ export async function renderList(ctx) {
   function rows() {
     const needle = normalizeArabic(state.search);
     return items
-      .filter((item) => (needle ? normalizeArabic(item.name).includes(needle) : true))
+      .filter((item) => (needle ? normalizeArabic(itemDisplayName(item)).includes(needle) : true))
       .map((item) => {
         const stock = derived.stock.itemState.get(item.id);
         return { ...item, onHand: stock ? stock.qty3 : 0, value: stock ? stock.valuePiasters : 0, provisional: stock ? stock.provisional : false };
       })
-      .sort((a, b) => a.name.localeCompare(b.name, 'ar'));
+      .sort((a, b) => itemDisplayName(a).localeCompare(itemDisplayName(b), 'ar'));
   }
 
   function renderRows() {
@@ -64,7 +64,7 @@ export async function renderList(ctx) {
           const suffix = division === 'consolidated' ? ` (${t(`divisions.${item.division}`)})` : '';
           const low = item.tracksStock !== false && item.minStock && item.onHand <= item.minStock;
           return el('span', { class: 'cell-stack' },
-            el('span', {}, `${item.name}${suffix}`),
+            el('span', {}, `${itemDisplayName(item)}${suffix}`),
             low ? chip(t('items.lowStock'), 'warning') : null);
         }
         if (column.key === 'onHand') {
@@ -110,6 +110,7 @@ export async function renderList(ctx) {
 
 export async function openEditor(ctx, { division, item }) {
   const { store } = ctx;
+  const dataset = await store.loadDataset();
   const isEdit = Boolean(item);
   const draft = {
     division: item ? item.division : division,
@@ -131,19 +132,36 @@ export async function openEditor(ctx, { division, item }) {
     const config = DIVISIONS[draft.division];
     if (!config) return;
     for (const attr of config.attrs) {
-      attrsNode.appendChild(field({
-        label: attr.labelAr,
-        control: attr.type === 'number'
-          ? numberInput({
-            value: draft.attrs[attr.key] || 0,
-            scale: 3,
-            onChange: (value) => {
-              draft.attrs[attr.key] = value;
-              renderUnits();
-            },
-          })
-          : textInput({ value: draft.attrs[attr.key] || '', onInput: (value) => { draft.attrs[attr.key] = value; } }),
-      }));
+      let control;
+      if (attr.type === 'number') {
+        control = numberInput({
+          value: draft.attrs[attr.key] || 0,
+          scale: attr.scale === undefined ? 0 : attr.scale,
+          onChange: (value) => {
+            draft.attrs[attr.key] = value;
+            renderUnits();
+            renderPreview();
+          },
+        });
+      } else if (attr.type === 'select') {
+        control = selectInput({
+          options: [{ value: '', label: t('common.none') }, ...(attr.options || []).map((option) => ({ value: option, label: option }))],
+          value: draft.attrs[attr.key] || '',
+          onChange: (value) => {
+            draft.attrs[attr.key] = value;
+            renderPreview();
+          },
+        });
+      } else {
+        control = textInput({
+          value: draft.attrs[attr.key] || '',
+          onInput: (value) => {
+            draft.attrs[attr.key] = value;
+            renderPreview();
+          },
+        });
+      }
+      attrsNode.appendChild(field({ label: attr.labelAr, control }));
     }
   };
 
@@ -172,6 +190,8 @@ export async function openEditor(ctx, { division, item }) {
         draft.division = id;
         draft.baseUnit = DIVISIONS[id].baseUnitAr;
         draft.tracksStock = DIVISIONS[id].defaultTracksStock;
+        draft.attrs = {};
+        renderPreview();
         divisionPicker.querySelectorAll('button').forEach((node, index) => {
           node.classList.toggle('segmented__item--active', DIVISION_IDS[index] === id);
         });
@@ -182,10 +202,16 @@ export async function openEditor(ctx, { division, item }) {
   }
 
   body.appendChild(field({ label: t('items.division'), control: divisionPicker }));
-  body.appendChild(field({ label: t('items.name'), control: textInput({ value: draft.name, onInput: (value) => { draft.name = value; } }) }));
+  const previewNode = el('p', { class: 'muted' });
+  const renderPreview = () => {
+    previewNode.textContent = itemDisplayName({ ...draft, division: draft.division });
+  };
+  body.appendChild(field({ label: t('items.name'), control: textInput({ value: draft.name, onInput: (value) => { draft.name = value; renderPreview(); } }) }));
+  body.appendChild(previewNode);
   body.appendChild(field({
     label: t('items.baseUnit'),
-    control: textInput({ value: draft.baseUnit, onInput: (value) => { draft.baseUnit = value; } }),
+    control: el('p', { class: 'mono' }, draft.baseUnit),
+    hint: t('items.baseUnitHint'),
   }));
   body.appendChild(sectionTitle(t('items.attributes')));
   body.appendChild(attrsNode);
@@ -219,6 +245,7 @@ export async function openEditor(ctx, { division, item }) {
 
   renderAttrs();
   renderUnits();
+  renderPreview();
 
   openSheet({
     title: isEdit ? t('items.editTitle') : t('items.new'),
@@ -232,6 +259,12 @@ export async function openEditor(ctx, { division, item }) {
         closeOnClick: false,
         onClick: async () => {
           try {
+            const identity = itemIdentityKey(draft);
+            const duplicate = dataset.items.find((row) => row.id !== (item ? item.id : null) && itemIdentityKey(row) === identity);
+            if (duplicate) {
+              toast(t('items.duplicate'), { tone: 'error' });
+              return;
+            }
             if (isEdit) {
               await store.update('items', item.id, draft);
               toast(t('items.updated'), { tone: 'success' });
@@ -263,11 +296,11 @@ export async function renderDetail(ctx) {
   const movements = derived.stock.movements
     .filter((movement) => movement.itemId === item.id)
     .sort((a, b) => (a.date === b.date ? (a.createdAt < b.createdAt ? 1 : -1) : a.date < b.date ? 1 : -1));
-  const lots = (derived.stock.lots.get(item.id) || []).filter((lot) => lot.qty3 > 0);
+  const buckets = expiryRows(derived.stock.expiry, item.id).filter((row) => row.qty3 !== 0);
   const canSeeCost = can('viewCostProfit', item.division);
 
   container.appendChild(pageHeader({
-    title: item.name,
+    title: itemDisplayName(item),
     subtitle: `${t(`divisions.${item.division}`)} · ${item.baseUnit}`,
     actions: frag(
       button({ label: t('common.edit'), tone: 'ghost', onClick: () => openEditor(ctx, { division: item.division, item }) }),
@@ -277,10 +310,10 @@ export async function renderDetail(ctx) {
         onClick: async () => {
           const confirmed = await confirmSheet({
             title: t('items.deleteTitle'),
-            message: t('items.deleteMessage', { name: item.name }),
+            message: t('items.deleteMessage', { name: itemDisplayName(item) }),
             confirmLabel: t('common.delete'),
             requireText: true,
-            expected: item.name,
+            expected: itemDisplayName(item),
             expectedLabel: t('parties.typeNameToConfirm'),
             tone: 'danger',
           });
@@ -309,25 +342,29 @@ export async function renderDetail(ctx) {
         stock.provisional ? el('span', { class: 'kpi__hint' }, t('items.provisionalCost')) : null)
       : null));
 
-  if (item.division === 'meds' && lots.length) {
+  if (item.division === 'meds') {
     container.appendChild(card({
-      title: t('items.lots'),
-      children: dataTable({
-        columns: [
-          { key: 'lotNo', label: t('documents.lotNo') },
-          { key: 'expiry', label: t('documents.expiry') },
-          { key: 'qty3', label: t('items.onHand'), align: 'end' },
-        ],
-        rows: lots,
-        renderCell: (lot, column) => {
-          if (column.key === 'expiry') {
-            const days = Math.floor((new Date(`${lot.expiry}T00:00:00Z`) - new Date(`${today()}T00:00:00Z`)) / 86400000);
-            return el('span', { class: days <= 30 ? 'text-negative' : '' }, `${fmtDate(lot.expiry)} (${digits(days)} ${t('common.days')})`);
-          }
-          if (column.key === 'qty3') return qty(lot.qty3, item.baseUnit);
-          return lot.lotNo || '—';
-        },
-      }),
+      title: t('items.expiryBuckets'),
+      subtitle: t('items.expiryHint'),
+      children: buckets.length
+        ? dataTable({
+          columns: [
+            { key: 'expiry', label: t('items.expiryBucket') },
+            { key: 'qty3', label: t('items.onHand'), align: 'end' },
+          ],
+          rows: buckets,
+          renderCell: (row, column) => {
+            if (column.key === 'expiry') {
+              if (row.unallocated) return el('span', { class: 'text-negative' }, t('items.unallocated'));
+              if (row.undated) return el('span', { class: 'muted' }, t('items.undated'));
+              const days = Math.floor((new Date(`${row.expiry}T00:00:00Z`) - new Date(`${today()}T00:00:00Z`)) / 86400000);
+              return el('span', { class: days <= 30 ? 'text-negative' : '' }, `${fmtDate(row.expiry)} (${digits(days)} ${t('common.days')})`);
+            }
+            if (column.key === 'qty3') return qty(row.qty3, item.baseUnit);
+            return '';
+          },
+        })
+        : emptyState({ title: t('items.noExpiryBuckets') }),
     }));
   }
 

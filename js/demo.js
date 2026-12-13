@@ -1,15 +1,22 @@
 // Demo data: deterministic, realistic, three months, three divisions.
 // Runs only in the separate demo database (ptDemo) and never touches real data.
 //
-// The numbers are built the way a real poultry-supplies trader works: about
-// 600 thousand EGP of sales a month, stock bought in the supplier's bulk unit
-// (ألف كتكوت / شيكارة علف / كرتونة أدوية) and sold in the base unit, suppliers
-// paid down every week, customers collected every few days, and a small old
-// opening balance left on a few parties so aging has a real 90+ bucket.
+// The numbers are built the way a real poultry-supplies trader works (M3 units):
+// chicks by count, feed by the sack (شيكارة), medicines by the pack (عبوة) with an
+// expiry month/year and no lot. Suppliers are paid down every week, customers collected
+// every few days, a few cheques are received and cleared, and a small old opening
+// balance is left on a few parties so aging has a real 61+ bucket.
 
-import { DIVISION_IDS } from './config/divisions.js';
+import { DIVISION_IDS, itemAltUnits } from './config/divisions.js';
 import { normalizeArabic } from './domain/search.js';
 import { addDays, today } from './ui/format.js';
+
+/** ISO date of the last day of the month that contains the given date. */
+function endOfMonthIso(iso) {
+  const text = String(iso).slice(0, 7);
+  const [year, month] = text.split('-').map(Number);
+  return new Date(Date.UTC(year, month, 0)).toISOString().slice(0, 10);
+}
 
 function mulberry32(seed) {
   let state = seed >>> 0;
@@ -37,48 +44,47 @@ const SUPPLIERS = ['مفرخة النيل', 'مصنع الأعلاف الوطن�
 // cost / price are per base unit, in piasters.
 const ITEMS = {
   chicks: [
-    { name: 'كتكوت كوب 500', strain: 'Cobb 500', hatchery: 'مفرخة النيل', cost: 1500, price: 1800, unit: 'كتكوت' },
-    { name: 'كتكوت روص 308', strain: 'Ross 308', hatchery: 'مفرخة الدلتا', cost: 1550, price: 1850, unit: 'كتكوت' },
-    { name: 'كتكوت هبرد', strain: 'Hubbard', hatchery: 'مفرخة النيل', cost: 1450, price: 1750, unit: 'كتكوت' },
+    { name: 'كتكوت كوب 500', strain: 'Cobb 500', cost: 1500, price: 1800, unit: 'كتكوت' },
+    { name: 'كتكوت روص 308', strain: 'Ross 308', cost: 1550, price: 1850, unit: 'كتكوت' },
+    { name: 'كتكوت هبرد', strain: 'Hubbard', cost: 1450, price: 1750, unit: 'كتكوت' },
   ],
   feed: [
-    { name: 'علف بادي 23%', stage: 'بادي', pack: 50, cost: 1900, price: 2200, unit: 'كيلو' },
-    { name: 'علف نامي 21%', stage: 'نامي', pack: 50, cost: 1800, price: 2100, unit: 'كيلو' },
-    { name: 'علف ناهي 19%', stage: 'ناهي', pack: 50, cost: 1700, price: 2000, unit: 'كيلو' },
+    { name: 'علف بادي 23%', stage: 'بادي', pack: 50, bagsPerTon: 20, cost: 95000, price: 110000, unit: 'شيكارة' },
+    { name: 'علف نامي 21%', stage: 'نامي', pack: 50, bagsPerTon: 20, cost: 90000, price: 105000, unit: 'شيكارة' },
+    { name: 'علف ناهي 19%', stage: 'ناهي', pack: 50, bagsPerTon: 20, cost: 85000, price: 100000, unit: 'شيكارة' },
   ],
   meds: [
-    { name: 'أموكسيسيلين 10%', ingredient: 'أموكسيسيلين', maker: 'الشفاء', form: 'عبوة', cost: 4500, price: 6000, unit: 'عبوة' },
-    { name: 'فيتامين أ د ه', ingredient: 'فيتامينات', maker: 'الشفاء', form: 'عبوة', cost: 3200, price: 4300, unit: 'عبوة' },
-    { name: 'مضاد كوكسيديا', ingredient: 'تولترازوريل', maker: 'النيل', form: 'عبوة', cost: 5500, price: 7200, unit: 'عبوة' },
+    { name: 'أموكسيسيلين', packSize: 250, packUnit: 'مل', ingredient: 'أموكسيسيلين', maker: 'الشفاء', cost: 9000, price: 12500, unit: 'عبوة' },
+    { name: 'فيتامين أ د ه', packSize: 500, packUnit: 'جم', ingredient: 'فيتامينات', maker: 'الشفاء', cost: 6500, price: 8800, unit: 'عبوة' },
+    { name: 'مضاد كوكسيديا', packSize: 1, packUnit: 'لتر', ingredient: 'تولترازوريل', maker: 'النيل', cost: 11000, price: 14500, unit: 'عبوة' },
   ],
 };
 
 // How the division buys and sells. qty3 is thousandths of the line's unit.
 const PLAN = {
   chicks: {
-    // sold in the base unit (كتكوت), bought by the thousand
+    // sold and bought by count (كتكوت)
     saleQty: [120, 320],
     salePriceSpread: 0.03,
-    buyUnitIndex: 0,
     buyFactor: 1000,
     coverDays: 10,
     lowStock: 5,
     openingBalance: [20, 40],
   },
   feed: {
-    saleQty: [70, 260],
+    // sold and bought by the sack (شيكارة)
+    saleQty: [6, 24],
     salePriceSpread: 0.03,
-    buyUnitIndex: 0, // شيكارة 50 كيلو
-    buyFactor: 50,
+    buyFactor: 100,
     coverDays: 10,
     lowStock: 5,
     openingBalance: [25, 60],
   },
   meds: {
-    saleQty: [25, 95],
+    // sold and bought by the pack (عبوة)
+    saleQty: [2, 9],
     salePriceSpread: 0.04,
-    buyUnitIndex: 0, // كرتونة 12 عبوة
-    buyFactor: 12,
+    buyFactor: 24,
     coverDays: 12,
     lowStock: 6,
     openingBalance: [15, 35],
@@ -165,21 +171,17 @@ export async function generateDemoData(store) {
         name: row.name,
         nameNormalized: normalizeArabic(row.name),
         baseUnit: row.unit,
-        altUnits: division === 'chicks'
-          ? [{ name: 'ألف', factor: 1000 }]
-          : division === 'feed'
-            ? [{ name: 'شيكارة', factor: row.pack }, { name: 'طن', factor: 1000 }]
-            : [{ name: 'كرتونة', factor: 12 }],
+        altUnits: itemAltUnits(division, row),
         defaultSalePrice: row.price,
         defaultCost: row.cost,
-        minStock: division === 'meds' ? 50 : 200,
+        minStock: division === 'meds' ? 20 : division === 'feed' ? 40 : 200,
         tracksStock: true,
         active: true,
         attrs: division === 'chicks'
-          ? { strain: row.strain, hatchery: row.hatchery }
+          ? { strain: row.strain }
           : division === 'feed'
-            ? { stage: row.stage, packWeightKg: row.pack }
-            : { activeIngredient: row.ingredient, manufacturer: row.maker, form: row.form },
+            ? { stage: row.stage, packWeightKg: row.pack, bagsPerTon: row.bagsPerTon }
+            : { packSize: row.packSize, packUnit: row.packUnit, activeIngredient: row.ingredient, manufacturer: row.maker },
       });
       items[division].push(item);
     }
@@ -188,6 +190,7 @@ export async function generateDemoData(store) {
   // running books, so purchases follow sales and payments follow balances
   const stock = new Map(); // itemId -> base units on hand
   const soldToday = new Map(); // itemId -> base units sold, for the stock cover
+  const pendingCheques = [];
   const owedToSupplier = { chicks: 0, feed: 0, meds: 0 };
   const owedByCustomer = { chicks: 0, feed: 0, meds: 0 };
   for (const division of DIVISION_IDS) for (const item of items[division]) stock.set(item.id, 0);
@@ -210,11 +213,10 @@ export async function generateDemoData(store) {
         const onHand = stock.get(item.id) || 0;
         const dailyUse = Math.max(1, soldToday.get(item.id) || sellQty(division, item));
         if (onHand > dailyUse * plan.lowStock) continue;
-        const coverUnits = Math.round((dailyUse * plan.coverDays) / 100) * 100;
-        const bulkFactor = item.altUnits[0].factor;
-        const bulkQty = Math.max(1, Math.round(coverUnits / bulkFactor));
-        const unitPrice = Math.round(item.defaultCost * bulkFactor);
-        const qty3 = bulkQty * 1000; // thousandths of the bulk unit
+        const coverUnits = Math.max(plan.buyFactor, Math.round((dailyUse * plan.coverDays) / plan.buyFactor) * plan.buyFactor);
+        const bulkQty = coverUnits;
+        const unitPrice = Math.round(item.defaultCost * (1 + (random() - 0.5) * 0.04));
+        const qty3 = bulkQty * 1000; // thousandths of the base unit
         const gross = Math.round((qty3 / 1000) * unitPrice);
         const paidNow = random() > 0.65 ? Math.round(gross * 0.3) : 0;
         await store.createDocument({
@@ -226,19 +228,16 @@ export async function generateDemoData(store) {
           lines: [{
             itemId: item.id,
             qty3,
-            unit: item.altUnits[0].name,
+            unit: item.baseUnit,
             unitPrice,
-            discountType: 'amount',
-            discountValue: 0,
-            lotNo: division === 'meds' ? `L${1000 + dayOffset}${item.id.slice(-2)}` : '',
-            expiry: division === 'meds' ? addDays(date, 400) : '',
+            expiry: division === 'meds' ? endOfMonthIso(addDays(date, 330)) : '',
           }],
           invoiceDiscount: { type: 'amount', value: 0 },
           paidNow,
           paidAccountId: paidNow ? account().id : null,
           notes: '',
         });
-        stock.set(item.id, onHand + bulkQty * bulkFactor);
+        stock.set(item.id, onHand + bulkQty);
         owedToSupplier[division] += gross - paidNow;
       }
 
@@ -262,10 +261,6 @@ export async function generateDemoData(store) {
             qty3: qty * 1000,
             unit: item.baseUnit,
             unitPrice: price,
-            discountType: 'amount',
-            discountValue: 0,
-            lotNo: '',
-            expiry: '',
           }],
           invoiceDiscount: random() > 0.88 ? { type: 'amount', value: between(1, 4) * 10000 } : { type: 'amount', value: 0 },
           paidNow,
@@ -293,10 +288,6 @@ export async function generateDemoData(store) {
             qty3: qty * 1000,
             unit: item.baseUnit,
             unitPrice: item.defaultSalePrice,
-            discountType: 'amount',
-            discountValue: 0,
-            lotNo: '',
-            expiry: '',
           }],
           invoiceDiscount: { type: 'amount', value: 0 },
           paidNow: 0,
@@ -345,6 +336,43 @@ export async function generateDemoData(store) {
             allocations: [],
           });
           owedToSupplier[division] -= amount;
+        }
+      }
+
+      // --- cheques: received from a customer, cleared a few weeks later -----
+      if (dayOffset % 9 === 4) {
+        const customer = pick(customers[division]);
+        const amount = Math.round(between(15, 45) * 100000);
+        await store.create('payments', {
+          division,
+          partyId: customer.id,
+          role: 'customer',
+          direction: 'in',
+          amount,
+          discount: 0,
+          accountId: null,
+          method: 'cheque',
+          cheque: {
+            number: String(300000 + dayOffset * 7 + division.length),
+            bankName: pick(['بنك مصر', 'البنك الأهلي', 'بنك القاهرة']),
+            dueDate: addDays(date, 30),
+            status: 'pending',
+            statusDate: null,
+            clearedAccountId: null,
+          },
+          date,
+          note: '',
+          allocations: [],
+        });
+        pendingCheques.push({ division, amount, date });
+      }
+      if (pendingCheques.length && dayOffset % 11 === 0) {
+        const cheque = pendingCheques.shift();
+        const stored = (await store.list('payments')).find((payment) => payment.method === 'cheque' && payment.division === cheque.division && payment.cheque && payment.cheque.status === 'pending');
+        if (stored) {
+          await store.update('payments', stored.id, {
+            cheque: { ...stored.cheque, status: 'cleared', statusDate: date, clearedAccountId: account().id },
+          });
         }
       }
 

@@ -6,6 +6,7 @@ import { storageStatus, requestPersistentStorage } from '../../backup.js';
 import { isBackendConfigured, apiBase } from '../../config/backend.js';
 import { t } from '../../i18n/ar.js';
 import { digits, money, today } from '../format.js';
+import { toWesternDigits } from '../../domain/money.js';
 import {
   el, frag, clear, pageHeader, card, button, field, textInput, numberInput, segmented,
   chip, iconButton, emptyState, sectionTitle,
@@ -18,7 +19,7 @@ const THEME_KEY = 'pt-theme';
 
 export async function render(ctx) {
   const { store, container } = ctx;
-  const settings = await store.settings();
+  let settings = await store.settings();
   const meta = {
     quickUnlock: (await store.getMeta('quickUnlock', null)) || { enabled: false, salt: '', hash: '', iterations: 0 },
     schemaVersion: await store.getMeta('schemaVersion', SCHEMA_VERSION),
@@ -222,6 +223,106 @@ export async function render(ctx) {
   };
   renderBehaviour();
   body.appendChild(card({ title: t('settings.behaviour'), children: negativeNode }));
+
+  // --- M3: credit terms, cheque timing, medicines expiry ------------------
+  const m3Node = el('div', { class: 'stack' });
+  const renderM3 = () => {
+    clear(m3Node);
+    m3Node.appendChild(el('div', { class: 'grid-2' },
+      field({
+        label: t('credit.defaultCustomer'),
+        control: numberInput({
+          value: settings.private.creditDaysCustomer,
+          scale: 0,
+          onChange: async (value) => {
+            await store.saveSettings('private', { creditDaysCustomer: value || 35 });
+            settings = await store.settings();
+            toast(t('common.saved'), { tone: 'success' });
+          },
+        }),
+      }),
+      field({
+        label: t('credit.defaultSupplier'),
+        control: numberInput({
+          value: settings.private.creditDaysSupplier,
+          scale: 0,
+          onChange: async (value) => {
+            await store.saveSettings('private', { creditDaysSupplier: value || 30 });
+            settings = await store.settings();
+            toast(t('common.saved'), { tone: 'success' });
+          },
+        }),
+      })));
+    m3Node.appendChild(field({
+      label: t('settings.chequeMode'),
+      control: segmented({
+        options: [
+          { value: 'receipt', label: t('settings.chequeReceipt') },
+          { value: 'clearing', label: t('settings.chequeClearing') },
+        ],
+        value: settings.private.chequeBalanceAt || 'receipt',
+        onChange: async (value) => {
+          await store.saveSettings('private', { chequeBalanceAt: value });
+          settings = await store.settings();
+          await ctx.store.refreshDerivedStores();
+          toast(t('common.saved'), { tone: 'success' });
+          renderM3();
+        },
+      }),
+      hint: t('settings.chequeModeHint'),
+    }));
+    m3Node.appendChild(el('label', { class: 'checkbox' },
+      el('input', {
+        type: 'checkbox',
+        checked: settings.private.medsExpiryRequired !== false,
+        onChange: async (event) => {
+          await store.saveSettings('private', { medsExpiryRequired: event.target.checked });
+          settings = await store.settings();
+          toast(t('common.saved'), { tone: 'success' });
+        },
+      }),
+      el('span', { class: 'checkbox__label' }, t('settings.medsExpiry'))));
+    m3Node.appendChild(el('label', { class: 'checkbox' },
+      el('input', {
+        type: 'checkbox',
+        checked: settings.private.showInvoiceBalances !== false,
+        onChange: async (event) => {
+          await store.saveSettings('private', { showInvoiceBalances: event.target.checked });
+          settings = await store.settings();
+          toast(t('common.saved'), { tone: 'success' });
+        },
+      }),
+      el('span', { class: 'checkbox__label' }, t('settings.invoiceBalances'))));
+    m3Node.appendChild(field({
+      label: t('settings.expiryThresholds'),
+      control: textInput({
+        value: (settings.private.nearExpiryThresholds || []).join(', '),
+        onInput: () => {},
+        onEnter: () => {},
+      }),
+      hint: t('settings.expiryThresholdsHint'),
+    }));
+    const saveThresholds = button({
+      label: t('common.save'),
+      tone: 'ghost',
+      size: 'sm',
+      onClick: async () => {
+        const input = m3Node.querySelector('input.input');
+        const values = String(input && input.value ? input.value : '')
+          .split(/[,\s\u060C]+/)
+          .map((value) => Number(toWesternDigits(value).trim()))
+          .filter((value) => Number.isInteger(value) && value > 0 && value <= 3650);
+        if (!values.length) return;
+        await store.saveSettings('private', { nearExpiryThresholds: values.slice(0, 6) });
+        settings = await store.settings();
+        toast(t('common.saved'), { tone: 'success' });
+        renderM3();
+      },
+    });
+    m3Node.appendChild(el('div', { class: 'row-actions' }, saveThresholds));
+  };
+  renderM3();
+  body.appendChild(card({ title: t('settings.credit'), children: m3Node }));
 
   // --- security ----------------------------------------------------------
   body.appendChild(card({

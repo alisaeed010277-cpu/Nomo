@@ -1,8 +1,9 @@
-// Expenses: direct and shared, recurring templates, and the shared-expense allocation policy.
+// Expenses: shared (المجمّع only) and direct (inside a division), plus recurring
+// templates. M3 removed the allocation policy screen: shared expenses are never split
+// across divisions. js/domain/allocation.js stays on disk DORMANT (imported nowhere).
 
 import { DIVISION_IDS, SHARED } from '../../config/divisions.js';
-import { allocateSharedExpenses, ALLOCATION_METHODS, isPolicyValid, policyForCategory, resolvePolicy } from '../../domain/allocation.js';
-import { netSalesByMonth, computeProfit } from '../../domain/profit.js';
+import { computeProfit } from '../../domain/profit.js';
 import { t } from '../../i18n/ar.js';
 import { money, date as fmtDate, today, digits, monthLabel, startOfMonth, endOfMonth } from '../format.js';
 import {
@@ -19,7 +20,7 @@ export async function render(ctx) {
   const dataset = await store.loadDataset();
   const settings = await store.settings();
   const state = { tab: 'list' };
-  // shared expenses and the allocation policy belong to المجمّع, not to a division
+  // shared expenses belong to المجمّع, not to a division
   const isConsolidated = ctx.route && ctx.route.division === 'consolidated';
 
   const tabsNode = el('div');
@@ -29,7 +30,7 @@ export async function render(ctx) {
     { value: 'list', label: t('expenses.tabList') },
     { value: 'recurring', label: t('expenses.tabRecurring') },
   ];
-  if (isConsolidated) tabs.push({ value: 'allocation', label: t('expenses.tabAllocation') });
+
 
   function renderTabs() {
     clear(tabsNode);
@@ -39,8 +40,7 @@ export async function render(ctx) {
   function renderBody() {
     clear(bodyNode);
     if (state.tab === 'list') renderList();
-    else if (state.tab === 'recurring') renderRecurring();
-    else renderAllocation();
+    else renderRecurring();
   }
 
   function visibleExpenses() {
@@ -104,91 +104,6 @@ export async function render(ctx) {
           },
         })
         : emptyState({ title: t('expenses.noTemplates'), hint: t('expenses.noTemplatesHint') }),
-    }));
-  }
-
-  function renderAllocation() {
-    const policies = dataset.allocationPolicies;
-    const month = today().slice(0, 7);
-    const monthExpenses = dataset.expenses.filter((expense) => expense.scope === 'shared' && expense.date.slice(0, 7) === month);
-    const allocation = allocateSharedExpenses({
-      expenses: monthExpenses,
-      policies,
-      salesByDivisionByMonth: netSalesByMonth(dataset.documents, { from: startOfMonth(today()), to: endOfMonth(today()) }),
-    });
-    const defaultPolicy = resolvePolicy(policies, 'default', month);
-
-    bodyNode.appendChild(card({
-      title: t('allocation.defaultPolicy'),
-      subtitle: defaultPolicy
-        ? `${t(`allocation.methods.${defaultPolicy.method}`)} · ${t('allocation.from')} ${monthLabel(defaultPolicy.effectiveFrom)}`
-        : t('allocation.noPolicy'),
-      actions: button({ label: t('allocation.edit'), tone: 'ghost', onClick: () => openPolicySheet(ctx, { policies, scope: 'default', categories: settings.private.categories }) }),
-      children: el('p', { class: 'muted' }, t('allocation.defaultPolicyHint')),
-    }));
-
-    const sharedCategories = settings.private.categories.shared;
-    const categoryRows = sharedCategories.map((category) => {
-      const policy = policyForCategory(policies, category, month);
-      const own = policies.find((row) => row.scope === category);
-      return {
-        category,
-        policy,
-        own: Boolean(own),
-        method: policy ? t(`allocation.methods.${policy.method}`) : t('allocation.notSet'),
-      };
-    });
-    bodyNode.appendChild(card({
-      title: t('allocation.categoryOverrides'),
-      subtitle: t('allocation.categoryOverridesHint'),
-      children: dataTable({
-        columns: [
-          { key: 'category', label: t('reports.columns.category') },
-          { key: 'method', label: t('allocation.method') },
-          { key: 'action', label: '' },
-        ],
-        rows: categoryRows,
-        renderCell: (row, column) => {
-          if (column.key === 'method') return row.own ? chip(row.method, 'info') : el('span', { class: 'muted' }, `${row.method} (${t('allocation.inherited')})`);
-          if (column.key === 'action') {
-            return button({
-              label: t('allocation.edit'),
-              tone: 'ghost',
-              size: 'sm',
-              onClick: () => openPolicySheet(ctx, { policies, scope: row.category, categories: settings.private.categories }),
-            });
-          }
-          return row.category;
-        },
-      }),
-    }));
-
-    bodyNode.appendChild(card({
-      title: t('allocation.preview', { month: monthLabel(month) }),
-      children: frag(
-        !allocation.policyConfigured
-          ? el('p', { class: 'banner banner--warning' }, t('allocation.notConfiguredBanner'))
-          : null,
-        dataTable({
-          columns: [
-            { key: 'category', label: t('reports.columns.category') },
-            { key: 'total', label: t('common.total'), align: 'end' },
-            { key: 'chicks', label: t('divisions.chicks'), align: 'end' },
-            { key: 'feed', label: t('divisions.feed'), align: 'end' },
-            { key: 'meds', label: t('divisions.meds'), align: 'end' },
-          ],
-          rows: allocation.byCategory,
-          renderCell: (row, column) => {
-            if (column.key === 'category') return `${row.category}${row.allocated ? '' : ` · ${t('allocation.notAllocated')}`}`;
-            if (column.key === 'total') return money(row.total);
-            if (row.shares) return money(row.shares[column.key]);
-            return '—';
-          },
-        }),
-        el('div', { class: 'totals-summary' },
-          el('div', { class: 'summary-row' }, el('span', {}, t('allocation.sharedTotal')), el('strong', {}, money(allocation.sharedTotal))),
-          el('div', { class: 'summary-row' }, el('span', {}, t('allocation.allocatedTotal')), el('strong', {}, money(allocation.allocatedTotal))),
-          el('div', { class: 'summary-row summary-row--strong' }, el('span', {}, t('allocation.unallocated')), el('strong', {}, money(allocation.unallocated))))),
     }));
   }
 
@@ -393,79 +308,3 @@ async function openPostMonthSheet(ctx, { templates, settings }) {
   });
 }
 
-function openPolicySheet(ctx, { policies, scope, categories }) {
-  const { store } = ctx;
-  const month = today().slice(0, 7);
-  const existing = policies.find((policy) => policy.scope === scope && String(policy.effectiveFrom).slice(0, 7) === month);
-  const draft = {
-    scope,
-    method: existing ? existing.method : 'fixedPercent',
-    basisPoints: existing ? { ...existing.basisPoints } : { chicks: 3334, feed: 3333, meds: 3333 },
-    effectiveFrom: month,
-  };
-  const body = el('div', { class: 'stack' });
-  const basisNode = el('div', { class: 'stack' });
-  const renderBasis = () => {
-    clear(basisNode);
-    if (draft.method !== 'fixedPercent') return;
-    for (const division of DIVISION_IDS) {
-      basisNode.appendChild(field({
-        label: `${t(`divisions.${division}`)} %`,
-        control: numberInput({
-          value: draft.basisPoints[division],
-          scale: 0,
-          onChange: (value) => { draft.basisPoints[division] = value || 0; },
-        }),
-      }));
-    }
-    const sum = DIVISION_IDS.reduce((acc, division) => acc + Math.trunc(draft.basisPoints[division] || 0), 0);
-    basisNode.appendChild(el('p', { class: sum === 10000 ? 'muted' : 'inline-error' }, t('allocation.basisSum', { sum: digits(sum / 100) })));
-  };
-  body.appendChild(el('p', { class: 'muted' }, scope === 'default' ? t('allocation.defaultPolicyHint') : t('allocation.categoryHint')));
-  body.appendChild(field({
-    label: t('allocation.method'),
-    control: segmented({
-      options: ALLOCATION_METHODS.map((method) => ({ value: method, label: t(`allocation.methods.${method}`) })),
-      value: draft.method,
-      onChange: (value) => { draft.method = value; renderBasis(); },
-    }),
-  }));
-  body.appendChild(basisNode);
-  body.appendChild(field({
-    label: t('allocation.effectiveFrom'),
-    control: monthInput({ value: draft.effectiveFrom, onChange: (value) => { draft.effectiveFrom = value || ''; } }),
-    hint: t('allocation.effectiveFromHint'),
-  }));
-  renderBasis();
-
-  openSheet({
-    title: t('allocation.edit'),
-    content: body,
-    actions: [
-      { label: t('common.cancel'), onClick: () => {} },
-      {
-        label: t('common.save'),
-        primary: true,
-        closeOnClick: false,
-        onClick: async () => {
-          const payload = {
-            scope: draft.scope,
-            method: draft.method,
-            basisPoints: draft.method === 'fixedPercent' ? draft.basisPoints : null,
-            effectiveFrom: `${draft.effectiveFrom}-01`,
-          };
-          try {
-            if (existing) await store.update('allocationPolicies', existing.id, payload);
-            else await store.create('allocationPolicies', payload);
-            toast(t('allocation.saved'), { tone: 'success' });
-            closeTopSheet();
-            ctx.rerender();
-          } catch (error) {
-            const message = error && error.code ? t(error.code) : String(error && error.message ? error.message : error);
-            body.insertBefore(el('p', { class: 'inline-error' }, message), body.firstChild);
-          }
-        },
-      },
-    ],
-  });
-}

@@ -4,8 +4,8 @@ import {
   salesAndPurchasesReport, itemProfitabilityReport, partyProfitabilityReport, agingReport,
   supplierDuesReport, treasuryMovementReport, expensesByCategoryReport, stockValuationReport,
   slowMovingReport, nearExpiryReport, itemsWithoutCostReport, auditReport,
+  chequesReport, incomeStatementReport as buildIncomeStatement, todaySummaryReport,
 } from '../../domain/reports.js';
-import { incomeStatement, computeProfit } from '../../domain/profit.js';
 import { can } from '../../auth/permissions.js';
 import { t } from '../../i18n/ar.js';
 import { money, qty, date as fmtDate, dateTime, digits, today, startOfMonth, endOfMonth, monthLabel } from '../format.js';
@@ -13,6 +13,7 @@ import { el, frag, clear, pageHeader, card, button, field, textInput, emptyState
 import { toast } from '../toast.js';
 
 const REPORT_LIST = [
+  { id: 'todaySummary', titleKey: 'reports.titles.todaySummary', needsCost: false },
   { id: 'sales', titleKey: 'reports.titles.sales', needsCost: false },
   { id: 'purchases', titleKey: 'reports.titles.purchases', needsCost: false },
   { id: 'itemProfitability', titleKey: 'reports.titles.itemProfitability', needsCost: true },
@@ -28,6 +29,7 @@ const REPORT_LIST = [
   { id: 'nearExpiry', titleKey: 'reports.titles.nearExpiry', needsCost: false },
   { id: 'itemsWithoutCost', titleKey: 'reports.titles.itemsWithoutCost', needsCost: true },
   { id: 'incomeStatement', titleKey: 'reports.titles.incomeStatement', needsCost: true },
+  { id: 'cheques', titleKey: 'reports.titles.cheques', needsCost: false },
   { id: 'audit', titleKey: 'reports.titles.audit', needsCost: false, ownerOnly: true },
 ];
 
@@ -36,6 +38,8 @@ export async function render(ctx) {
   const division = route.division;
   const dataset = await store.loadDataset();
   const derived = await store.derived();
+  const settings = await store.settings();
+  const chequeOptions = { chequeBalanceAt: settings.private.chequeBalanceAt };
   const state = { openId: null, period: 'month', from: '', to: '' };
   const bodyNode = el('div', { class: 'stack' });
 
@@ -61,11 +65,11 @@ export async function render(ctx) {
       case 'supplierProfitability':
         return partyProfitabilityReport({ parties: dataset.parties, documents: dataset.documents, docCosts: derived.stock.docCosts, range: r, division, role: 'supplier' });
       case 'customerAging':
-        return agingReport({ parties: dataset.parties, documents: dataset.documents, payments: dataset.payments, openingBalances: dataset.openingBalances, role: 'customer', asOf, division });
+        return agingReport({ parties: dataset.parties, documents: dataset.documents, payments: dataset.payments, openingBalances: dataset.openingBalances, role: 'customer', asOf, division, options: chequeOptions });
       case 'supplierAging':
-        return agingReport({ parties: dataset.parties, documents: dataset.documents, payments: dataset.payments, openingBalances: dataset.openingBalances, role: 'supplier', asOf, division });
+        return agingReport({ parties: dataset.parties, documents: dataset.documents, payments: dataset.payments, openingBalances: dataset.openingBalances, role: 'supplier', asOf, division, options: chequeOptions });
       case 'supplierDues':
-        return supplierDuesReport({ parties: dataset.parties, documents: dataset.documents, payments: dataset.payments, openingBalances: dataset.openingBalances, asOf, division });
+        return supplierDuesReport({ parties: dataset.parties, documents: dataset.documents, payments: dataset.payments, openingBalances: dataset.openingBalances, asOf, division, options: chequeOptions });
       case 'treasury':
         return treasuryMovementReport({ accounts: dataset.accounts, accountBalances: derived.accountBalances.accounts, range: r, division });
       case 'expenses':
@@ -75,11 +79,22 @@ export async function render(ctx) {
       case 'slowMoving':
         return slowMovingReport({ items: dataset.items, documents: dataset.documents, itemState: derived.stock.itemState, division, asOf, days: 60 });
       case 'nearExpiry':
-        return nearExpiryReport({ items: dataset.items, lots: derived.stock.lots, asOf, division });
+        return nearExpiryReport({ items: dataset.items, expiry: derived.stock.expiry, asOf, division, thresholds: settings.private.nearExpiryThresholds });
+      case 'cheques':
+        return chequesReport({ payments: dataset.payments, parties: dataset.parties, division });
+      case 'todaySummary':
+        return todaySummaryReport({
+          documents: dataset.documents,
+          payments: dataset.payments,
+          accounts: dataset.accounts,
+          accountBalances: derived.accountBalances,
+          asOf: r.to,
+          division,
+        });
       case 'itemsWithoutCost':
         return itemsWithoutCostReport({ items: dataset.items, division });
       case 'incomeStatement':
-        return incomeStatementReport(dataset, derived, division, r);
+        return buildIncomeStatement({ documents: dataset.documents, docCosts: derived.stock.docCosts, expenses: dataset.expenses, range: r, division });
       case 'audit':
         return auditReport({ auditLog: dataset.auditLog, range: r, division });
       default:
@@ -93,6 +108,7 @@ export async function render(ctx) {
       .filter((report) => !report.ownerOnly || can('manageUsers'))
       .filter((report) => !report.needsCost || canSeeCost)
       .filter((report) => report.id !== 'nearExpiry' || division === 'meds' || division === 'consolidated')
+      .filter((report) => report.id !== 'treasury' || division === 'consolidated')
       .map((report) => ({
         id: report.id,
         title: t(report.titleKey),
@@ -114,9 +130,7 @@ export async function render(ctx) {
     if (report.meta && report.meta.basis) {
       wrapper.appendChild(el('p', { class: 'muted' }, t(`reports.basis.${report.meta.basis}`)));
     }
-    if (id === 'incomeStatement') {
-      wrapper.appendChild(report.node);
-    } else {
+    {
       const columns = report.columns.map((column) => ({ key: column.key, label: t(column.labelKey), align: column.type === 'money' || column.type === 'qty' || column.type === 'number' || column.type === 'percent' ? 'end' : null }));
       const rows = report.rows;
       wrapper.appendChild(rows.length
@@ -170,7 +184,12 @@ export async function render(ctx) {
         return digits(value);
       case 'bool':
         return value ? t('common.yes') : t('common.no');
+      case 'month':
+        return value ? digits(`${String(value).slice(5, 7)}/${String(value).slice(0, 4)}`) : '—';
       default:
+        if (column && (column.key === 'status' || column.key === 'group' || column.key === 'label') && String(value).indexOf('.') !== -1) {
+          return t(String(value));
+        }
         if (column && column.key === 'user') {
           return value === 'local-owner' ? t('users.owner') : String(value);
         }
@@ -243,62 +262,6 @@ export async function render(ctx) {
   container.appendChild(periodSelector);
   container.appendChild(bodyNode);
   renderBody();
-}
-
-function incomeStatementReport(dataset, derived, division, range) {
-  const targetDivision = division === 'consolidated' ? null : division;
-  const profit = computeProfit({
-    documents: dataset.documents,
-    docCosts: derived.stock.docCosts,
-    expenses: dataset.expenses,
-    policies: dataset.allocationPolicies,
-    range,
-  });
-  const divisions = targetDivision ? [targetDivision] : ['chicks', 'feed', 'meds'];
-  const node = el('div', { class: 'stack' });
-  const rows = [];
-  for (const id of divisions) {
-    const figures = profit.divisions[id];
-    rows.push({ id, label: t(`divisions.${id}`), netSales: figures.netSales, cogs: -figures.cogs, gross: figures.grossProfit, direct: -figures.directExpenses, contribution: figures.contributionMargin, allocated: -figures.allocatedShared, net: figures.netProfit });
-  }
-  const table = el('table', { class: 'table table--compact' });
-  table.appendChild(el('thead', {}, el('tr', {},
-    el('th', {}, ''),
-    el('th', { class: 'align-end' }, t('reports.income.netSales')),
-    el('th', { class: 'align-end' }, t('reports.income.cogs')),
-    el('th', { class: 'align-end' }, t('reports.income.gross')),
-    el('th', { class: 'align-end' }, t('reports.income.direct')),
-    el('th', { class: 'align-end' }, t('reports.income.contribution')),
-    el('th', { class: 'align-end' }, t('reports.income.allocated')),
-    el('th', { class: 'align-end' }, t('reports.income.net')))));
-  const tbody = el('tbody');
-  for (const row of rows) {
-    tbody.appendChild(el('tr', {},
-      el('td', {}, row.label),
-      el('td', { class: 'align-end' }, money(row.netSales)),
-      el('td', { class: 'align-end' }, money(row.cogs)),
-      el('td', { class: 'align-end' }, money(row.gross)),
-      el('td', { class: 'align-end' }, money(row.direct)),
-      el('td', { class: 'align-end' }, money(row.contribution)),
-      el('td', { class: 'align-end' }, money(row.allocated)),
-      el('td', { class: 'align-end' }, el('strong', {}, money(row.net)))));
-  }
-  tbody.appendChild(el('tr', { class: 'table__total' },
-    el('td', {}, t('reports.income.company')),
-    el('td', { class: 'align-end' }, money(profit.netSalesTotal)),
-    el('td', { class: 'align-end' }, money(-profit.cogsTotal)),
-    el('td', { class: 'align-end' }, money(profit.grossProfitTotal)),
-    el('td', { class: 'align-end' }, money(-profit.directExpensesTotal)),
-    el('td', { class: 'align-end' }, money(profit.contributionTotal)),
-    el('td', { class: 'align-end' }, money(-profit.allocatedTotal)),
-    el('td', { class: 'align-end' }, el('strong', {}, money(profit.companyNetProfit)))));
-  table.appendChild(tbody);
-  node.appendChild(table);
-  if (profit.unallocatedShared > 0) {
-    node.appendChild(el('p', { class: 'banner banner--warning' }, t('reports.unallocatedNote', { amount: money(profit.unallocatedShared) })));
-  }
-  node.appendChild(el('p', { class: 'muted' }, t('reports.basis.accrual')));
-  return { id: 'incomeStatement', columns: [], rows: [], totals: {}, node, profit };
 }
 
 function exportCsv(report, filename) {

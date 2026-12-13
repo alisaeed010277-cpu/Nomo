@@ -1,9 +1,16 @@
 // Profit figures. Always derived from documents and expenses, never stored.
 // Accrual basis for profit, cash basis for treasury (see reports.js).
+//
+// M3 profit model (the allocation idea is gone; js/domain/allocation.js stays on disk
+// but is imported by no screen, and no allocationPolicies row is read here):
+//   netSales(division)      = sales - invoice discounts - sale returns
+//   grossProfit(division)   = netSales - COGS
+//   divisionProfit(division)= grossProfit - direct expenses of that division
+//   companyNetProfit        = sum of the three divisionProfit values - shared expenses
+// Shared expenses live only under المجمّع; a division holds only its own direct expenses.
 
 import { DIVISION_IDS } from '../config/divisions.js';
 import { computeDocumentTotals } from './ledger.js';
-import { allocateSharedExpenses, monthOf, zeroShares } from './allocation.js';
 
 export function inRange(date, range) {
   if (!range) return true;
@@ -17,7 +24,7 @@ export function filterByRange(records, range, dateField = 'date') {
   return (records || []).filter((record) => inRange(record[dateField], range));
 }
 
-/** Revenue, cost of goods sold and direct expenses for one division in a period. */
+/** Revenue, cost of goods sold, direct expenses and division profit for one period. */
 export function computeDivisionRevenue({ division, documents, docCosts, expenses, range }) {
   let sales = 0;
   let discounts = 0;
@@ -38,6 +45,7 @@ export function computeDivisionRevenue({ division, documents, docCosts, expenses
       saleReturns += totals.total;
       cogs -= cost;
     } else if (document.type === 'compensation') {
+      // Hidden from the menus since M3; old records still count, exactly as before.
       compensations += totals.total;
       cogs += cost;
     } else if (document.type === 'purchase') {
@@ -52,7 +60,7 @@ export function computeDivisionRevenue({ division, documents, docCosts, expenses
   }
   const netSales = sales - discounts - saleReturns - compensations;
   const grossProfit = netSales - cogs;
-  const contributionMargin = grossProfit - directExpenses;
+  const divisionProfit = grossProfit - directExpenses;
   return {
     division,
     sales,
@@ -64,18 +72,20 @@ export function computeDivisionRevenue({ division, documents, docCosts, expenses
     cogs,
     grossProfit,
     directExpenses,
-    contributionMargin,
+    divisionProfit,
+    // kept under its old name so older callers keep working
+    contributionMargin: divisionProfit,
   };
 }
 
-/** Net sales per division per month, computed from documents (input for salesShare). */
+/** Net sales per division per month, computed from documents. */
 export function netSalesByMonth(documents, range) {
   const out = {};
   for (const document of documents || []) {
     if (!DIVISION_IDS.includes(document.division)) continue;
     if (!inRange(document.date, range)) continue;
-    const month = monthOf(document.date);
-    if (!out[month]) out[month] = zeroShares();
+    const month = String(document.date || '').slice(0, 7);
+    if (!out[month]) out[month] = { chicks: 0, feed: 0, meds: 0 };
     if (document.type === 'sale') {
       const totals = computeDocumentTotals(document);
       out[month][document.division] += totals.total - totals.discountTotal;
@@ -87,12 +97,8 @@ export function netSalesByMonth(documents, range) {
   return out;
 }
 
-/**
- * Full profit picture for a period: every division plus the company.
- * companyNetProfit is always the sum of contributions minus shared expenses,
- * so it does not depend on the allocation method.
- */
-export function computeProfit({ documents, docCosts, expenses, policies, range }) {
+/** Full profit picture for a period: every division plus the company. */
+export function computeProfit({ documents, docCosts, expenses, range }) {
   const divisions = {};
   for (const division of DIVISION_IDS) {
     divisions[division] = computeDivisionRevenue({ division, documents, docCosts, expenses, range });
@@ -101,31 +107,16 @@ export function computeProfit({ documents, docCosts, expenses, policies, range }
   const sharedExpenses = periodExpenses
     .filter((expense) => expense.scope === 'shared')
     .reduce((sum, expense) => sum + Math.trunc(expense.amount || 0), 0);
-  const allocation = allocateSharedExpenses({
-    expenses: periodExpenses,
-    policies,
-    salesByDivisionByMonth: netSalesByMonth(documents, range),
-  });
-  let contributionTotal = 0;
-  for (const division of DIVISION_IDS) {
-    const figures = divisions[division];
-    const allocated = allocation.byDivision[division] || 0;
-    figures.allocatedShared = allocated;
-    figures.netProfit = figures.contributionMargin - allocated;
-    contributionTotal += figures.contributionMargin;
-  }
-  const companyNetProfit = contributionTotal - sharedExpenses;
+  const divisionProfitTotal = DIVISION_IDS.reduce((sum, division) => sum + divisions[division].divisionProfit, 0);
+  const directExpensesTotal = DIVISION_IDS.reduce((sum, division) => sum + divisions[division].directExpenses, 0);
   return {
     range,
     divisions,
     sharedExpenses,
-    directExpensesTotal: DIVISION_IDS.reduce((sum, division) => sum + divisions[division].directExpenses, 0),
-    contributionTotal,
-    allocation,
-    allocatedTotal: allocation.allocatedTotal,
-    unallocatedShared: allocation.unallocated,
-    policyConfigured: allocation.policyConfigured,
-    companyNetProfit,
+    directExpensesTotal,
+    divisionProfitTotal,
+    contributionTotal: divisionProfitTotal,
+    companyNetProfit: divisionProfitTotal - sharedExpenses,
     salesTotal: DIVISION_IDS.reduce((sum, division) => sum + divisions[division].sales, 0),
     netSalesTotal: DIVISION_IDS.reduce((sum, division) => sum + divisions[division].netSales, 0),
     cogsTotal: DIVISION_IDS.reduce((sum, division) => sum + divisions[division].cogs, 0),
@@ -133,15 +124,15 @@ export function computeProfit({ documents, docCosts, expenses, policies, range }
   };
 }
 
-/** True when the profit identity holds: sum of division nets equals the company net. */
+/** True when the profit identity holds: sum of division profits minus shared = company net. */
 export function profitIdentityHolds(profit) {
-  const sum = DIVISION_IDS.reduce((acc, division) => acc + profit.divisions[division].netProfit, 0);
-  return sum === profit.companyNetProfit && profit.unallocatedShared === 0;
+  const sum = DIVISION_IDS.reduce((acc, division) => acc + profit.divisions[division].divisionProfit, 0);
+  return sum - profit.sharedExpenses === profit.companyNetProfit;
 }
 
-/** Monthly income statement for one division. */
-export function incomeStatement({ division, documents, docCosts, expenses, policies, range }) {
-  const profit = computeProfit({ documents, docCosts, expenses, policies, range });
+/** Income statement for one division. */
+export function incomeStatement({ division, documents, docCosts, expenses, range }) {
+  const profit = computeProfit({ documents, docCosts, expenses, range });
   const figures = profit.divisions[division];
   const rows = [
     { key: 'sales', amount: figures.sales },
@@ -152,17 +143,30 @@ export function incomeStatement({ division, documents, docCosts, expenses, polic
     { key: 'cogs', amount: -figures.cogs },
     { key: 'grossProfit', amount: figures.grossProfit, total: true },
     { key: 'directExpenses', amount: -figures.directExpenses },
-    { key: 'contributionMargin', amount: figures.contributionMargin, total: true },
+    { key: 'divisionProfit', amount: figures.divisionProfit, total: true },
   ];
-  const allocationRows = profit.allocation.byCategory
-    .filter((row) => row.allocated && row.shares && row.shares[division])
-    .map((row) => ({ key: 'allocatedShared', amount: -row.shares[division], label: row.category, month: row.month }));
+  return { division, rows, divisionProfit: figures.divisionProfit };
+}
+
+/** Consolidated income statement: the three divisions side by side, shared, company net. */
+export function companyIncomeStatement({ documents, docCosts, expenses, range }) {
+  const profit = computeProfit({ documents, docCosts, expenses, range });
   return {
-    division,
-    rows,
-    allocationRows,
-    allocatedShared: figures.allocatedShared,
-    netProfit: figures.netProfit,
-    allocationConfigured: profit.policyConfigured,
+    range,
+    divisions: DIVISION_IDS.map((division) => ({
+      division,
+      netSales: profit.divisions[division].netSales,
+      cogs: profit.divisions[division].cogs,
+      grossProfit: profit.divisions[division].grossProfit,
+      directExpenses: profit.divisions[division].directExpenses,
+      divisionProfit: profit.divisions[division].divisionProfit,
+    })),
+    netSalesTotal: profit.netSalesTotal,
+    cogsTotal: profit.cogsTotal,
+    grossProfitTotal: profit.grossProfitTotal,
+    directExpensesTotal: profit.directExpensesTotal,
+    divisionProfitTotal: profit.divisionProfitTotal,
+    sharedExpenses: profit.sharedExpenses,
+    companyNetProfit: profit.companyNetProfit,
   };
 }

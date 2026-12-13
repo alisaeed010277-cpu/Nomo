@@ -1,11 +1,13 @@
 // Report builders. Each returns { id, columns, rows, totals } so one generic
 // table renderer can draw it, print it and export it as CSV.
 
-import { DIVISION_IDS, DOCUMENT_TYPE_ROLE, divisionSuffix } from '../config/divisions.js';
-import { computeDocumentTotals, computeAging, buildStatement } from './ledger.js';
-import { inRange } from './profit.js';
+import { DIVISION_IDS, DOCUMENT_TYPE_ROLE, divisionSuffix, itemDisplayName } from '../config/divisions.js';
+import { computeDocumentTotals, computeAging, buildStatement, computePartyBalances } from './ledger.js';
+import { inRange, computeProfit } from './profit.js';
 import { divRoundHalfUp } from './money.js';
-import { costPerBaseUnit } from './stock.js';
+import { costPerBaseUnit, expiryReport as buildExpiryReport } from './stock.js';
+import { todayFigures } from './treasury.js';
+import { chequeAlerts, isChequePayment } from './cheques.js';
 
 function money(value) {
   return Math.trunc(value || 0);
@@ -76,7 +78,7 @@ export function itemProfitabilityReport({ items, documents, docCosts, range, div
   const byItem = new Map();
   for (const item of items || []) {
     if (division && division !== 'consolidated' && item.division !== division) continue;
-    byItem.set(item.id, { name: item.name, itemId: item.id, division: item.division, qty3: 0, revenue: 0, cost: 0, profit: 0, margin: 0 });
+    byItem.set(item.id, { name: itemDisplayName(item), itemId: item.id, division: item.division, qty3: 0, revenue: 0, cost: 0, profit: 0, margin: 0 });
   }
   for (const document of documents || []) {
     if (division && division !== 'consolidated' && document.division !== division) continue;
@@ -147,14 +149,14 @@ export function partyProfitabilityReport({ parties, documents, docCosts, range, 
   return { id: `party-profitability-${role}`, columns, rows, totals };
 }
 
-export function agingReport({ parties, documents, payments, openingBalances, role, asOf, division }) {
+export function agingReport({ parties, documents, payments, openingBalances, role, asOf, division, options }) {
   const columns = [
     { key: 'name', labelKey: 'reports.columns.party', type: 'text' },
     { key: 'notDue', labelKey: 'reports.aging.notDue', type: 'money', total: true },
-    { key: 'd1_30', labelKey: 'reports.aging.d1_30', type: 'money', total: true },
+    { key: 'd1_7', labelKey: 'reports.aging.d1_7', type: 'money', total: true },
+    { key: 'd8_30', labelKey: 'reports.aging.d8_30', type: 'money', total: true },
     { key: 'd31_60', labelKey: 'reports.aging.d31_60', type: 'money', total: true },
-    { key: 'd61_90', labelKey: 'reports.aging.d61_90', type: 'money', total: true },
-    { key: 'd90plus', labelKey: 'reports.aging.d90plus', type: 'money', total: true },
+    { key: 'd61plus', labelKey: 'reports.aging.d61plus', type: 'money', total: true },
     { key: 'total', labelKey: 'reports.columns.total', type: 'money', total: true },
   ];
   const rows = [];
@@ -162,17 +164,17 @@ export function agingReport({ parties, documents, payments, openingBalances, rol
     if (division && division !== 'consolidated' && party.division !== division) continue;
     if (role === 'supplier' && !party.isSupplier) continue;
     if (role === 'customer' && !party.isCustomer) continue;
-    const aging = computeAging({ partyId: party.id, role, documents, payments, openingBalances, asOf });
+    const aging = computeAging({ partyId: party.id, role, documents, payments, openingBalances, asOf }, options || {});
     if (aging.total === 0) continue;
     rows.push({
       partyId: party.id,
       name: party.name,
       division: party.division,
       notDue: aging.buckets.notDue,
-      d1_30: aging.buckets.d1_30,
+      d1_7: aging.buckets.d1_7,
+      d8_30: aging.buckets.d8_30,
       d31_60: aging.buckets.d31_60,
-      d61_90: aging.buckets.d61_90,
-      d90plus: aging.buckets.d90plus,
+      d61plus: aging.buckets.d61plus,
       total: aging.total,
       credit: aging.creditRemaining,
     });
@@ -183,7 +185,7 @@ export function agingReport({ parties, documents, payments, openingBalances, rol
   return { id: `aging-${role}`, columns, rows, totals };
 }
 
-export function supplierDuesReport({ parties, documents, payments, openingBalances, asOf, division }) {
+export function supplierDuesReport({ parties, documents, payments, openingBalances, asOf, division, options }) {
   const columns = [
     { key: 'number', labelKey: 'reports.columns.number', type: 'text' },
     { key: 'party', labelKey: 'reports.columns.supplier', type: 'text' },
@@ -196,7 +198,7 @@ export function supplierDuesReport({ parties, documents, payments, openingBalanc
   for (const party of parties || []) {
     if (!party.isSupplier) continue;
     if (division && division !== 'consolidated' && party.division !== division) continue;
-    const aging = computeAging({ partyId: party.id, role: 'supplier', documents, payments, openingBalances, asOf });
+    const aging = computeAging({ partyId: party.id, role: 'supplier', documents, payments, openingBalances, asOf }, options || {});
     for (const item of aging.items) {
       if (item.kind !== 'document') continue;
       const dueTime = new Date(`${item.dueDate}T00:00:00Z`).getTime();
@@ -287,7 +289,7 @@ export function stockValuationReport({ items, itemState, division, includeCost }
     if (state.qty3 === 0 && state.valuePiasters === 0) continue;
     rows.push({
       itemId: item.id,
-      name: item.name,
+      name: itemDisplayName(item),
       division: item.division,
       qty3: state.qty3,
       avgCost: includeCost ? costPerBaseUnit(state) : null,
@@ -326,7 +328,7 @@ export function slowMovingReport({ items, documents, itemState, division, asOf, 
     const date = lastSale.get(item.id) || null;
     const daysIdle = date ? Math.floor((asOfTime - new Date(`${date}T00:00:00Z`).getTime()) / DAY_MS) : null;
     if (date && daysIdle < days) continue;
-    rows.push({ itemId: item.id, name: item.name, division: item.division, qty3: state.qty3, lastSale: date, days: daysIdle === null ? -1 : daysIdle, value: state.valuePiasters });
+    rows.push({ itemId: item.id, name: itemDisplayName(item), division: item.division, qty3: state.qty3, lastSale: date, days: daysIdle === null ? -1 : daysIdle, value: state.valuePiasters });
   }
   rows.sort((a, b) => (b.days === -1 ? 9999 : b.days) - (a.days === -1 ? 9999 : a.days));
   const totals = emptyTotals(columns);
@@ -334,31 +336,151 @@ export function slowMovingReport({ items, documents, itemState, division, asOf, 
   return { id: 'slow-moving', columns, rows, totals };
 }
 
-export function nearExpiryReport({ items, lots, asOf, division }) {
+/**
+ * Expiry report (medicines, no lots): what is close to expiring, what has expired with
+ * quantity still on hand, and the two groups that must never be dropped silently:
+ * stock with no expiry entered ('غير محدد') and sales that had nothing to charge
+ * ('بدون تاريخ صلاحية').
+ */
+export function nearExpiryReport({ items, expiry, asOf, division, thresholds }) {
+  if (division && division !== 'consolidated' && division !== 'meds') {
+    return { id: 'near-expiry', columns: [], rows: [], totals: {} };
+  }
+  const data = buildExpiryReport({ items, expiry, asOf, thresholds });
   const columns = [
     { key: 'name', labelKey: 'reports.columns.item', type: 'text' },
-    { key: 'lotNo', labelKey: 'reports.columns.lot', type: 'text' },
-    { key: 'expiry', labelKey: 'reports.columns.expiry', type: 'date' },
+    { key: 'expiry', labelKey: 'reports.columns.expiryMonth', type: 'month' },
     { key: 'daysLeft', labelKey: 'reports.columns.daysLeft', type: 'number' },
     { key: 'qty3', labelKey: 'reports.columns.onHand', type: 'qty', total: true },
+    { key: 'group', labelKey: 'reports.columns.group', type: 'text' },
   ];
-  const rows = [];
-  const today = new Date(`${asOf}T00:00:00Z`).getTime();
-  for (const item of items || []) {
-    if (item.division !== 'meds') continue;
-    if (division && division !== 'consolidated' && division !== 'meds') continue;
-    const list = lots.get(item.id) || [];
-    for (const lot of list) {
-      if (lot.qty3 <= 0 || !lot.expiry) continue;
-      const daysLeft = Math.floor((new Date(`${lot.expiry}T00:00:00Z`).getTime() - today) / DAY_MS);
-      if (daysLeft > 90) continue;
-      rows.push({ itemId: item.id, name: item.name, lotNo: lot.lotNo, expiry: lot.expiry, daysLeft, qty3: lot.qty3 });
-    }
-  }
-  rows.sort((a, b) => a.daysLeft - b.daysLeft);
+  const rows = [
+    ...data.near.map((row) => ({ ...row, group: 'reports.expiry.near' })),
+    ...data.expired.map((row) => ({ ...row, group: 'reports.expiry.expired' })),
+    ...data.undated.map((row) => ({ itemId: row.itemId, name: row.name, expiry: null, daysLeft: null, qty3: row.qty3, group: 'reports.expiry.undated' })),
+    ...data.unallocated.map((row) => ({ itemId: row.itemId, name: row.name, expiry: null, daysLeft: null, qty3: row.qty3, group: 'reports.expiry.unallocated' })),
+  ];
   const totals = emptyTotals(columns);
   rows.forEach((row) => sumInto(totals, row));
-  return { id: 'near-expiry', columns, rows, totals };
+  return { id: 'near-expiry', columns, rows, totals, meta: { thresholds: data.thresholds } };
+}
+
+/** Received and issued cheques by status, with due dates. */
+export function chequesReport({ payments, parties, division, direction, status }) {
+  const partyById = new Map((parties || []).map((party) => [party.id, party]));
+  const columns = [
+    { key: 'date', labelKey: 'reports.columns.date', type: 'date' },
+    { key: 'party', labelKey: 'reports.columns.party', type: 'text' },
+    { key: 'number', labelKey: 'reports.columns.chequeNumber', type: 'text' },
+    { key: 'bankName', labelKey: 'reports.columns.bank', type: 'text' },
+    { key: 'dueDate', labelKey: 'reports.columns.dueDate', type: 'date' },
+    { key: 'status', labelKey: 'reports.columns.status', type: 'text' },
+    { key: 'amount', labelKey: 'reports.columns.amount', type: 'money', total: true },
+  ];
+  const rows = [];
+  for (const payment of payments || []) {
+    if (!isChequePayment(payment)) continue;
+    if (division && division !== 'consolidated' && payment.division !== division) continue;
+    if (direction && payment.direction !== direction) continue;
+    if (status && payment.cheque.status !== status) continue;
+    const party = partyById.get(payment.partyId);
+    rows.push({
+      date: payment.date,
+      party: party ? party.name : '',
+      partyId: payment.partyId,
+      division: payment.division,
+      number: payment.cheque.number || '',
+      bankName: payment.cheque.bankName || '',
+      dueDate: payment.cheque.dueDate || '',
+      status: `cheque.status.${payment.cheque.status}`,
+      amount: Math.trunc(payment.amount || 0),
+      paymentId: payment.id,
+    });
+  }
+  rows.sort((a, b) => (a.dueDate === b.dueDate ? 0 : a.dueDate < b.dueDate ? -1 : 1));
+  const totals = emptyTotals(columns);
+  rows.forEach((row) => sumInto(totals, row));
+  return { id: 'cheques', columns, rows, totals };
+}
+
+/** Income statement: one division, or the three side by side plus shared and company net. */
+export function incomeStatementReport({ documents, docCosts, expenses, range, division }) {
+  const profit = computeProfit({ documents, docCosts, expenses, range });
+  if (division && division !== 'consolidated') {
+    const figures = profit.divisions[division];
+    const columns = [
+      { key: 'label', labelKey: 'reports.columns.line', type: 'text' },
+      { key: 'amount', labelKey: 'reports.columns.amount', type: 'money', total: false },
+    ];
+    const rows = [
+      { key: 'sales', label: 'reports.lines.sales', amount: figures.sales },
+      { key: 'discounts', label: 'reports.lines.discounts', amount: -figures.discounts },
+      { key: 'saleReturns', label: 'reports.lines.saleReturns', amount: -figures.saleReturns },
+      { key: 'netSales', label: 'reports.lines.netSales', amount: figures.netSales, strong: true },
+      { key: 'cogs', label: 'reports.lines.cogs', amount: -figures.cogs },
+      { key: 'grossProfit', label: 'reports.lines.grossProfit', amount: figures.grossProfit, strong: true },
+      { key: 'directExpenses', label: 'reports.lines.directExpenses', amount: -figures.directExpenses },
+      { key: 'divisionProfit', label: 'reports.lines.divisionProfit', amount: figures.divisionProfit, strong: true },
+    ];
+    return { id: 'income-statement', columns, rows, totals: {}, meta: { basis: 'accrual' } };
+  }
+  const columns = [
+    { key: 'label', labelKey: 'reports.columns.line', type: 'text' },
+    ...DIVISION_IDS.map((id) => ({ key: id, labelKey: `divisions.${id}`, type: 'money', total: false })),
+    { key: 'total', labelKey: 'reports.columns.total', type: 'money', total: false },
+  ];
+  const rows = [
+    { label: 'reports.lines.netSales', ...pick(profit, 'netSales'), total: profit.netSalesTotal },
+    { label: 'reports.lines.cogs', ...pick(profit, 'cogs', -1), total: -profit.cogsTotal },
+    { label: 'reports.lines.grossProfit', ...pick(profit, 'grossProfit'), total: profit.grossProfitTotal },
+    { label: 'reports.lines.directExpenses', ...pick(profit, 'directExpenses', -1), total: -profit.directExpensesTotal },
+    { label: 'reports.lines.divisionProfit', ...pick(profit, 'divisionProfit'), total: profit.divisionProfitTotal, strong: true },
+    { label: 'reports.lines.sharedExpenses', chicks: 0, feed: 0, meds: 0, total: -profit.sharedExpenses },
+    { label: 'reports.lines.companyNetProfit', chicks: null, feed: null, meds: null, total: profit.companyNetProfit, strong: true },
+  ];
+  return { id: 'income-statement', columns, rows, totals: {}, meta: { basis: 'accrual' } };
+}
+
+function pick(profit, field, sign = 1) {
+  const out = {};
+  for (const id of DIVISION_IDS) out[id] = profit.divisions[id][field] * sign;
+  return out;
+}
+
+/** One page: the day's sales, purchases, cash movements and cheque movements. */
+export function todaySummaryReport({ documents, payments, accounts, accountBalances, asOf, division }) {
+  const scope = (row) => !division || division === 'consolidated' || row.division === division || row.division === 'shared';
+  const docs = (documents || []).filter((document) => scope(document) && document.date === asOf);
+  const pays = (payments || []).filter((payment) => scope(payment) && payment.date === asOf);
+  const figures = todayFigures({ documents: docs, payments: pays, asOf });
+  let sales = 0;
+  let purchases = 0;
+  for (const document of docs) {
+    const totals = computeDocumentTotals(document);
+    if (document.type === 'sale') sales += totals.total;
+    if (document.type === 'purchase') purchases += totals.total;
+  }
+  const columns = [
+    { key: 'label', labelKey: 'reports.columns.line', type: 'text' },
+    { key: 'amount', labelKey: 'reports.columns.amount', type: 'money', total: false },
+  ];
+  const rows = [
+    { key: 'sales', label: 'reports.lines.salesToday', amount: sales },
+    { key: 'purchases', label: 'reports.lines.purchasesToday', amount: purchases },
+    { key: 'collected', label: 'reports.lines.collectedToday', amount: figures.collected },
+    { key: 'paid', label: 'reports.lines.paidToday', amount: figures.paid },
+    { key: 'chequesReceived', label: 'reports.lines.chequesReceivedToday', amount: figures.chequesReceivedToday },
+    { key: 'chequesIssued', label: 'reports.lines.chequesIssuedToday', amount: figures.chequesIssuedToday },
+  ];
+  if (!division || division === 'consolidated') {
+    let treasury = 0;
+    for (const account of accounts || []) {
+      const entry = accountBalances && accountBalances.accounts ? accountBalances.accounts.get(account.id) : null;
+      treasury += entry ? entry.balance : Math.trunc(account.openingBalance || 0);
+    }
+    rows.push({ key: 'treasury', label: 'reports.lines.treasuryTotal', amount: treasury });
+  }
+  return { id: 'today-summary', columns, rows, totals: {}, meta: { basis: 'cash', date: asOf } };
 }
 
 export function itemsWithoutCostReport({ items, division }) {
@@ -372,7 +494,7 @@ export function itemsWithoutCostReport({ items, division }) {
   for (const item of items || []) {
     if (division && division !== 'consolidated' && item.division !== division) continue;
     if (Math.trunc(item.defaultCost || 0) > 0) continue;
-    rows.push({ itemId: item.id, name: item.name, division: item.division, baseUnit: item.baseUnit, tracksStock: item.tracksStock !== false, defaultCost: Math.trunc(item.defaultCost || 0) });
+    rows.push({ itemId: item.id, name: itemDisplayName(item), division: item.division, baseUnit: item.baseUnit, tracksStock: item.tracksStock !== false, defaultCost: Math.trunc(item.defaultCost || 0) });
   }
   return { id: 'items-without-cost', columns, rows, totals: {} };
 }
@@ -395,8 +517,8 @@ export function auditReport({ auditLog, range, division }) {
   return { id: 'audit', columns, rows, totals: {} };
 }
 
-export function statementReport({ partyId, role, documents, payments, openingBalances }) {
-  const rows = buildStatement({ partyId, role, documents, payments, openingBalances });
+export function statementReport({ partyId, role, documents, payments, openingBalances, options }) {
+  const rows = buildStatement({ partyId, role, documents, payments, openingBalances }, options || {});
   const columns = [
     { key: 'date', labelKey: 'reports.columns.date', type: 'date' },
     { key: 'number', labelKey: 'reports.columns.number', type: 'text' },
@@ -428,6 +550,7 @@ export function integrityReport({ documents, parties, items }) {
 }
 
 export const REPORT_TYPES = [
+  'todaySummary',
   'sales',
   'purchases',
   'itemProfitability',
@@ -443,11 +566,13 @@ export const REPORT_TYPES = [
   'nearExpiry',
   'itemsWithoutCost',
   'incomeStatement',
+  'cheques',
   'audit',
 ];
 
 export function reportAllowedForDivision(reportId, division) {
   if (reportId === 'nearExpiry') return division === 'meds' || division === 'consolidated';
+  if (reportId === 'treasury') return division === 'consolidated';
   if (reportId === 'audit') return true;
   return true;
 }

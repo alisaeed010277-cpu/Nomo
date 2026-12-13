@@ -177,7 +177,8 @@ async function setupSync(db, store) {
         db,
         store,
         engine,
-        onDone: () => {
+        onDone: async () => {
+          await seedWorkspaceDefaults(store);
           state.router.refresh();
         },
       });
@@ -297,20 +298,9 @@ async function afterBootTasks(db, store, backupDatabase) {
   if (state.mode === 'demo') {
     showBanner('demo', t('demo.banner'), { tone: 'info', actionLabel: t('demo.exit'), onAction: exitDemoMode });
   }
-  const settings = state.settings;
-  const policies = await store.list('allocationPolicies');
-  const configured = policies.some((policy) => policy.method && policy.method !== 'none');
-  state.allocationUnconfigured = !configured;
-  // the launcher never carries the allocation warning, whatever the allocation
-  // state is: the brief allows only the demo banner and the sync pill there.
-  // highlightNav keeps this true on every later navigation.
-  if (!configured && parseRoute(location.hash).division !== 'launcher') {
-    showBanner('allocation', t('allocation.notConfiguredBanner'), {
-      tone: 'warning',
-      actionLabel: t('allocation.configure'),
-      onAction: () => navigate('consolidated', 'expenses'),
-    });
-  }
+  // M3: shared expenses are no longer allocated to divisions, so the allocation
+  // warning banner is gone from every screen.
+  await seedWorkspaceDefaults(store);
   const pending = await store.pendingChangeCount();
   state.statusStore.set(localStatus(pending));
   const lastBackupAt = await store.getMeta('lastBackupAt', null);
@@ -448,29 +438,36 @@ function openSettingsSheet() {
 
 function navItems() {
   const route = parseRoute(location.hash);
-  const division = route.division === 'consolidated' ? 'consolidated' : route.division;
-  const items = [
+  const division = route.division;
+  // M3 navigation (brief 3.6). The launcher keeps only its own entry.
+  if (division === 'launcher') {
+    return [{ view: 'home', label: t('nav.home'), glyph: '⌂', launcher: true }];
+  }
+  if (division === 'consolidated') {
+    return [
+      { view: 'home', label: t('nav.home'), glyph: '⌂', launcher: true },
+      { view: 'dashboard', label: t('nav.dashboard'), glyph: '▦' },
+      { view: 'expenses', label: t('nav.sharedExpenses'), glyph: '◈' },
+      { view: 'accounts', label: t('nav.treasury'), glyph: '▣' },
+      { view: 'cheques', label: t('nav.cheques'), glyph: '⌗' },
+      { view: 'reports', label: t('nav.reports'), glyph: '⌸' },
+      { view: 'settings', label: t('nav.settings'), glyph: '⚙' },
+    ];
+  }
+  // inside a division: الرئيسية، مبيعات، مشتريات، التحصيل والسداد، ثم «المزيد»
+  return [
     { view: 'home', label: t('nav.home'), glyph: '⌂', launcher: true },
-    { view: 'dashboard', label: t('nav.dashboard'), glyph: '▦', divisions: true },
-    { view: 'sales', label: t('nav.sales'), glyph: '↗', permission: 'createSales' },
-    { view: 'purchases', label: t('nav.purchases'), glyph: '↘', permission: 'createPurchases' },
-    { view: 'customers', label: t('nav.customers'), glyph: '☺', permission: 'manageParties' },
-    { view: 'suppliers', label: t('nav.suppliers'), glyph: '⚑', permission: 'manageParties' },
-    { view: 'items', label: t('nav.items'), glyph: '▤', permission: 'manageItems' },
-    { view: 'payments', label: t('nav.payments'), glyph: '⇄', permission: 'collect' },
-    { view: 'accounts', label: t('nav.accounts'), glyph: '▣', permission: 'viewTreasury', global: true },
-    { view: 'expenses', label: t('nav.expenses'), glyph: '◈', permission: 'directExpenses' },
-    { view: 'reports', label: t('nav.reports'), glyph: '⌸', permission: 'viewReports' },
-    { view: 'sync', label: t('sync.nav'), glyph: '⟳', global: true },
-    { view: 'backup', label: t('nav.backup'), glyph: '⤓', global: true },
-    { view: 'settings', label: t('nav.settings'), glyph: '⚙', global: true },
+    { view: 'dashboard', label: t('nav.dashboard'), glyph: '▦' },
+    { view: 'sales', label: t('nav.sales'), glyph: '↗' },
+    { view: 'purchases', label: t('nav.purchases'), glyph: '↘' },
+    { view: 'payments', label: t('nav.payments'), glyph: '⇄' },
+    { view: 'customers', label: t('nav.customers'), glyph: '☺' },
+    { view: 'suppliers', label: t('nav.suppliers'), glyph: '⚑' },
+    { view: 'items', label: t('nav.items'), glyph: '▤' },
+    { view: 'cheques', label: t('nav.cheques'), glyph: '⌗' },
+    { view: 'expenses', label: t('nav.expenses'), glyph: '◈' },
+    { view: 'reports', label: t('nav.reports'), glyph: '⌸' },
   ];
-  return items.filter((item) => {
-    if (item.launcher) return true;
-    if (item.global) return can(item.permission);
-    if (division === 'consolidated') return item.view === 'dashboard' ? can('viewConsolidated') : true;
-    return can(item.permission, division);
-  });
 }
 
 function buildNavigation() {
@@ -548,16 +545,20 @@ function highlightNav(route) {
   }
   renderHeader(route);
   document.body.classList.toggle('is-launcher', route.division === 'launcher');
-  // the launcher carries the demo banner and the sync pill, never the allocation warning
-  if (state.allocationUnconfigured) {
-    if (route.division === 'launcher') hideBanner('allocation');
-    else {
-      showBanner('allocation', t('allocation.notConfiguredBanner'), {
-        tone: 'warning',
-        actionLabel: t('allocation.configure'),
-        onAction: () => navigate('consolidated', 'expenses'),
-      });
-    }
+}
+
+/**
+ * Seeds the two default accounts on a fresh workspace, and only after a linked device
+ * has finished its first pull, so a device never overwrites the server's accounts.
+ */
+async function seedWorkspaceDefaults(store) {
+  const session = getSession();
+  const linked = Boolean(session && session.workspaceId);
+  try {
+    const result = await store.seedDefaults({ linked });
+    if (result.created) state.settings = await store.settings();
+  } catch (error) {
+    console.error('seeding defaults failed', error);
   }
 }
 

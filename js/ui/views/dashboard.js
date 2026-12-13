@@ -1,35 +1,29 @@
 // Home: the consolidated dashboard and each division's dashboard.
+// M3: the new profit model (division profit, company net), credit and cheque alerts,
+// today's collections and payments, and per-division launcher badges.
 
-import { DIVISION_IDS } from '../../config/divisions.js';
-import { computeProfit, computeDivisionRevenue } from '../../domain/profit.js';
-import { computeAging } from '../../domain/ledger.js';
-import { nearExpiryLots, suggestLot } from '../../domain/stock.js';
-import { can } from '../../auth/permissions.js';
+import { DIVISION_IDS, DIVISIONS } from '../../config/divisions.js';
+import { computeProfit } from '../../domain/profit.js';
+import { computeOverdueList, computeSupplierDues, computeDocumentTotals } from '../../domain/ledger.js';
+import { expiryReport, costPerBaseUnit } from '../../domain/stock.js';
+import { chequeAlerts } from '../../domain/cheques.js';
+import { accountTotals, todayFigures } from '../../domain/treasury.js';
 import { t } from '../../i18n/ar.js';
-import { money, date as fmtDate, today, digits, addDays, startOfMonth, endOfMonth, monthLabel } from '../format.js';
-import { el, frag, pageHeader, card, kpiCard, button, segmented, chip, emptyState, sectionTitle } from '../components.js';
-import { barChart, lineChart, donutChart, chartLegend } from '../charts.js';
+import { money, date as fmtDate, today, digits, addDays, startOfMonth, monthLabel } from '../format.js';
+import { el, frag, pageHeader, card, kpiCard, segmented, emptyState, sectionTitle, dateInput } from '../components.js';
+import { lineChart } from '../charts.js';
 import { navigate } from '../../router.js';
 
-function periodOptions() {
-  return [
-    { value: 'today', label: t('period.today') },
-    { value: 'week', label: t('period.week') },
-    { value: 'month', label: t('period.month') },
-  ];
-}
-
-function rangeFor(kind) {
+function rangeFor(kind, custom) {
   const now = today();
   if (kind === 'today') return { from: now, to: now };
   if (kind === 'week') return { from: addDays(now, -6), to: now };
-  // month to date: comparing a part month against a whole month would always
-  // read as a collapse
-  return { from: startOfMonth(now), to: now };
+  if (kind === 'month') return { from: startOfMonth(now), to: now };
+  return { from: (custom && custom.from) || now, to: (custom && custom.to) || now };
 }
 
-function previousRange(kind) {
-  const current = rangeFor(kind);
+function previousRange(kind, custom) {
+  const current = rangeFor(kind, custom);
   const days = Math.round((new Date(`${current.to}T00:00:00Z`) - new Date(`${current.from}T00:00:00Z`)) / 86400000) + 1;
   return { from: addDays(current.from, -days), to: addDays(current.from, -1) };
 }
@@ -37,9 +31,26 @@ function previousRange(kind) {
 function deltaLabel(current, previous) {
   if (!previous) return null;
   const change = Math.round(((current - previous) / Math.abs(previous)) * 100);
-  // isolates keep the sign on the left of the number in RTL text
   const sign = change < 0 ? '\u2212' : '+';
   return { text: `\u2066${sign}${digits(Math.abs(change))}%\u2069`, dir: change < 0 ? 'down' : 'up' };
+}
+
+function monthPoints(documents, division) {
+  const points = [];
+  const now = new Date(`${today()}T00:00:00Z`);
+  for (let index = 11; index >= 0; index -= 1) {
+    const date = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - index, 1));
+    const key = date.toISOString().slice(0, 7);
+    let total = 0;
+    for (const document of documents) {
+      if (document.type !== 'sale') continue;
+      if (division !== 'consolidated' && document.division !== division) continue;
+      if (String(document.date).slice(0, 7) !== key) continue;
+      total += computeDocumentTotals(document).total;
+    }
+    points.push({ label: monthLabel(key).split(' ')[0], value: total });
+  }
+  return points;
 }
 
 export async function render(ctx) {
@@ -48,393 +59,369 @@ export async function render(ctx) {
   const dataset = await store.loadDataset();
   const derived = await store.derived();
   const settings = await store.settings();
-  const state = { period: 'month' };
+  const chequeOptions = { chequeBalanceAt: settings.private.chequeBalanceAt };
+  const asOf = today();
+  const state = { period: 'month', custom: { from: '', to: '' } };
 
+  const wrap = el('div', { class: 'stack' });
+  container.appendChild(pageHeader({
+    title: division === 'consolidated' ? t('nav.dashboard') : t('dashboard.title', { division: t(`divisions.${division}`) }),
+    subtitle: division === 'consolidated' ? t('common.allDivisions') : t(`divisions.${division}`),
+  }));
+  const periodNode = el('div');
   const body = el('div', { class: 'stack' });
-  const controls = el('div', { class: 'dashboard-controls' });
+  wrap.appendChild(periodNode);
+  wrap.appendChild(body);
+  container.appendChild(wrap);
 
-  function renderControls() {
-    controls.replaceChildren(segmented({
-      options: periodOptions(),
+  function renderPeriod() {
+    periodNode.replaceChildren(segmented({
+      options: [
+        { value: 'today', label: t('period.today') },
+        { value: 'week', label: t('period.week') },
+        { value: 'month', label: t('period.month') },
+        { value: 'custom', label: t('period.custom') },
+      ],
       value: state.period,
       onChange: (value) => {
         state.period = value;
-        renderControls();
+        renderPeriod();
         renderBody();
       },
     }));
+    if (state.period === 'custom') {
+      periodNode.appendChild(el('div', { class: 'filters__row' },
+        el('label', { class: 'filters__field' }, el('span', {}, t('common.from')), dateInput({
+          value: state.custom.from,
+          allowClear: true,
+          onChange: (value) => {
+            state.custom.from = value || '';
+            renderBody();
+          },
+        })),
+        el('label', { class: 'filters__field' }, el('span', {}, t('common.to')), dateInput({
+          value: state.custom.to,
+          allowClear: true,
+          onChange: (value) => {
+            state.custom.to = value || '';
+            renderBody();
+          },
+        }))));
+    }
   }
 
   function renderBody() {
     body.replaceChildren();
-    const range = rangeFor(state.period);
-    const previous = previousRange(state.period);
+    const range = rangeFor(state.period, state.custom);
+    const previous = previousRange(state.period, state.custom);
     const profit = computeProfit({
       documents: dataset.documents,
       docCosts: derived.stock.docCosts,
       expenses: dataset.expenses,
-      policies: dataset.allocationPolicies,
       range,
     });
     const previousProfit = computeProfit({
       documents: dataset.documents,
       docCosts: derived.stock.docCosts,
       expenses: dataset.expenses,
-      policies: dataset.allocationPolicies,
       range: previous,
     });
-
-    const isConsolidated = division === 'consolidated';
-    const scoped = isConsolidated ? null : profit.divisions[division];
-    const previousScoped = isConsolidated ? null : previousProfit.divisions[division];
-    const receivables = sumReceivables(dataset, derived, division);
-    const payables = sumPayables(dataset, derived, division);
-    const treasury = sumTreasury(derived, dataset, division);
-
-    const salesValue = isConsolidated ? profit.salesTotal : scoped.sales;
-    const previousSales = isConsolidated ? previousProfit.salesTotal : previousScoped.sales;
-    const purchasesValue = isConsolidated
-      ? DIVISION_IDS.reduce((sum, id) => sum + profit.divisions[id].purchases, 0)
-      : scoped.purchases;
-    const previousPurchases = isConsolidated
-      ? DIVISION_IDS.reduce((sum, id) => sum + previousProfit.divisions[id].purchases, 0)
-      : previousScoped.purchases;
-    const grossValue = isConsolidated ? profit.grossProfitTotal : scoped.grossProfit;
-    const previousGross = isConsolidated ? previousProfit.grossProfitTotal : previousScoped.grossProfit;
-    const directValue = isConsolidated ? profit.directExpensesTotal : scoped.directExpenses;
-    const sharedValue = isConsolidated ? profit.sharedExpenses : scoped.allocatedShared;
-    const netValue = isConsolidated ? profit.companyNetProfit : scoped.netProfit;
-    const previousNet = isConsolidated ? previousProfit.companyNetProfit : previousScoped.netProfit;
-
-    const cards = [
-      kpiCard({
-        label: t('dashboard.sales'),
-        value: money(salesValue),
-        delta: deltaLabel(salesValue, previousSales),
-        onClick: () => navigate(division, 'sales'),
-      }),
-      kpiCard({
-        label: t('dashboard.purchases'),
-        value: money(purchasesValue),
-        delta: deltaLabel(purchasesValue, previousPurchases),
-        onClick: () => navigate(division, 'purchases'),
-      }),
-      kpiCard({
-        label: t('dashboard.grossProfit'),
-        value: money(grossValue),
-        hint: t('dashboard.accrual'),
-        delta: deltaLabel(grossValue, previousGross),
-      }),
-      kpiCard({
-        label: t('dashboard.directExpenses'),
-        value: money(directValue),
-      }),
-      kpiCard({
-        label: t('dashboard.contribution'),
-        value: money(isConsolidated ? profit.contributionTotal : scoped.contributionMargin),
-        hint: t('dashboard.beforeShared'),
-      }),
-    ];
-
-    if (isConsolidated) {
-      cards.push(kpiCard({
-        label: t('dashboard.sharedExpenses'),
-        value: money(profit.sharedExpenses),
-        hint: profit.policyConfigured ? t('allocation.configured') : t('allocation.notConfiguredShort'),
-      }));
-      cards.push(kpiCard({
-        label: t('dashboard.companyNetProfit'),
-        value: money(profit.companyNetProfit),
-        tone: profit.companyNetProfit >= 0 ? 'positive' : 'negative',
-        hint: t('dashboard.afterShared'),
-        delta: deltaLabel(profit.companyNetProfit, previousNet),
-      }));
-    } else if (profit.policyConfigured) {
-      cards.push(kpiCard({
-        label: t('dashboard.allocated'),
-        value: money(sharedValue),
-        hint: t('dashboard.afterShared'),
-      }));
-      cards.push(kpiCard({
-        label: t('dashboard.netProfit'),
-        value: money(netValue),
-        tone: netValue >= 0 ? 'positive' : 'negative',
-        hint: t('dashboard.netAfterAllocation'),
-        delta: deltaLabel(netValue, previousNet),
-      }));
-    }
-
-    cards.push(kpiCard({
-      label: t('dashboard.treasury'),
-      value: money(treasury),
-      hint: t('dashboard.cashBasis'),
-      onClick: () => navigate(division, 'accounts'),
-    }));
-    cards.push(kpiCard({
-      label: t('dashboard.receivables'),
-      value: money(receivables),
-      onClick: () => navigate(division, 'customers'),
-    }));
-    cards.push(kpiCard({
-      label: t('dashboard.payables'),
-      value: money(payables),
-      onClick: () => navigate(division, 'suppliers'),
-    }));
-
-    body.appendChild(el('div', { class: 'kpi-grid kpi-grid--wide' }, cards));
-
-    // the "allocation not set" warning is shown once by the shell banner, not again here
-
-    const divisionCards = el('div', { class: 'division-cards' });
-    if (isConsolidated) {
-      for (const id of DIVISION_IDS) {
-        const figures = profit.divisions[id];
-        divisionCards.appendChild(el('div', { class: 'division-card', dataset: { division: id } },
-          el('div', { class: 'division-card__head' },
-            el('strong', {}, t(`divisions.${id}`)),
-            profit.policyConfigured ? null : chip(t('dashboard.contributionOnly'), 'info')),
-          el('div', { class: 'division-card__row' },
-            el('span', {}, t('dashboard.sales')),
-            el('strong', {}, money(figures.netSales))),
-          el('div', { class: 'division-card__row' },
-            el('span', {}, t('dashboard.cogs')),
-            el('strong', {}, money(-figures.cogs))),
-          el('div', { class: 'division-card__row' },
-            el('span', {}, t('dashboard.grossProfit')),
-            el('strong', {}, money(figures.grossProfit))),
-          el('div', { class: 'division-card__row' },
-            el('span', {}, t('dashboard.directExpenses')),
-            el('strong', {}, money(-figures.directExpenses))),
-          profit.policyConfigured
-            ? el('div', { class: 'division-card__row' },
-              el('span', {}, t('dashboard.allocated')),
-              el('strong', {}, money(-figures.allocatedShared)))
-            : null,
-          profit.policyConfigured
-            ? el('div', { class: 'division-card__row division-card__row--total' },
-              el('span', {}, t('dashboard.netProfit')),
-              el('strong', { class: figures.netProfit >= 0 ? 'text-positive' : 'text-negative' }, money(figures.netProfit)))
-            : el('div', { class: 'division-card__row division-card__row--total' },
-              el('span', {}, t('dashboard.contribution')),
-              el('strong', {}, money(figures.contributionMargin)))));
-      }
-      body.appendChild(divisionCards);
-    }
-
-    const trend = monthlyTrend(dataset, derived, 12, isConsolidated ? null : division);
-    body.appendChild(card({
-      title: t('dashboard.trend12'),
-      children: frag(
-        lineChart({ points: trend.map((point) => ({ label: point.label, value: point.value })), formatValue: (value) => money(value) }),
-        el('p', { class: 'muted' }, t('dashboard.trendHint'))),
-    }));
+    const figures = todayFigures({ documents: dataset.documents, payments: dataset.payments, asOf });
 
     if (division === 'consolidated') {
-      const series = DIVISION_IDS.map((id, index) => ({
-        key: id,
-        label: t(`divisions.${id}`),
-        values: [profit.divisions[id].sales, profit.divisions[id].grossProfit],
-        colorIndex: index,
-      }));
-      body.appendChild(card({
-        title: t('dashboard.byDivision'),
-        children: frag(
-          barChart({ series, labels: [t('dashboard.sales'), t('dashboard.grossProfit')], formatValue: (value) => money(value) }),
-          chartLegend(series.map((entry, index) => ({ label: entry.label, colorIndex: index })))),
-      }));
+      body.appendChild(consolidatedCards(profit, previousProfit, figures, dataset, derived, settings));
+      body.appendChild(divisionCards(profit));
+      body.appendChild(accountCards(dataset, derived));
+    } else {
+      body.appendChild(divisionKpis(division, profit, previousProfit, figures, dataset, derived, chequeOptions));
     }
-
-    const sharedByCategory = profit.allocation.byCategory;
-    if (sharedByCategory.length) {
-      const slices = sharedByCategory.map((row) => ({ label: row.category, value: row.total }));
-      body.appendChild(card({
-        title: t('dashboard.sharedDonut'),
-        children: frag(
-          donutChart({ slices, formatValue: (value) => money(value) }),
-          chartLegend(slices.map((slice, index) => ({ label: slice.label, value: money(slice.value), colorIndex: index })))),
-      }));
-    }
-
-    const topCustomers = topOutstandingCustomers(dataset, derived, division, 5);
-    body.appendChild(card({
-      title: t('dashboard.topCustomers'),
-      children: topCustomers.length
-        ? el('div', { class: 'list' }, topCustomers.map((row) => el('button', {
-          type: 'button',
-          class: 'list-row',
-          onClick: () => navigate(row.division, 'parties', row.partyId),
-        },
-        el('span', { class: 'list-row__main' },
-          el('span', { class: 'list-row__title' }, `${row.name}${division === 'consolidated' ? ` (${t(`divisions.${row.division}`)})` : ''}`),
-          el('span', { class: 'list-row__subtitle' }, t('dashboard.overdueAmount', { amount: money(row.overdue) }))),
-        el('span', { class: 'list-row__trailing' }, money(row.balance)))))
-        : el('p', { class: 'muted' }, t('dashboard.noOutstanding')),
-    }));
-
-    body.appendChild(duesCard(dataset, derived, division));
-    body.appendChild(alertsCard(dataset, derived, division, settings));
+    body.appendChild(alertsCard(division, dataset, derived, settings, chequeOptions, asOf));
+    if (division !== 'consolidated') body.appendChild(debtorsCard(division, dataset, chequeOptions, asOf));
+    body.appendChild(salesChartCard(dataset, division));
   }
 
-  container.appendChild(pageHeader({
-    title: division === 'consolidated' ? t('dashboard.consolidatedTitle') : t('dashboard.divisionTitle', { division: t(`divisions.${division}`) }),
-    subtitle: t('dashboard.subtitle'),
-    actions: button({ label: t('nav.reports'), tone: 'ghost', onClick: () => navigate(division, 'reports') }),
-  }));
-  container.appendChild(controls);
-  container.appendChild(body);
-  renderControls();
+  renderPeriod();
   renderBody();
 }
 
-function sumReceivables(dataset, derived, division) {
-  let total = 0;
+function divisionKpis(division, profit, previousProfit, figures, dataset, derived, chequeOptions) {
+  const figuresNow = profit.divisions[division];
+  const figuresBefore = previousProfit.divisions[division];
+  const overdue = computeOverdueList({
+    parties: dataset.parties.filter((party) => party.division === division),
+    documents: dataset.documents,
+    payments: dataset.payments,
+    openingBalances: dataset.openingBalances,
+    role: 'customer',
+    asOf: today(),
+  }, chequeOptions || {});
+  const dues = computeSupplierDues({
+    parties: dataset.parties.filter((party) => party.division === division),
+    documents: dataset.documents,
+    payments: dataset.payments,
+    openingBalances: dataset.openingBalances,
+    asOf: today(),
+  }, chequeOptions || {});
+  let customerBalance = 0;
   for (const party of dataset.parties) {
-    if (division !== 'consolidated' && party.division !== division) continue;
-    const balances = derived.partyBalances.get(party.id);
-    if (balances && balances.customer > 0) total += balances.customer;
+    if (party.division !== division || !party.isCustomer) continue;
+    const entry = derived.partyBalances.get(party.id);
+    if (entry) customerBalance += Math.max(0, entry.customer);
   }
-  return total;
-}
-
-function sumPayables(dataset, derived, division) {
-  let total = 0;
+  let supplierBalance = 0;
   for (const party of dataset.parties) {
-    if (division !== 'consolidated' && party.division !== division) continue;
-    const balances = derived.partyBalances.get(party.id);
-    if (balances && balances.supplier > 0) total += balances.supplier;
+    if (party.division !== division || !party.isSupplier) continue;
+    const entry = derived.partyBalances.get(party.id);
+    if (entry) supplierBalance += Math.max(0, entry.supplier);
   }
-  return total;
-}
-
-function sumTreasury(derived, dataset, division) {
-  let total = 0;
-  for (const account of dataset.accounts) {
-    if (division !== 'consolidated' && account.division !== 'shared' && account.division !== division) continue;
-    const entry = derived.accountBalances.accounts.get(account.id);
-    if (entry) total += entry.balance;
-  }
-  return total;
-}
-
-function monthlyTrend(dataset, derived, months, division) {
-  const points = [];
-  const now = new Date();
-  for (let offset = months - 1; offset >= 0; offset -= 1) {
-    const date = new Date(now.getFullYear(), now.getMonth() - offset, 1);
-    const from = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-01`;
-    const to = endOfMonth(from);
-    const profit = computeProfit({
-      documents: dataset.documents,
-      docCosts: derived.stock.docCosts,
-      expenses: dataset.expenses,
-      policies: dataset.allocationPolicies,
-      range: { from, to },
-    });
-    const value = division ? profit.divisions[division].netSales : profit.netSalesTotal;
-    points.push({ label: monthLabel(from.slice(0, 7)).split(' ')[0], value });
-  }
-  return points;
-}
-
-function topOutstandingCustomers(dataset, derived, division, limit) {
-  const rows = [];
-  for (const party of dataset.parties) {
-    if (!party.isCustomer) continue;
-    if (division !== 'consolidated' && party.division !== division) continue;
-    const balances = derived.partyBalances.get(party.id);
-    if (!balances || balances.customer <= 0) continue;
-    const aging = computeAging({
-      partyId: party.id,
-      role: 'customer',
-      documents: dataset.documents,
-      payments: dataset.payments,
-      openingBalances: dataset.openingBalances,
-      asOf: today(),
-    });
-    rows.push({
-      partyId: party.id,
-      name: party.name,
-      division: party.division,
-      balance: balances.customer,
-      overdue: aging.buckets.d1_30 + aging.buckets.d31_60 + aging.buckets.d61_90 + aging.buckets.d90plus,
-    });
-  }
-  return rows.sort((a, b) => b.balance - a.balance).slice(0, limit);
-}
-
-function duesCard(dataset, derived, division) {
-  const buckets = { next7: 0, next15: 0, next30: 0, overdue: 0 };
-  const now = today();
-  for (const party of dataset.parties) {
-    if (!party.isSupplier) continue;
-    if (division !== 'consolidated' && party.division !== division) continue;
-    const aging = computeAging({
-      partyId: party.id,
-      role: 'supplier',
-      documents: dataset.documents,
-      payments: dataset.payments,
-      openingBalances: dataset.openingBalances,
-      asOf: now,
-    });
-    for (const item of aging.items) {
-      const days = Math.floor((new Date(`${item.dueDate}T00:00:00Z`) - new Date(`${now}T00:00:00Z`)) / 86400000);
-      if (days < 0) buckets.overdue += item.remaining;
-      else if (days <= 7) buckets.next7 += item.remaining;
-      else if (days <= 15) buckets.next15 += item.remaining;
-      else if (days <= 30) buckets.next30 += item.remaining;
+  let stockValue = 0;
+  if (DIVISIONS[division].features.stockValue) {
+    for (const item of dataset.items) {
+      if (item.division !== division) continue;
+      const itemState = derived.stock.itemState.get(item.id);
+      if (itemState) stockValue += itemState.valuePiasters;
     }
   }
+  const overdueAmount = overdue.reduce((sum, row) => sum + row.amount, 0);
+  const duesSoon = [...dues.soon, ...dues.overdue].reduce((sum, row) => sum + row.amount, 0);
+  const cards = el('div', { class: 'kpi-grid' },
+    kpiCard({
+      label: t('dashboard.sales'),
+      value: money(figuresNow.netSales),
+      delta: deltaLabel(figuresNow.netSales, figuresBefore.netSales),
+    }),
+    kpiCard({
+      label: t('dashboard.purchases'),
+      value: money(figuresNow.purchases),
+      delta: deltaLabel(figuresNow.purchases, figuresBefore.purchases),
+    }),
+    kpiCard({
+      label: t('dashboard.divisionProfit'),
+      value: money(figuresNow.divisionProfit),
+      tone: figuresNow.divisionProfit >= 0 ? 'positive' : 'negative',
+      delta: deltaLabel(figuresNow.divisionProfit, figuresBefore.divisionProfit),
+    }),
+    kpiCard({
+      label: t('dashboard.customerDebts'),
+      value: money(customerBalance),
+      hint: overdueAmount ? t('dashboard.overduePart', { amount: money(overdueAmount) }) : '',
+      tone: overdueAmount ? 'warning' : null,
+    }),
+    kpiCard({
+      label: t('dashboard.supplierDues'),
+      value: money(supplierBalance),
+      hint: duesSoon ? t('dashboard.dueSoonPart', { amount: money(duesSoon) }) : '',
+      tone: duesSoon ? 'warning' : null,
+    }),
+    DIVISIONS[division].features.stockValue
+      ? kpiCard({ label: t('dashboard.stockValue'), value: money(stockValue) })
+      : null,
+    kpiCard({ label: t('treasury.todayCollected'), value: money(figures.collected) }),
+    kpiCard({ label: t('treasury.todayPaid'), value: money(figures.paid) }));
+  return cards;
+}
+
+function consolidatedCards(profit, previousProfit, figures, dataset, derived, settings) {
+  let customerBalance = 0;
+  let supplierBalance = 0;
+  for (const [partyId, entry] of derived.partyBalances.entries()) {
+    void partyId;
+    customerBalance += Math.max(0, entry.customer);
+    supplierBalance += Math.max(0, entry.supplier);
+  }
+  let stockValue = 0;
+  for (const item of dataset.items) {
+    const itemState = derived.stock.itemState.get(item.id);
+    if (itemState) stockValue += itemState.valuePiasters;
+  }
+  const overdue = computeOverdueList({
+    parties: dataset.parties,
+    documents: dataset.documents,
+    payments: dataset.payments,
+    openingBalances: dataset.openingBalances,
+    role: 'customer',
+    asOf: today(),
+  }, { chequeBalanceAt: settings.private.chequeBalanceAt });
+  const overdueAmount = overdue.reduce((sum, row) => sum + row.amount, 0);
+  return el('div', { class: 'kpi-grid' },
+    kpiCard({
+      label: t('dashboard.sales'),
+      value: money(profit.netSalesTotal),
+      delta: deltaLabel(profit.netSalesTotal, previousProfit.netSalesTotal),
+    }),
+    kpiCard({
+      label: t('dashboard.purchases'),
+      value: money(DIVISION_IDS.reduce((sum, id) => sum + profit.divisions[id].purchases, 0)),
+    }),
+    kpiCard({
+      label: t('dashboard.companyNetProfit'),
+      value: money(profit.companyNetProfit),
+      tone: profit.companyNetProfit >= 0 ? 'positive' : 'negative',
+      delta: deltaLabel(profit.companyNetProfit, previousProfit.companyNetProfit),
+    }),
+    kpiCard({
+      label: t('dashboard.customerDebts'),
+      value: money(customerBalance),
+      hint: overdueAmount ? t('dashboard.overduePart', { amount: money(overdueAmount) }) : '',
+      tone: overdueAmount ? 'warning' : null,
+    }),
+    kpiCard({ label: t('dashboard.supplierDues'), value: money(supplierBalance) }),
+    kpiCard({ label: t('dashboard.stockValue'), value: money(stockValue) }),
+    kpiCard({ label: t('treasury.todayCollected'), value: money(figures.collected) }),
+    kpiCard({ label: t('treasury.todayPaid'), value: money(figures.paid) }));
+}
+
+function divisionCards(profit) {
+  const grid = el('div', { class: 'kpi-grid kpi-grid--three' });
+  for (const division of DIVISION_IDS) {
+    const figures = profit.divisions[division];
+    grid.appendChild(kpiCard({
+      label: `${t('dashboard.divisionProfit')} · ${t(`divisions.${division}`)}`,
+      value: money(figures.divisionProfit),
+      hint: `${t('dashboard.sales')} ${money(figures.netSales)}`,
+      tone: figures.divisionProfit >= 0 ? 'positive' : 'negative',
+    }));
+  }
+  grid.appendChild(kpiCard({
+    label: t('dashboard.sharedExpenses'),
+    value: money(profit.sharedExpenses),
+    tone: 'warning',
+  }));
+  return card({ title: t('dashboard.divisionProfits'), children: grid });
+}
+
+function accountCards(dataset, derived) {
+  const totals = accountTotals(derived.accountBalances, dataset.accounts);
+  const rows = totals.rows.map((row) => el('div', { class: 'summary-row' },
+    el('span', {}, row.name),
+    el('strong', { class: row.balance < 0 ? 'text-negative' : '' }, money(row.balance))));
   return card({
-    title: t('dashboard.supplierDues'),
-    children: el('div', { class: 'aging-grid' },
-      el('div', { class: 'aging-cell' }, el('span', { class: 'aging-cell__label' }, t('dashboard.overdue')), el('strong', { class: 'aging-cell__value aging-cell__value--due' }, money(buckets.overdue))),
-      el('div', { class: 'aging-cell' }, el('span', { class: 'aging-cell__label' }, t('dashboard.next7')), el('strong', { class: 'aging-cell__value' }, money(buckets.next7))),
-      el('div', { class: 'aging-cell' }, el('span', { class: 'aging-cell__label' }, t('dashboard.next15')), el('strong', { class: 'aging-cell__value' }, money(buckets.next15))),
-      el('div', { class: 'aging-cell' }, el('span', { class: 'aging-cell__label' }, t('dashboard.next30')), el('strong', { class: 'aging-cell__value' }, money(buckets.next30)))),
+    title: t('dashboard.accountBalances'),
+    children: frag(
+      el('div', { class: 'stack' }, rows),
+      el('div', { class: 'summary-row summary-row--strong' }, el('span', {}, t('treasury.total')), el('strong', {}, money(totals.total)))),
   });
 }
 
-function alertsCard(dataset, derived, division, settings) {
-  const alerts = [];
-  for (const item of dataset.items) {
-    if (division !== 'consolidated' && item.division !== division) continue;
-    const stock = derived.stock.itemState.get(item.id);
-    if (item.tracksStock !== false && item.minStock && stock && stock.qty3 <= item.minStock) {
-      alerts.push({ kind: 'lowStock', label: t('alerts.lowStock', { item: item.name }), route: ['item', item.id], division: item.division });
-    }
-    if (Math.trunc(item.defaultCost || 0) === 0) {
-      alerts.push({ kind: 'noCost', label: t('alerts.noCost', { item: item.name }), route: ['item', item.id], division: item.division });
-    }
+function alertsCard(division, dataset, derived, settings, chequeOptions, asOf) {
+  const scope = (row) => division === 'consolidated' || row.division === division;
+  const parties = dataset.parties.filter(scope);
+  const overdue = computeOverdueList({
+    parties,
+    documents: dataset.documents,
+    payments: dataset.payments,
+    openingBalances: dataset.openingBalances,
+    role: 'customer',
+    asOf,
+  }, chequeOptions);
+  const dues = computeSupplierDues({
+    parties,
+    documents: dataset.documents,
+    payments: dataset.payments,
+    openingBalances: dataset.openingBalances,
+    asOf,
+  }, chequeOptions);
+  const cheques = chequeAlerts(dataset.payments.filter(scope), asOf);
+  const expiry = expiryReport({
+    items: dataset.items.filter(scope),
+    expiry: derived.stock.expiry,
+    asOf,
+    thresholds: settings.private.nearExpiryThresholds,
+  });
+  const lowStock = [];
+  const chicksLeft = [];
+  const noCost = [];
+  for (const item of dataset.items.filter(scope)) {
+    const itemState = derived.stock.itemState.get(item.id);
+    const qty3 = itemState ? itemState.qty3 : 0;
+    if (item.minStock && qty3 < item.minStock) lowStock.push({ item, qty3 });
+    if (item.division === 'chicks' && qty3 > 0) chicksLeft.push({ item, qty3 });
+    if (!item.tracksStock && Math.trunc(item.defaultCost || 0) === 0) noCost.push(item);
+    if (item.tracksStock && itemState && qty3 > 0 && costPerBaseUnit(itemState) === 0) noCost.push(item);
   }
-  if (division === 'consolidated' || division === 'meds') {
-    const expiring = nearExpiryLots(derived.stock.lots, today(), settings.private.nearExpiryThresholds);
-    for (const lot of expiring.slice(0, 8)) {
-      const item = dataset.items.find((row) => row.id === lot.itemId);
-      if (!item) continue;
-      alerts.push({
-        kind: 'expiry',
-        label: t('alerts.nearExpiry', { item: item.name, lot: lot.lotNo, days: digits(lot.daysLeft) }),
-        route: ['item', item.id],
-        division: item.division,
-      });
-    }
+
+  const rows = [];
+  for (const row of overdue.slice(0, 5)) {
+    rows.push(alertRow('negative', `${t('alerts.overdueCustomer')} · ${row.name}${division === 'consolidated' ? ` (${t(`divisions.${row.division}`)})` : ''} · ${t('credit.daysLate', { days: digits(row.daysLate) })}`, money(row.amount), () => navigate(row.division, 'parties', row.partyId)));
   }
-  for (const party of dataset.parties) {
-    if (!party.isCustomer || !party.creditLimit) continue;
-    if (division !== 'consolidated' && party.division !== division) continue;
-    const balances = derived.partyBalances.get(party.id);
-    if (balances && balances.customer > party.creditLimit) {
-      alerts.push({ kind: 'credit', label: t('alerts.overCreditLimit', { party: party.name }), route: ['parties', party.id], division: party.division });
-    }
+  for (const row of [...dues.overdue, ...dues.soon].slice(0, 5)) {
+    rows.push(alertRow('warning', `${t('alerts.supplierDue')} · ${row.name} · ${t('credit.dueIn', { days: digits(Math.abs(row.daysLeft)) })}`, money(row.amount), () => navigate(row.division, 'parties', row.partyId)));
   }
+  for (const row of [...cheques.received.overdue, ...cheques.issued.overdue].slice(0, 5)) {
+    rows.push(alertRow('negative', `${t('alerts.chequeDue')} · ${row.number} · ${fmtDate(row.dueDate)}`, money(row.amount), () => navigate(row.division || division, 'cheques')));
+  }
+  for (const row of [...cheques.received.dueSoon, ...cheques.issued.dueSoon].slice(0, 5)) {
+    rows.push(alertRow('warning', `${t('alerts.chequeDue')} · ${row.number} · ${fmtDate(row.dueDate)}`, money(row.amount), () => navigate(row.division || division, 'cheques')));
+  }
+  for (const row of lowStock.slice(0, 5)) {
+    rows.push(alertRow('warning', `${t('alerts.lowStock')} · ${row.item.name}`, '', null));
+  }
+  for (const row of expiry.near.slice(0, 5)) {
+    rows.push(alertRow('warning', `${t('alerts.nearExpiry')} · ${row.name} · ${fmtDate(row.expiry)}`, '', null));
+  }
+  for (const row of expiry.expired.slice(0, 5)) {
+    rows.push(alertRow('negative', `${t('alerts.expired')} · ${row.name} · ${fmtDate(row.expiry)}`, '', null));
+  }
+  for (const row of chicksLeft.slice(0, 3)) {
+    rows.push(alertRow('neutral', `${t('alerts.chicksLeft')} · ${row.item.name}`, '', null));
+  }
+  for (const item of noCost.slice(0, 3)) {
+    rows.push(alertRow('neutral', `${t('alerts.noCost')} · ${item.name}`, '', null));
+  }
+
   return card({
     title: t('dashboard.alerts'),
-    children: alerts.length
-      ? el('div', { class: 'list' }, alerts.slice(0, 12).map((alert) => el('button', {
+    children: rows.length ? el('div', { class: 'alert-list' }, rows) : emptyState({ title: t('dashboard.noAlerts') }),
+  });
+}
+
+function alertRow(tone, text, amount, onClick) {
+  return el('button', {
+    type: 'button',
+    class: `alert-row${onClick ? ' alert-row--clickable' : ''}`,
+    onClick: onClick || null,
+    disabled: !onClick,
+  },
+  el('span', { class: `alert-row__dot alert-row__dot--${tone}` }),
+  el('span', { class: 'alert-row__text' }, text),
+  amount ? el('strong', {}, amount) : null);
+}
+
+function debtorsCard(division, dataset, chequeOptions, asOf) {
+  const parties = dataset.parties.filter((party) => party.division === division && party.isCustomer);
+  const rows = [];
+  for (const party of parties) {
+    const aging = computeOverdueList({
+      parties: [party],
+      documents: dataset.documents,
+      payments: dataset.payments,
+      openingBalances: dataset.openingBalances,
+      role: 'customer',
+      asOf,
+    }, chequeOptions);
+    if (aging.length) rows.push(aging[0]);
+  }
+  rows.sort((a, b) => b.amount - a.amount);
+  return card({
+    title: t('credit.topDebtors'),
+    children: rows.length
+      ? el('div', { class: 'list' }, rows.slice(0, 5).map((row) => el('button', {
         type: 'button',
-        class: 'list-row list-row--alert',
-        onClick: () => navigate(alert.division, alert.route[0], alert.route[1]),
-      }, el('span', { class: 'list-row__main' }, el('span', { class: 'list-row__title' }, alert.label)))))
-      : el('p', { class: 'muted' }, t('dashboard.noAlerts')),
+        class: 'list-row',
+        onClick: () => navigate(division, 'parties', row.partyId),
+      },
+      el('span', { class: 'list-row__main' },
+        el('span', { class: 'list-row__title' }, row.name),
+        el('span', { class: 'list-row__subtitle' }, t('credit.daysLate', { days: digits(row.daysLate) }))),
+      el('span', { class: 'list-row__trailing' }, money(row.amount)))))
+      : emptyState({ title: t('credit.noOverdue') }),
+  });
+}
+
+function salesChartCard(dataset, division) {
+  const points = monthPoints(dataset.documents, division);
+  return card({
+    title: t('dashboard.salesChart'),
+    children: lineChart({ points, formatValue: (value) => money(value) }),
   });
 }

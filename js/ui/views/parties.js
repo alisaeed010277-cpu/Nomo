@@ -1,6 +1,7 @@
 // Customers and suppliers: one set of components parameterised by role.
 
 import { computePartyBalances, computeAging, computeDocumentTotals } from '../../domain/ledger.js';
+import { creditDaysFor, DEFAULT_CREDIT_DAYS } from '../../domain/credit.js';
 import { can } from '../../auth/permissions.js';
 import { normalizeArabic } from '../../domain/search.js';
 import { t } from '../../i18n/ar.js';
@@ -26,6 +27,8 @@ export async function renderList(ctx, { role }) {
   const division = route.division;
   const dataset = await store.loadDataset();
   const derived = await store.derived();
+  const settings = await store.settings();
+  const chequeOptions = { chequeBalanceAt: settings.private.chequeBalanceAt };
   const state = { search: '', page: 1, pageSize: 50 };
 
   const parties = dataset.parties
@@ -51,8 +54,8 @@ export async function renderList(ctx, { role }) {
           payments: dataset.payments,
           openingBalances: dataset.openingBalances,
           asOf: today(),
-        });
-        const overdue = aging.buckets.d1_30 + aging.buckets.d31_60 + aging.buckets.d61_90 + aging.buckets.d90plus;
+        }, chequeOptions);
+        const overdue = aging.overdueTotal;
         return { ...party, balance, overdue, lastActivity: balances.lastActivity };
       })
       .sort((a, b) => Math.abs(b.balance) - Math.abs(a.balance));
@@ -139,6 +142,7 @@ export async function openEditor(ctx, { role, division, party }) {
     address: party ? party.address || '' : '',
     notes: party ? party.notes || '' : '',
     creditLimit: party ? party.creditLimit : null,
+    creditDays: party && party.creditDays ? party.creditDays : null,
     isCustomer: party ? party.isCustomer : role === 'customer',
     isSupplier: party ? party.isSupplier : role === 'supplier',
   };
@@ -174,6 +178,17 @@ export async function openEditor(ctx, { role, division, party }) {
       control: numberInput({ value: draft.creditLimit, scale: 2, onChange: (value) => { draft.creditLimit = value; } }),
       hint: t('parties.creditLimitHint'),
     })));
+  const settings = await store.settings();
+  const roleForDays = draft.isSupplier && !draft.isCustomer ? 'supplier' : 'customer';
+  body.appendChild(field({
+    label: t('credit.days'),
+    control: numberInput({
+      value: draft.creditDays,
+      scale: 0,
+      onChange: (value) => { draft.creditDays = value || null; },
+    }),
+    hint: t('credit.daysHint', { days: digits(creditDaysFor({ creditDays: null }, roleForDays, settings) || DEFAULT_CREDIT_DAYS[roleForDays]) }),
+  }));
   body.appendChild(field({ label: t('parties.address'), control: textInput({ value: draft.address, onInput: (value) => { draft.address = value; } }) }));
   body.appendChild(el('div', { class: 'inline-checks' },
     el('label', { class: 'checkbox' },
@@ -230,6 +245,8 @@ export async function renderDetail(ctx) {
   }
   const dataset = await store.loadDataset();
   const derived = await store.derived();
+  const settings = await store.settings();
+  const chequeOptions = { chequeBalanceAt: settings.private.chequeBalanceAt };
   const balances = derived.partyBalances.get(party.id) || { customer: 0, supplier: 0, lastActivity: null };
   const role = party.isSupplier && !party.isCustomer ? 'supplier' : 'customer';
   const balance = role === 'supplier' ? balances.supplier : balances.customer;
@@ -241,7 +258,7 @@ export async function renderDetail(ctx) {
     payments: dataset.payments,
     openingBalances: dataset.openingBalances,
     asOf: today(),
-  });
+  }, chequeOptions);
   const documents = dataset.documents
     .filter((document) => document.partyId === party.id)
     .sort((a, b) => (a.date < b.date ? 1 : -1));
@@ -284,7 +301,7 @@ export async function renderDetail(ctx) {
       el('span', { class: 'kpi__hint' }, t(words.key))),
     el('div', { class: 'kpi' },
       el('span', { class: 'kpi__label' }, t('parties.overdue')),
-      el('strong', { class: 'kpi__value' }, money(aging.buckets.d1_30 + aging.buckets.d31_60 + aging.buckets.d61_90 + aging.buckets.d90plus)),
+      el('strong', { class: 'kpi__value' }, money(aging.overdueTotal)),
       el('span', { class: 'kpi__hint' }, t('parties.agingHint'))),
     el('div', { class: 'kpi' },
       el('span', { class: 'kpi__label' }, t('parties.creditLimit')),
@@ -299,10 +316,10 @@ export async function renderDetail(ctx) {
     title: t('parties.aging'),
     children: el('div', { class: 'aging-grid' },
       agingCell(t('reports.aging.notDue'), aging.buckets.notDue),
-      agingCell(t('reports.aging.d1_30'), aging.buckets.d1_30),
+      agingCell(t('reports.aging.d1_7'), aging.buckets.d1_7),
+      agingCell(t('reports.aging.d8_30'), aging.buckets.d8_30),
       agingCell(t('reports.aging.d31_60'), aging.buckets.d31_60),
-      agingCell(t('reports.aging.d61_90'), aging.buckets.d61_90),
-      agingCell(t('reports.aging.d90plus'), aging.buckets.d90plus)),
+      agingCell(t('reports.aging.d61plus'), aging.buckets.d61plus)),
   }));
 
   container.appendChild(card({

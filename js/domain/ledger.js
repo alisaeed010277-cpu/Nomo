@@ -1,8 +1,14 @@
 // Document totals, party balances, aging, account balances and statements.
 // Everything here is pure: it takes source records and returns derived numbers.
 // documents.totals is never stored (resolution 2); it is recomputed from lines.
+//
+// M3: cheques. A cheque payment follows the owner's rules (see domain/cheques.js):
+// it moves the party's balance from its payment date while pending or cleared, and it
+// moves treasury money only when cleared, on the clearing date. Every function that
+// reads payments accepts `options.chequeBalanceAt` ('receipt' | 'clearing').
 
 import { applyBasisPoints, distributeProportionally, lineTotal, divRoundHalfUp } from './money.js';
+import { chequeCountsForParty, isChequePayment, paymentAccountEffect, normaliseChequeMode } from './cheques.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -16,6 +22,7 @@ export function computeDocumentTotals(document) {
   const lines = sourceLines.map((line, index) => {
     const gross = lineTotal(line.qty3 || 0, line.unitPrice || 0);
     let discountAmount = 0;
+    // Legacy rows may still carry a line discount; the M3 sheet writes none.
     if (line.discountType === 'percent') discountAmount = applyBasisPoints(gross, line.discountValue || 0);
     else if (line.discountType === 'amount') discountAmount = Math.trunc(line.discountValue || 0);
     discountAmount = clamp(discountAmount, 0, gross);
@@ -25,6 +32,8 @@ export function computeDocumentTotals(document) {
   const lineDiscountTotal = lines.reduce((sum, line) => sum + line.discountAmount, 0);
   const discount = document && document.invoiceDiscount ? document.invoiceDiscount : null;
   let invoiceDiscountAmount = 0;
+  // M3 invoices carry one fixed EGP amount on the total. Percent stays readable for
+  // records written before M3 and is never offered in the sheet again.
   if (discount && discount.type === 'percent') invoiceDiscountAmount = applyBasisPoints(subtotal, discount.value || 0);
   else if (discount && discount.type === 'amount') invoiceDiscountAmount = Math.trunc(discount.value || 0);
   invoiceDiscountAmount = clamp(invoiceDiscountAmount, 0, subtotal);
@@ -79,8 +88,9 @@ export function isOpenInvoiceType(type) {
  * Supplier = opening + purchases - purchase returns - purchase credits - paidNow(purchases) + refunds - payments - discount.
  * The two sides are never netted.
  */
-export function computePartyBalances({ parties, openingBalances, documents, payments }) {
+export function computePartyBalances({ parties, openingBalances, documents, payments }, options = {}) {
   const result = new Map();
+  const mode = normaliseChequeMode(options.chequeBalanceAt);
   const ensure = (partyId) => {
     if (!result.has(partyId)) {
       result.set(partyId, {
@@ -112,31 +122,36 @@ export function computePartyBalances({ parties, openingBalances, documents, paym
     const entry = ensure(payment.partyId);
     const amount = Math.trunc(payment.amount || 0);
     const discount = Math.trunc(payment.discount || 0);
+    const counts = chequeCountsForParty(payment, mode);
     if (payment.role === 'customer') {
-      entry.customer += payment.direction === 'out' ? amount : -(amount + discount);
+      if (counts) entry.customer += payment.direction === 'out' ? amount : -(amount + discount);
     } else if (payment.role === 'supplier') {
-      entry.supplier += payment.direction === 'in' ? amount : -(amount + discount);
+      if (counts) entry.supplier += payment.direction === 'in' ? amount : -(amount + discount);
     }
     entry.paymentCount += 1;
-    if (!entry.lastActivity || payment.date > entry.lastActivity) entry.lastActivity = payment.date;
+    if (counts && (!entry.lastActivity || payment.date > entry.lastActivity)) entry.lastActivity = payment.date;
   }
   return result;
 }
 
-function bucketFor(daysOverdue) {
+/** Aging buckets: not due, 1-7, 8-30, 31-60, 61+ days overdue. */
+export function bucketFor(daysOverdue) {
   if (daysOverdue <= 0) return 'notDue';
-  if (daysOverdue <= 30) return 'd1_30';
+  if (daysOverdue <= 7) return 'd1_7';
+  if (daysOverdue <= 30) return 'd8_30';
   if (daysOverdue <= 60) return 'd31_60';
-  if (daysOverdue <= 90) return 'd61_90';
-  return 'd90plus';
+  return 'd61plus';
 }
+
+export const AGING_BUCKETS = ['notDue', 'd1_7', 'd8_30', 'd31_60', 'd61plus'];
 
 /**
  * Aging for one party and role. Unallocated credit is applied to the oldest open
  * invoices first (FIFO). The opening balance is treated as the oldest open item.
  */
-export function computeAging({ partyId, role, documents, payments, openingBalances, asOf }) {
+export function computeAging({ partyId, role, documents, payments, openingBalances, asOf }, options = {}) {
   const asOfTime = new Date(`${asOf || new Date().toISOString().slice(0, 10)}T00:00:00Z`).getTime();
+  const mode = normaliseChequeMode(options.chequeBalanceAt);
   const type = role === 'supplier' ? 'purchase' : 'sale';
   const items = [];
   const opening = (openingBalances || []).find((row) => row.partyId === partyId && row.role === role);
@@ -171,6 +186,7 @@ export function computeAging({ partyId, role, documents, payments, openingBalanc
   let credit = 0;
   for (const payment of payments || []) {
     if (payment.partyId !== partyId || payment.role !== role) continue;
+    if (!chequeCountsForParty(payment, mode)) continue;
     const amount = Math.trunc(payment.amount || 0) + Math.trunc(payment.discount || 0);
     const isCredit = role === 'customer' ? payment.direction === 'in' : payment.direction === 'out';
     credit += isCredit ? amount : -amount;
@@ -181,8 +197,10 @@ export function computeAging({ partyId, role, documents, payments, openingBalanc
     item.remaining -= applied;
     credit -= applied;
   }
-  const buckets = { notDue: 0, d1_30: 0, d31_60: 0, d61_90: 0, d90plus: 0 };
+  const buckets = { notDue: 0, d1_7: 0, d8_30: 0, d31_60: 0, d61plus: 0 };
   let total = 0;
+  let overdueTotal = 0;
+  let maxDaysOverdue = 0;
   const detail = [];
   for (const item of items) {
     if (item.remaining <= 0) continue;
@@ -191,14 +209,77 @@ export function computeAging({ partyId, role, documents, payments, openingBalanc
     const bucket = bucketFor(daysOverdue);
     buckets[bucket] += item.remaining;
     total += item.remaining;
+    if (daysOverdue > 0) {
+      overdueTotal += item.remaining;
+      if (daysOverdue > maxDaysOverdue) maxDaysOverdue = daysOverdue;
+    }
     detail.push({ ...item, daysOverdue, bucket });
   }
-  return { buckets, total, creditRemaining: Math.max(0, credit), items: detail };
+  return { buckets, total, overdueTotal, maxDaysOverdue, creditRemaining: Math.max(0, credit), items: detail };
+}
+
+/**
+ * Every party with an open amount past its due date, biggest first.
+ * role: 'customer' | 'supplier'.
+ */
+export function computeOverdueList({ parties, documents, payments, openingBalances, role, asOf }, options = {}) {
+  const rows = [];
+  for (const party of parties || []) {
+    if (role === 'supplier' && !party.isSupplier) continue;
+    if (role === 'customer' && !party.isCustomer) continue;
+    const aging = computeAging({ partyId: party.id, role, documents, payments, openingBalances, asOf }, options);
+    if (!aging.overdueTotal) continue;
+    rows.push({
+      partyId: party.id,
+      name: party.name,
+      division: party.division,
+      amount: aging.overdueTotal,
+      daysLate: aging.maxDaysOverdue,
+      invoices: aging.items.filter((item) => item.daysOverdue > 0),
+    });
+  }
+  rows.sort((a, b) => b.amount - a.amount);
+  return rows;
+}
+
+/**
+ * Supplier invoices due within the next `withinDays` days (not yet due), and the
+ * overdue ones, from each invoice's dueDate.
+ */
+export function computeSupplierDues({ parties, documents, payments, openingBalances, asOf, withinDays = 7 }, options = {}) {
+  const asOfTime = new Date(`${asOf}T00:00:00Z`).getTime();
+  const soon = [];
+  const overdue = [];
+  for (const party of parties || []) {
+    if (!party.isSupplier) continue;
+    const aging = computeAging({ partyId: party.id, role: 'supplier', documents, payments, openingBalances, asOf }, options);
+    for (const item of aging.items) {
+      if (item.kind !== 'document') continue;
+      const dueTime = new Date(`${item.dueDate}T00:00:00Z`).getTime();
+      const daysLeft = Math.floor((dueTime - asOfTime) / DAY_MS);
+      const row = {
+        partyId: party.id,
+        name: party.name,
+        division: party.division,
+        number: item.number,
+        documentId: item.documentId,
+        dueDate: item.dueDate,
+        daysLeft,
+        amount: item.remaining,
+      };
+      if (daysLeft < 0) overdue.push(row);
+      else if (daysLeft <= withinDays) soon.push(row);
+    }
+  }
+  soon.sort((a, b) => a.daysLeft - b.daysLeft);
+  overdue.sort((a, b) => a.daysLeft - b.daysLeft);
+  return { soon, overdue };
 }
 
 /**
  * Account balances and movements (cash basis).
  * balance = opening + inflows - outflows, and transfers never change the grand total.
+ * A cheque reaches an account only when it is cleared, on its clearing date.
  */
 export function computeAccountBalances({ accounts, documents, payments, transfers, expenses }) {
   const movements = new Map();
@@ -207,16 +288,16 @@ export function computeAccountBalances({ accounts, documents, payments, transfer
     return movements.get(accountId);
   };
   for (const payment of payments || []) {
-    if (!payment.accountId) continue;
-    const amount = Math.trunc(payment.amount || 0);
-    const signed = payment.direction === 'in' ? amount : -amount;
-    ensure(payment.accountId).push({
-      date: payment.date,
-      kind: payment.direction === 'in' ? 'collection' : 'payment',
+    const effect = paymentAccountEffect(payment);
+    if (!effect) continue;
+    const isCheque = isChequePayment(payment);
+    ensure(effect.accountId).push({
+      date: effect.date,
+      kind: isCheque ? (payment.direction === 'in' ? 'chequeIn' : 'chequeOut') : (payment.direction === 'in' ? 'collection' : 'payment'),
       refId: payment.id,
       partyId: payment.partyId,
       division: payment.division,
-      amount: signed,
+      amount: effect.amount,
     });
   }
   for (const document of documents || []) {
@@ -280,7 +361,8 @@ export function computeAccountBalances({ accounts, documents, payments, transfer
 }
 
 /** Statement rows for one party and role, oldest first, with a running balance. */
-export function buildStatement({ partyId, role, documents, payments, openingBalances }) {
+export function buildStatement({ partyId, role, documents, payments, openingBalances }, options = {}) {
+  const mode = normaliseChequeMode(options.chequeBalanceAt);
   const rows = [];
   const opening = (openingBalances || []).find((row) => row.partyId === partyId && row.role === role);
   if (opening && Math.trunc(opening.amount || 0) !== 0) {
@@ -318,13 +400,23 @@ export function buildStatement({ partyId, role, documents, payments, openingBala
   }
   for (const payment of payments || []) {
     if (payment.partyId !== partyId || payment.role !== role) continue;
+    const counts = chequeCountsForParty(payment, mode);
     const amount = Math.trunc(payment.amount || 0);
     const discount = Math.trunc(payment.discount || 0);
     const isCredit = role === 'customer' ? payment.direction === 'in' : payment.direction === 'out';
+    const cheque = isChequePayment(payment) ? payment.cheque : null;
+    const label = cheque
+      ? (counts ? (payment.direction === 'in' ? 'chequeReceived' : 'chequeIssued') : `cheque.${cheque.status}`)
+      : (payment.direction === 'in' ? 'collection' : 'payment');
+    if (!counts) {
+      // A bounced or cancelled cheque is shown for the record but moves nothing.
+      rows.push({ date: payment.date, kind: 'chequeVoid', refId: payment.id, label, debit: 0, credit: 0, chequeNumber: cheque ? cheque.number : '', chequeStatus: cheque ? cheque.status : '' });
+      continue;
+    }
     if (isCredit) {
-      rows.push({ date: payment.date, kind: 'payment', refId: payment.id, label: payment.direction === 'in' ? 'collection' : 'payment', debit: 0, credit: amount + discount });
+      rows.push({ date: payment.date, kind: 'payment', refId: payment.id, label, debit: 0, credit: amount + discount, chequeNumber: cheque ? cheque.number : '', chequeStatus: cheque ? cheque.status : '' });
     } else {
-      rows.push({ date: payment.date, kind: 'payment', refId: payment.id, label: 'refund', debit: amount, credit: 0 });
+      rows.push({ date: payment.date, kind: 'payment', refId: payment.id, label, debit: amount, credit: 0, chequeNumber: cheque ? cheque.number : '', chequeStatus: cheque ? cheque.status : '' });
     }
   }
   rows.sort((a, b) => {

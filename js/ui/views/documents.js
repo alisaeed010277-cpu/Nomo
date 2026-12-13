@@ -1,16 +1,17 @@
 // Sales, purchases, returns, compensations: list, editor sheet, detail, print.
 
-import { DIVISIONS, PURCHASE_TYPES, DIVISION_IDS } from '../../config/divisions.js';
+import { DIVISIONS, PURCHASE_TYPES, DIVISION_IDS, itemDisplayName } from '../../config/divisions.js';
 import { computeDocumentTotals } from '../../domain/ledger.js';
-import { suggestLot } from '../../domain/stock.js';
+import { nearestExpiry } from '../../domain/stock.js';
 import { unitsForItem } from '../../domain/qty.js';
+import { creditDaysFor, dueDateFor } from '../../domain/credit.js';
 import { can } from '../../auth/permissions.js';
 import { t } from '../../i18n/ar.js';
-import { money, qty, date as fmtDate, today, addDays, digits } from '../format.js';
+import { money, qty, qtyPlain, date as fmtDate, today, addDays, digits } from '../format.js';
 import {
   el, frag, clear, pageHeader, card, button, iconButton, field, textInput, numberInput, textArea,
   searchSelect, emptyState, chip, dataTable, segmented, sectionTitle, inlineError, printBlock, afterSave,
-  dateInput,
+  dateInput, monthInput,
 } from '../components.js';
 import { openSheet, confirmSheet, closeTopSheet } from '../sheet.js';
 import { toast } from '../toast.js';
@@ -203,6 +204,8 @@ export async function openEditor(ctx, { type, existing, division }) {
   const docType = existing ? existing.type : type;
   const isReturn = docType === 'saleReturn' || docType === 'purchaseReturn';
   const isPurchaseSide = PURCHASE_TYPES.includes(docType);
+  const settings = await store.settings();
+  const medsExpiryRequired = settings.private.medsExpiryRequired !== false;
 
   const draft = {
     type: docType,
@@ -214,6 +217,7 @@ export async function openEditor(ctx, { type, existing, division }) {
     invoiceDiscount: existing ? { ...(existing.invoiceDiscount || { type: 'amount', value: 0 }) } : { type: 'amount', value: null },
     paidNow: existing ? existing.paidNow || 0 : null,
     paidAccountId: existing ? existing.paidAccountId || null : null,
+    paidMethod: existing ? existing.paidMethod || 'cash' : 'cash',
     notes: existing ? existing.notes || '' : '',
     sourceDocumentId: existing ? existing.sourceDocumentId || null : null,
   };
@@ -238,15 +242,21 @@ export async function openEditor(ctx, { type, existing, division }) {
     title: t('documents.party'),
     onSelect: (value) => {
       draft.partyId = value;
+      const party = parties.find((row) => row.id === value);
+      // due date = invoice date + the party's credit days (defaults 35 customers / 30 suppliers)
+      if (party && !draft.dueDate) {
+        draft.dueDate = dueDateFor(draft.date || today(), creditDaysFor(party, isPurchaseSide ? 'supplier' : 'customer', settings));
+        if (dueDateInput && dueDateInput.setIsoValue) dueDateInput.setIsoValue(draft.dueDate);
+      }
       updateTotals();
     },
   });
 
   const accountPicker = searchSelect({
-    items: accounts.map((account) => ({
+    items: accountsForMethod(accounts, draft.paidMethod).map((account) => ({
       value: account.id,
       label: account.name,
-      sub: account.kind === 'cash' ? t('accounts.cash') : t('accounts.bank'),
+      sub: t(`accounts.${account.kind}`),
     })),
     value: draft.paidAccountId,
     placeholder: t('documents.chooseAccount'),
@@ -293,7 +303,7 @@ export async function openEditor(ctx, { type, existing, division }) {
       const itemPicker = searchSelect({
         items: items.map((row) => ({
           value: row.id,
-          label: row.name,
+          label: itemDisplayName(row),
           sub: `${row.baseUnit}${row.tracksStock === false ? ` · ${t('items.noStock')}` : ''}`,
           meta: money(row.defaultSalePrice || 0),
         })),
@@ -307,13 +317,6 @@ export async function openEditor(ctx, { type, existing, division }) {
             line.unit = chosen.baseUnit;
             const price = isPurchaseSide ? chosen.defaultCost : chosen.defaultSalePrice;
             if (!line.unitPrice && price) line.unitPrice = price;
-            if (draft.division === 'meds' && docType === 'sale') {
-              const suggestion = suggestLot(derived.stock.lots, chosen.id);
-              if (suggestion) {
-                line.lotNo = suggestion.lotNo;
-                line.expiry = suggestion.expiry;
-              }
-            }
           }
           renderLines();
           updateTotals();
@@ -361,44 +364,40 @@ export async function openEditor(ctx, { type, existing, division }) {
               updateTotals();
             },
           }),
-        }),
-        field({
-          label: t('documents.lineDiscount'),
-          control: numberInput({
-            value: line.discountType === 'amount' ? line.discountValue : 0,
-            scale: 2,
-            onChange: (value) => {
-              line.discountType = 'amount';
-              line.discountValue = value || 0;
-              updateTotals();
-            },
-          }),
         })));
       if (draft.division === 'meds') {
-        lineCard.appendChild(el('div', { class: 'line-card__grid' },
-          field({
-            label: t('documents.lotNo'),
-            control: textInput({
-              value: line.lotNo || '',
-              onInput: (value) => {
-                line.lotNo = value;
-              },
-            }),
-            hint: isPurchaseSide && DIVISIONS.meds.lotRequiredOnPurchase ? t('documents.required') : '',
+        // M3: expiry month/year only (stored as the last day of that month), no lots.
+        const needsExpiry = medsExpiryRequired && (docType === 'purchase' || docType === 'purchaseReturn');
+        const expiryField = field({
+          label: t('documents.expiryMonth'),
+          control: monthInput({
+            value: monthOfExpiry(line.expiry),
+            onChange: (value) => {
+              line.expiry = value ? lastDayOfMonth(value) : '';
+            },
           }),
-          field({
-            label: t('documents.expiry'),
-            control: dateInput({
-              value: line.expiry || '',
-              allowClear: true,
-              onChange: (value) => {
-                line.expiry = value || '';
-              },
-            }),
-          })));
+          hint: needsExpiry ? t('documents.required') : t('documents.expiryMonthHint'),
+        });
+        if (docType === 'sale' && item) {
+          const nearest = nearestExpiry(derived.stock.expiry, item.id);
+          lineCard.appendChild(el('div', { class: 'line-card__grid' },
+            expiryField,
+            el('p', { class: 'muted line-card__hint' },
+              nearest ? t('documents.nearestExpiry', { expiry: monthText(nearest) }) : t('documents.noExpiryOnHand'))));
+        } else {
+          lineCard.appendChild(el('div', { class: 'line-card__grid' }, expiryField));
+        }
       }
-      if (isReturn && line.lotNo === undefined && item) {
-        lineCard.appendChild(el('p', { class: 'muted' }, t('documents.returnLineHint')));
+      if (draft.division === 'feed' && item) {
+        const tonName = (DIVISIONS.feed.altUnits[0] || {}).name;
+        const factor = unitsForItem(item).find((unit) => unit.name === line.unit);
+        if (factor && factor.name === tonName) {
+          lineCard.appendChild(el('p', { class: 'muted line-card__hint' },
+            t('documents.tonsHint', {
+              tons: qtyPlain(line.qty3 || 0),
+              bags: qtyPlain(Math.round((line.qty3 || 0) * factor.factor)),
+            })));
+        }
       }
       linesNode.appendChild(lineCard);
     });
@@ -406,13 +405,14 @@ export async function openEditor(ctx, { type, existing, division }) {
       label: t('documents.addLine'),
       tone: 'ghost',
       onClick: () => {
-        draft.lines.push({ itemId: null, qty3: null, unit: '', unitPrice: null, discountType: 'amount', discountValue: null, lotNo: '', expiry: '' });
+        draft.lines.push({ itemId: null, qty3: null, unit: '', unitPrice: null, expiry: '' });
         renderLines();
         updateTotals();
       },
     }));
   }
 
+  let dueDateInput = null;
   const headerRow = el('div', { class: 'stack' },
     el('div', { class: 'grid-2' },
       field({ label: t('documents.party'), control: partyPicker.node }),
@@ -424,11 +424,11 @@ export async function openEditor(ctx, { type, existing, division }) {
       ? el('div', { class: 'grid-2' },
         field({
           label: t('documents.dueDate'),
-          control: dateInput({ value: draft.dueDate || '', allowClear: true, onChange: (value) => { draft.dueDate = value || ''; } }),
+          control: dueDateInput = dateInput({ value: draft.dueDate || '', allowClear: true, onChange: (value) => { draft.dueDate = value || ''; } }),
           hint: t('documents.dueDateHint'),
         }),
         field({
-          label: t('documents.invoiceDiscount'),
+          label: t('documents.discountAmount'),
           control: numberInput({
             value: draft.invoiceDiscount.type === 'amount' ? draft.invoiceDiscount.value : 0,
             scale: 2,
@@ -437,6 +437,7 @@ export async function openEditor(ctx, { type, existing, division }) {
               updateTotals();
             },
           }),
+          hint: t('documents.discountHint'),
         }))
       : null);
 
@@ -444,6 +445,25 @@ export async function openEditor(ctx, { type, existing, division }) {
   body.appendChild(sectionTitle(t('documents.lines')));
   body.appendChild(linesNode);
   body.appendChild(sectionTitle(t('documents.payment')));
+  const methodNode = el('div');
+  const renderMethod = () => {
+    clear(methodNode);
+    methodNode.appendChild(segmented({
+      options: [
+        { value: 'cash', label: t('payments.methods.cash') },
+        { value: 'transfer', label: t('payments.methods.transfer') },
+        { value: 'postal', label: t('payments.methods.postal') },
+      ],
+      value: draft.paidMethod,
+      onChange: (value) => {
+        draft.paidMethod = value;
+        draft.paidAccountId = null;
+        accountPicker.setValue(null);
+        renderMethod();
+      },
+    }));
+  };
+  renderMethod();
   body.appendChild(el('div', { class: 'grid-2' },
     field({
       label: isReturn ? t('documents.refundNow') : t('documents.paidNow'),
@@ -456,7 +476,9 @@ export async function openEditor(ctx, { type, existing, division }) {
         },
       }),
     }),
-    field({ label: t('documents.paidAccount'), control: accountPicker.node })));
+    field({ label: t('payments.method'), control: methodNode })));
+  body.appendChild(el('div', { class: 'grid-2' },
+    field({ label: t('documents.paidAccount'), control: accountPicker.node, hint: t('payments.accountHint') })));
   body.appendChild(field({
     label: t('common.notes'),
     control: textArea({ value: draft.notes, onInput: (value) => { draft.notes = value; } }),
@@ -511,6 +533,34 @@ export async function openEditor(ctx, { type, existing, division }) {
       { label: t('common.save'), primary: true, closeOnClick: false, onClick: () => save(false) },
     ].filter(Boolean),
   });
+}
+
+function accountsForMethod(accounts, method) {
+  const kinds = method === 'transfer' ? ['bank'] : method === 'postal' ? ['postal'] : ['cash'];
+  return accounts.filter((account) => kinds.includes(account.kind));
+}
+
+/** 'YYYY-MM-DD' -> 'YYYY-MM' for the month field. */
+function monthOfExpiry(iso) {
+  const text = String(iso || '').slice(0, 7);
+  return /^\d{4}-\d{2}$/.test(text) ? text : '';
+}
+
+/** 'YYYY-MM' -> the ISO date of the last day of that month. */
+export function lastDayOfMonth(monthKey) {
+  const match = /^(\d{4})-(\d{2})$/.exec(String(monthKey || ''));
+  if (!match) return '';
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const last = new Date(Date.UTC(year, month, 0));
+  return last.toISOString().slice(0, 10);
+}
+
+/** 'YYYY-MM-DD' -> 'MM/YYYY' for display. */
+export function monthText(iso) {
+  const text = String(iso || '').slice(0, 7);
+  if (!/^\d{4}-\d{2}$/.test(text)) return '';
+  return `${text.slice(5, 7)}/${text.slice(0, 4)}`;
 }
 
 export function listViewFor(type) {

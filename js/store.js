@@ -9,6 +9,7 @@ import { replayStock } from './domain/stock.js';
 import { DOCUMENT_TYPE_CODE, DIVISION_IDS, DIVISIONS, SHARED } from './config/divisions.js';
 import { makeAuditRow } from './audit.js';
 import { unitsForItem } from './domain/qty.js';
+import { CHEQUE_STATUSES, PAYMENT_METHODS } from './domain/cheques.js';
 
 export class StoreError extends Error {
   constructor(code, details) {
@@ -41,12 +42,24 @@ export const DEFAULT_SETTINGS = {
     negativeStockAllowed: true,
     chicksDefaultTracksStock: true,
     nearExpiryThresholds: [30, 60, 90],
+    // M3 credit terms (brief 3.2): customers 35 days, suppliers 30, both editable.
+    creditDaysCustomer: 35,
+    creditDaysSupplier: 30,
+    // 'receipt' = a cheque reduces the party balance from the day it is handed over;
+    // 'clearing' = only once it is cleared. Switching only changes how balances are
+    // computed from the stored cheque records; it never rewrites a record.
+    chequeBalanceAt: 'receipt',
+    // Medicines: an expiry month/year is required on purchases (and purchase returns)
+    // unless the owner turns this off.
+    medsExpiryRequired: true,
+    // Invoice previous/current balance block (M4 draws it; the toggle exists from M3).
+    showInvoiceBalances: true,
     categories: {
       shared: ['إيجار', 'رواتب', 'كهرباء ومياه', 'اتصالات وإنترنت', 'صيانة', 'مواصلات', 'أخرى'],
       direct: {
-        chicks: ['نقل', 'تحميل وتفريغ', 'عمولات', 'تالف وفاقد', 'أخرى'],
-        feed: ['نقل', 'تحميل وتفريغ', 'عمولات', 'تالف وفاقد', 'أخرى'],
-        meds: ['نقل', 'تحميل وتفريغ', 'عمولات', 'تالف وفاقد', 'أخرى'],
+        chicks: ['نقل', 'أخرى'],
+        feed: ['نقل', 'أخرى'],
+        meds: ['نقل', 'أخرى'],
       },
     },
     quickUnlock: { enabled: false, salt: '', hash: '', iterations: 0 },
@@ -54,11 +67,21 @@ export const DEFAULT_SETTINGS = {
   },
 };
 
+/** The two accounts every fresh workspace starts with (brief 3.5). */
+export const DEFAULT_ACCOUNTS = [
+  { name: 'الخزنة (نقدي)', kind: 'cash', scope: 'shared', division: 'shared', openingBalance: 0, active: true },
+  { name: 'بنك مصر', kind: 'bank', scope: 'shared', division: 'shared', openingBalance: 0, active: true },
+];
+
 const STORE_VALIDATORS = {
   parties(data) {
     if (!data.name || !String(data.name).trim()) throw new StoreError('validation.partyNameRequired');
     if (!DIVISION_IDS.includes(data.division)) throw new StoreError('validation.divisionRequired');
     if (!data.isCustomer && !data.isSupplier) throw new StoreError('validation.partyRoleRequired');
+    if (data.creditDays !== undefined && data.creditDays !== null && data.creditDays !== ''
+      && (!Number.isInteger(data.creditDays) || data.creditDays < 1 || data.creditDays > 365)) {
+      throw new StoreError('validation.creditDaysInvalid');
+    }
   },
   items(data) {
     if (!data.name || !String(data.name).trim()) throw new StoreError('validation.itemNameRequired');
@@ -67,7 +90,7 @@ const STORE_VALIDATORS = {
   },
   accounts(data) {
     if (!data.name || !String(data.name).trim()) throw new StoreError('validation.accountNameRequired');
-    if (!['cash', 'bank'].includes(data.kind)) throw new StoreError('validation.accountKindRequired');
+    if (!['cash', 'bank', 'postal'].includes(data.kind)) throw new StoreError('validation.accountKindRequired');
   },
   expenses(data) {
     if (!Number.isInteger(data.amount) || data.amount <= 0) throw new StoreError('validation.amountRequired');
@@ -82,8 +105,17 @@ const STORE_VALIDATORS = {
   payments(data) {
     if (!Number.isInteger(data.amount) || data.amount <= 0) throw new StoreError('validation.amountRequired');
     if (!data.partyId) throw new StoreError('validation.partyRequired');
-    if (!data.accountId) throw new StoreError('validation.accountRequired');
     if (!['in', 'out'].includes(data.direction)) throw new StoreError('validation.directionRequired');
+    const method = data.method || 'cash';
+    if (!PAYMENT_METHODS.includes(method)) throw new StoreError('validation.methodRequired');
+    if (method === 'cheque') {
+      // A cheque has no account until it is cleared.
+      if (!data.cheque || typeof data.cheque !== 'object') throw new StoreError('validation.chequeRequired');
+      if (!data.cheque.dueDate) throw new StoreError('validation.chequeDueDateRequired');
+      if (!CHEQUE_STATUSES.includes(data.cheque.status || 'pending')) throw new StoreError('validation.chequeStatusRequired');
+    } else if (!data.accountId) {
+      throw new StoreError('validation.accountRequired');
+    }
   },
   openingBalances(data) {
     if (!data.partyId) throw new StoreError('validation.partyRequired');
@@ -127,18 +159,20 @@ export function validateDocument(input, context = {}) {
     if (!Number.isInteger(line.unitPrice) || line.unitPrice < 0) push(errors, 'validation.priceRequired', 'lines', index);
     const unitNames = unitsForItem(item).map((unit) => unit.name);
     if (line.unit && !unitNames.includes(line.unit)) push(errors, 'validation.unitUnknown', 'lines', index);
-    if (divisionConfig && divisionConfig.lotRequiredOnPurchase && input.type === 'purchase') {
-      const missingLot = !line.lotNo || !line.expiry;
-      if (missingLot) {
-        if (options.allowMissingLot) push(warnings, 'validation.lotMissingLegacy', 'lines', index);
-        else push(errors, 'validation.lotRequired', 'lines', index);
+    // M3: medicines carry an expiry month/year and no lot. Purchases (and purchase
+    // returns) need it while the setting is on; editing an old line without one only
+    // warns, so nothing already recorded becomes unsaveable.
+    if (divisionConfig && divisionConfig.id === 'meds' && (input.type === 'purchase' || input.type === 'purchaseReturn')) {
+      if (options.medsExpiryRequired !== false && !line.expiry) {
+        if (options.allowMissingLot) push(warnings, 'validation.expiryMissingLegacy', 'lines', index);
+        else push(errors, 'validation.expiryRequired', 'lines', index);
       }
-    }
-    if (divisionConfig && divisionConfig.lotRequiredOnPurchase && input.type === 'purchaseReturn' && !line.lotNo) {
-      push(warnings, 'validation.lotMissingLegacy', 'lines', index);
     }
   });
   if (input.paidNow && !input.paidAccountId) push(errors, 'validation.paidAccountRequired', 'paidAccountId');
+  if (input.paidNow && input.paidMethod && !['cash', 'transfer', 'postal'].includes(input.paidMethod)) {
+    push(errors, 'validation.methodRequired', 'paidMethod');
+  }
   if (input.paidNow && (!Number.isInteger(input.paidNow) || input.paidNow < 0)) push(errors, 'validation.amountRequired', 'paidNow');
   return { ok: errors.length === 0, errors, warnings };
 }
@@ -317,7 +351,12 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
   }
 
   async function createDocument(input) {
-    const context = { items: await list('items'), parties: await list('parties'), options: input.__options || {} };
+    const current = await settings();
+    const context = {
+      items: await list('items'),
+      parties: await list('parties'),
+      options: { medsExpiryRequired: current.private.medsExpiryRequired !== false, ...(input.__options || {}) },
+    };
     const payload = { ...input };
     delete payload.__options;
     const validation = validateDocument(payload, context);
@@ -358,10 +397,15 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     delete clean.createdBy;
     delete clean.status;
     const merged = { ...existing, ...clean };
+    const current = await settings();
     const validation = validateDocument(merged, {
       items: await list('items'),
       parties: await list('parties'),
-      options: { allowMissingLot: true, ...(options.validation || {}) },
+      options: {
+        allowMissingLot: true,
+        medsExpiryRequired: current.private.medsExpiryRequired !== false,
+        ...(options.validation || {}),
+      },
     });
     if (!validation.ok) throw new StoreError('validation.documentInvalid', validation);
     const record = await db.tx(['documents', 'outbox', 'auditLog'], 'readwrite', async (tx) => {
@@ -450,6 +494,22 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     if (!privateSettings) await db.put('settings', defaultSettingsRow('private'));
   }
 
+  /**
+   * M3 defaults: one cash account and one bank account, created only when the workspace
+   * has no account at all. On a LINKED device this runs only after the first pull, so a
+   * device can never overwrite the server's accounts with its own defaults.
+   */
+  async function seedDefaults(options = {}) {
+    if (options.linked && !(await getMeta('hasSyncedBefore', false))) return { created: 0, skipped: 'before-first-pull' };
+    const existing = await db.getAll('accounts');
+    if (existing.length > 0) return { created: 0 };
+    const seeded = [];
+    for (const account of DEFAULT_ACCOUNTS) {
+      seeded.push(await create('accounts', { ...account }));
+    }
+    return { created: seeded.length, accounts: seeded };
+  }
+
   async function settings() {
     const publicRow = await db.get('settings', 'public');
     const privateRow = await db.get('settings', 'private');
@@ -510,9 +570,10 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
 
   function computeDerived(dataset) {
     const stock = replayStock({ documents: dataset.documents, items: dataset.items });
-    const partyBalances = computePartyBalances(dataset);
+    const chequeBalanceAt = (dataset.settingsPrivate && dataset.settingsPrivate.chequeBalanceAt) || 'receipt';
+    const partyBalances = computePartyBalances(dataset, { chequeBalanceAt });
     const accountBalances = computeAccountBalances(dataset);
-    return { stock, partyBalances, accountBalances, builtAt: now() };
+    return { stock, partyBalances, accountBalances, chequeBalanceAt, builtAt: now() };
   }
 
   async function derived() {
@@ -578,6 +639,7 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     setMeta,
     settings,
     saveSettings,
+    seedDefaults,
     list,
     get,
     create,

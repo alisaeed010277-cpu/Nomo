@@ -6,6 +6,12 @@
 // wants a default, and as the single place the static QA check allows a remote URL.
 export const API_BASE = '';
 
+// Protocol the app speaks on the wire. The server publishes minClientProtocol on
+// /health, /me and every sync response; a client below that minimum pauses sync (reads
+// and local work keep working) and shows 'يلزم تحديث التطبيق'. Bump this together with
+// SYNC_LIMITS.protocolVersion in js/sync/rules.js.
+export const PROTOCOL_VERSION = 3;
+
 let cached = '';
 
 export function normalizeBase(value) {

@@ -110,6 +110,16 @@ export function field({ label, control, hint, error, id }) {
   return input;
 }
 
+/**
+ * Digits only, western, capped at `max` characters. The date and month fields call this
+ * on every keystroke; it lives here because both of them are defined in this module
+ * (it was missing, so typing into any date field threw and the value never updated).
+ */
+function digitsOnly(text, max) {
+  const western = toWesternDigits(String(text === null || text === undefined ? '' : text)).replace(/[^0-9]/g, '');
+  return max ? western.slice(0, max) : western;
+}
+
 function groupInteger(text) {
   return String(text).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
 }
