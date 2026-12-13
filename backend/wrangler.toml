@@ -1,0 +1,4 @@
+# Optional reference only — M2. No wrangler/CLI is required by the brief.
+name = "pt-backend"
+main = "worker.js"
+compatibility_date = "2026-01-01"
