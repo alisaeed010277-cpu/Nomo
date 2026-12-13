@@ -24,7 +24,7 @@
  * Every response carries serverTime so a device can measure its clock offset.
  */
 
-const WORKER_VERSION = '3.0.0';
+const WORKER_VERSION = '3.1.0';
 
 // ===== RULES-DATA BEGIN =====
 export const SYNC_LIMITS = {
@@ -239,9 +239,20 @@ export const STORE_RULES = {
     scopes: { public: 'public', private: 'owner' },
     fields: {
       businessName: 'string',
+      activity: 'string',
       logoDataUrl: 'text',
       phone: 'string',
+      phones: 'json',
+      whatsapp: 'string',
       address: 'string',
+      commercialRegister: 'string',
+      taxNumber: 'string',
+      email: 'string',
+      footerNote: 'text',
+      invoiceTerms: 'text',
+      showInvoiceBalances: 'bool',
+      signatureReceiver: 'string',
+      signatureAccountant: 'string',
       digits: 'string',
       theme: 'string',
       negativeStockAllowed: 'bool',
@@ -752,7 +763,9 @@ async function handleLogin(env, request, cors) {
   }
   const user = await dbFirst(env, 'SELECT * FROM users WHERE username_key = ?', usernameKey(body.username));
   // An unknown username costs the same PBKDF2 work as a known one: same timing, same text.
-  const iterations = user ? Number(user.pin_iterations) : SYNC_LIMITS.pinIterations;
+  // The dummy hash uses the same configured cost as a real user, so an unknown name is
+  // not measurably slower than a known one.
+  const iterations = user ? Number(user.pin_iterations) : await pinIterations(env);
   const salt = user ? user.pin_salt : 'AAAAAAAAAAAAAAAAAAAAAA==';
   const expected = user ? user.pin_hash : '';
   const startedAt = Date.now();
@@ -790,7 +803,14 @@ async function handleLogin(env, request, cors) {
   return jsonResponse({
     ok: true,
     workspaceId: user.workspace_id,
-    user: { id: user.id, username: user.username, displayName: user.display_name, role: user.role },
+    user: {
+      id: user.id,
+      username: user.username,
+      displayName: user.display_name,
+      role: user.role,
+      // set when the owner reset this PIN: the app must ask for a new one
+      mustChangePin: !!(JSON.parse(user.permissions || '{}').mustChangePin),
+    },
     device: { id: device.id, code: device.code, label: device.label },
     token: issued.token,
     expiresAt: issued.expiresAt,
@@ -1171,6 +1191,61 @@ function planChange({ change, actor, existing, now, seenNumbers }) {
 
 /* ------------------------------------------------------------------ admin */
 
+const USER_LIMIT = 5;
+
+// Tables this Worker creates for itself on first use. backend/schema.sql keeps the same
+// statements for a fresh install, but a running Worker must never depend on someone
+// pasting SQL into the D1 console: the deploy is the code, nothing else.
+const LAZY_SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS audit (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL,
+    actor_user_id TEXT NOT NULL,
+    actor_name TEXT NOT NULL,
+    action TEXT NOT NULL,
+    target_type TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    details TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+  )`,
+  'CREATE INDEX IF NOT EXISTS audit_workspace_created ON audit (workspace_id, created_at DESC)',
+];
+
+const schemaReady = new WeakMap();
+
+function ensureSchema(env) {
+  const key = env.DB;
+  if (schemaReady.has(key)) return schemaReady.get(key);
+  const work = (async () => {
+    for (const statement of LAZY_SCHEMA) {
+      await env.DB.prepare(statement).run();
+    }
+  })().catch((error) => {
+    schemaReady.delete(key);
+    throw error;
+  });
+  schemaReady.set(key, work);
+  return work;
+}
+
+async function writeAudit(env, actor, action, targetType, targetId, details = {}) {
+  await ensureSchema(env);
+  await dbRun(
+    env,
+    'INSERT INTO audit (id, workspace_id, actor_user_id, actor_name, action, target_type, target_id, details, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    randomId('audit'), actor.workspaceId, actor.user.id,
+    (actor.user && (actor.user.displayName || actor.user.username)) || '', action,
+    targetType, targetId, JSON.stringify(details), nowIso(),
+  );
+}
+
+async function pinIterations(env) {
+  return Math.min(
+    Math.max(Number.isInteger(env.PIN_ITERATIONS) ? env.PIN_ITERATIONS : Number(env.PIN_ITERATIONS) || SYNC_LIMITS.pinIterations, 10000),
+    SYNC_LIMITS.pinIterations,
+  );
+}
+
 async function handleAdmin(env, request, actor, cors, url) {
   requireOwner(actor);
   const parts = url.pathname.split('/').filter(Boolean); // ['admin', 'devices', ':id', 'revoke']
@@ -1189,6 +1264,7 @@ async function handleAdmin(env, request, actor, cors, url) {
         createdAt: row.created_at,
         lastSeenAt: row.last_seen_at,
         revokedAt: row.revoked_at,
+        userId: row.user_id,
         current: row.id === actor.device.id,
       })),
     }, 200, cors);
@@ -1239,6 +1315,109 @@ async function handleAdmin(env, request, actor, cors, url) {
     if (!target) throw new ApiError(404, 'conflict-not-found');
     await dbRun(env, 'UPDATE conflicts SET dismissed_at = ? WHERE id = ?', nowIso(), target.id);
     return jsonResponse({ ok: true, conflictId: target.id }, 200, cors);
+  }
+
+  if (parts[1] === 'users' && parts.length === 2 && request.method === 'GET') {
+    const rows = await dbAll(env, 'SELECT * FROM users WHERE workspace_id = ? ORDER BY created_at ASC', actor.workspaceId);
+    const devices = await dbAll(
+      env,
+      'SELECT user_id, COUNT(*) AS n, MAX(last_seen_at) AS last_seen FROM devices WHERE workspace_id = ? AND revoked_at IS NULL GROUP BY user_id',
+      actor.workspaceId,
+    );
+    const byUser = new Map(devices.map((row) => [row.user_id, row]));
+    return jsonResponse({
+      limit: USER_LIMIT,
+      users: rows.map((row) => {
+        const seen = byUser.get(row.id);
+        const permissions = safeParse(row.permissions) || {};
+        return {
+          id: row.id,
+          username: row.username,
+          displayName: row.display_name,
+          active: Number(row.active) === 1,
+          createdAt: row.created_at,
+          updatedAt: row.updated_at,
+          mustChangePin: !!permissions.mustChangePin,
+          deviceCount: seen ? Number(seen.n) : 0,
+          lastSeenAt: seen ? seen.last_seen : null,
+          current: row.id === actor.user.id,
+        };
+      }),
+    }, 200, cors);
+  }
+
+  if (parts[1] === 'users' && parts.length === 2 && request.method === 'POST') {
+    const body = await readJson(request);
+    if (!validateUsername(body.username)) throw new ApiError(400, 'invalid-username');
+    if (!validatePin(body.pin)) throw new ApiError(400, 'pin-too-short', { minLength: SYNC_LIMITS.pinMinLength });
+    const displayName = String(body.displayName || body.username).trim().slice(0, 80) || String(body.username).trim();
+    const count = await dbFirst(env, 'SELECT COUNT(*) AS n FROM users WHERE workspace_id = ?', actor.workspaceId);
+    if (count && Number(count.n) >= USER_LIMIT) throw new ApiError(409, 'user-limit', { limit: USER_LIMIT });
+    const key = usernameKey(body.username);
+    const clash = await dbFirst(env, 'SELECT id FROM users WHERE username_key = ?', key);
+    if (clash) throw new ApiError(409, 'username-taken');
+    const iterations = await pinIterations(env);
+    const salt = randomBase64(16);
+    const hash = await pbkdf2(body.pin, salt, iterations);
+    const userId = randomId('user');
+    const createdAt = nowIso();
+    await dbRun(
+      env,
+      'INSERT INTO users (id, workspace_id, username, username_key, display_name, role, pin_salt, pin_hash, pin_iterations, permissions, active, created_at, updated_at) ' +
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)',
+      userId, actor.workspaceId, String(body.username).trim(), key, displayName, 'member', salt, hash, iterations,
+      JSON.stringify({ all: true }), createdAt, createdAt,
+    );
+    await writeAudit(env, actor, 'user.create', 'user', userId, { username: String(body.username).trim(), displayName });
+    return jsonResponse({
+      user: { id: userId, username: String(body.username).trim(), displayName, active: true, mustChangePin: false, createdAt },
+    }, 201, cors);
+  }
+
+  if (parts[1] === 'users' && parts.length === 3 && request.method === 'PATCH') {
+    const target = await dbFirst(env, 'SELECT * FROM users WHERE id = ? AND workspace_id = ?', parts[2], actor.workspaceId);
+    if (!target) throw new ApiError(404, 'user-not-found');
+    const body = await readJson(request);
+    const sets = [];
+    const params = [];
+    const audit = {};
+    if (body.displayName !== undefined) {
+      const displayName = String(body.displayName || '').trim().slice(0, 80);
+      if (!displayName) throw new ApiError(400, 'missing-display-name');
+      sets.push('display_name = ?');
+      params.push(displayName);
+      audit.displayName = displayName;
+    }
+    if (body.active !== undefined) {
+      const active = body.active ? 1 : 0;
+      if (!active && Number(target.active) === 1) {
+        const others = await dbFirst(
+          env,
+          'SELECT COUNT(*) AS n FROM users WHERE workspace_id = ? AND active = 1 AND id <> ?',
+          actor.workspaceId, target.id,
+        );
+        if (!others || Number(others.n) === 0) throw new ApiError(409, 'last-active-user');
+      }
+      sets.push('active = ?');
+      params.push(active);
+      audit.active = !!active;
+    }
+    if (body.pin !== undefined) {
+      if (!validatePin(body.pin)) throw new ApiError(400, 'pin-too-short', { minLength: SYNC_LIMITS.pinMinLength });
+      const iterations = await pinIterations(env);
+      const salt = randomBase64(16);
+      const hash = await pbkdf2(body.pin, salt, iterations);
+      const permissions = { ...(safeParse(target.permissions) || {}), mustChangePin: true };
+      sets.push('pin_salt = ?', 'pin_hash = ?', 'pin_iterations = ?', 'permissions = ?');
+      params.push(salt, hash, iterations, JSON.stringify(permissions));
+      audit.pinReset = true;
+    }
+    if (!sets.length) throw new ApiError(400, 'nothing-to-change');
+    sets.push('updated_at = ?');
+    params.push(nowIso(), target.id);
+    await dbRun(env, `UPDATE users SET ${sets.join(', ')} WHERE id = ?`, ...params);
+    await writeAudit(env, actor, body.pin !== undefined ? 'user.reset-pin' : 'user.update', 'user', target.id, audit);
+    return jsonResponse({ ok: true, userId: target.id, changed: audit }, 200, cors);
   }
 
   if (parts[1] === 'export' && parts.length === 2 && request.method === 'GET') {
