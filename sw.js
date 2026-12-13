@@ -10,7 +10,7 @@
  * - activate deletes only caches whose name starts with pt-cache- and is not current
  */
 
-const CACHE_NAME = 'pt-cache-v18';
+const CACHE_NAME = 'pt-cache-v19';
 const CACHE_PREFIX = 'pt-cache-';
 
 const APP_SHELL = [
@@ -30,6 +30,8 @@ const APP_SHELL = [
   './assets/tiles/meds.webp',
   './assets/tiles/consolidated.webp',
   './js/boot-guard.js',
+  './js/domain/integrity.js',
+  './js/ui/views/integrity.js',
   './js/main.js',
   './js/router.js',
   './js/db.js',

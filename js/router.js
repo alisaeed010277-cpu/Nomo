@@ -19,6 +19,7 @@ import * as settingsView from './ui/views/settings.js';
 import * as backupView from './ui/views/backup-view.js';
 import * as usersView from './ui/views/users.js';
 import * as conflictsView from './ui/views/conflicts.js';
+import * as integrityView from './ui/views/integrity.js';
 import * as launcherView from './ui/views/launcher.js';
 import * as syncView from './ui/views/sync.js';
 import * as devicesView from './ui/views/devices.js';
@@ -48,6 +49,7 @@ const ROUTES = {
   backup: (ctx) => backupView.render(ctx),
   users: (ctx) => usersView.render(ctx),
   conflicts: (ctx) => conflictsView.render(ctx),
+  integrity: (ctx) => integrityView.render(ctx),
   sync: (ctx) => syncView.render(ctx),
   devices: (ctx) => devicesView.render(ctx),
 };

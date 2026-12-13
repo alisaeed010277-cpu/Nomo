@@ -470,6 +470,7 @@ function openSettingsSheet() {
     { view: 'backup', label: t('nav.backup'), permission: 'exportData' },
     { view: 'sync', label: t('sync.nav'), permission: 'manageSettings' },
     { view: 'users', label: t('nav.users'), permission: 'manageUsers' },
+    { view: 'integrity', label: t('integrity.title'), permission: 'manageSettings' },
   ];
   for (const option of options) {
     if (!can(option.permission)) continue;
