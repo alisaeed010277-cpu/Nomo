@@ -33,13 +33,11 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: |
           set -uo pipefail
-          npx --yes wrangler@3 deploy --keep-vars 2>&1 | tee /tmp/deploy.log
-          status=${PIPESTATUS[0]}
-          if [ "$status" -ne 0 ]; then
+          if ! npx --yes wrangler@3 deploy --keep-vars 2>&1 | tee /tmp/deploy.log; then
             # السجل الكامل يحتاج تسجيل دخول، فالملاحظات العامة تحمل آخر سطور الخطأ.
             msg=$(tail -c 1500 /tmp/deploy.log | tr '\n' ' ' | sed 's/%/%25/g; s/\r/%0D/g')
             echo "::error title=wrangler deploy failed::$msg"
-            exit "$status"
+            exit 1
           fi
           echo "--- deployed version check ---"
           sleep 5
