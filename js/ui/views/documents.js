@@ -624,6 +624,15 @@ function showWarnings(warnings) {
 
 export async function renderDetail(ctx) {
   const { store, route, container, navigate } = ctx;
+  if (!route.id) {
+    container.appendChild(emptyState({
+      title: t('documents.noIdTitle'),
+      hint: t('documents.noIdHint'),
+      actionLabel: t('nav.sales'),
+      onAction: () => navigate('sales'),
+    }));
+    return;
+  }
   const document = await store.get('documents', route.id);
   if (!document) {
     container.appendChild(emptyState({ title: t('common.notFound'), hint: t('documents.notFoundHint') }));

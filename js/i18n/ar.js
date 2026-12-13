@@ -789,6 +789,8 @@ export const messages = {
   },
   demo: {
     title: 'بيانات تجريبية',
+    seedFailed: 'تعذّر تجهيز البيانات التجريبية، ولم يتغيّر وضعك الحقيقي. أعد المحاولة.',
+    retry: 'إعادة المحاولة',
     hint: 'قاعدة بيانات منفصلة تماماً للعرض',
     explain: 'تفتح قاعدة بيانات مستقلة (ptDemo) بثلاثة أشهر من البيانات الواقعية. لا تقرأ ولا تكتب في بياناتك الحقيقية ولا تُزامَن.',
     enter: 'فتح الوضع التجريبي',
@@ -1184,6 +1186,8 @@ mergeMessages(messages, {
     balancePrevious: 'الرصيد السابق',
     balanceCurrent: 'الرصيد الحالي',
     receiptNumber: 'رقم الإيصال',
+    noIdTitle: 'لم يُحدَّد مستند',
+    noIdHint: 'افتح المستند من قائمة المبيعات أو المشتريات.',
     downloadExcel: 'تنزيل Excel',
   },
   payments: {
@@ -1291,6 +1295,8 @@ mergeMessages(messages, {
     balancePrevious: 'الرصيد السابق',
     balanceCurrent: 'الرصيد الحالي',
     receiptNumber: 'رقم الإيصال',
+    noIdTitle: 'لم يُحدَّد مستند',
+    noIdHint: 'افتح المستند من قائمة المبيعات أو المشتريات.',
     downloadExcel: 'تنزيل Excel',
   },
   payments: {

@@ -281,6 +281,8 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
   }
 
   async function get(storeName, id) {
+    // a route without an id must land on a not-found state, not on an IndexedDB error
+    if (id === undefined || id === null || id === '') return null;
     const row = await db.get(storeName, id);
     if (!row || row.deletedAt) return null;
     return row;

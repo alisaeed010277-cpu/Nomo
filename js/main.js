@@ -107,6 +107,7 @@ export async function boot() {
   if (localStorage.getItem('pt-nav-collapsed') === '1') document.body.classList.add('nav-collapsed');
 
   await recoverIfEmpty(db, store, backupDatabase);
+  await ensureDemoSeed(db, store);
 
   buildShell();
   state.router = createRouter({
@@ -291,6 +292,49 @@ async function recoverIfEmpty(db, store, backupDatabase) {
     if (result.ok) toast(t('backup.recoveredSilently'));
   } catch (error) {
     console.error('silent recovery failed', error);
+  }
+}
+
+const DEMO_SEED_MARK = 'demoSeedVersion';
+const DEMO_SEED_VERSION = 1;
+const DEMO_STORES = ['parties', 'openingBalances', 'items', 'documents', 'payments', 'accounts',
+  'transfers', 'expenses', 'recurringExpenseTemplates', 'allocationPolicies', 'auditLog', 'settings'];
+
+/**
+ * Demo mode is what the owner shows the client, so a half-built demo is worse than none.
+ * The demo database is wiped and rebuilt in one go, and it is only marked ready once the
+ * seeding actually finished. A failure leaves the real mode untouched and says so.
+ */
+async function ensureDemoSeed(db, store) {
+  if (state.mode !== 'demo') return true;
+  const seeded = Number(await store.getMeta(DEMO_SEED_MARK, 0)) || 0;
+  if (seeded >= DEMO_SEED_VERSION && !(await store.isEmpty())) return true;
+  try {
+    await db.tx(DEMO_STORES.concat(['outbox', 'stockMovements', 'aggregates']).filter((name) => name !== 'settings'), 'readwrite', async (tx) => {
+      for (const name of DEMO_STORES) {
+        if (name === 'settings') continue;
+        await tx.clear(name).catch(() => {});
+      }
+      await tx.clear('outbox').catch(() => {});
+      await tx.clear('stockMovements').catch(() => {});
+      await tx.clear('aggregates').catch(() => {});
+    }).catch(async () => {
+      // a store that does not exist in this schema version is not a reason to stop
+      for (const name of DEMO_STORES) {
+        if (name === 'settings') continue;
+        await db.clear(name).catch(() => {});
+      }
+    });
+    await generateDemoData(store);
+    const counts = await store.counts();
+    const filled = ['parties', 'items', 'documents', 'payments'].reduce((sum, name) => sum + (counts[name] || 0), 0);
+    if (filled < 50) throw new Error(`demo data incomplete: ${JSON.stringify(counts)}`);
+    await store.setMeta(DEMO_SEED_MARK, DEMO_SEED_VERSION);
+    return true;
+  } catch (error) {
+    console.error('demo seed failed', error);
+    showBanner('demo-seed', t('demo.seedFailed'), { tone: 'error', actionLabel: t('demo.retry'), onAction: () => location.reload() });
+    return false;
   }
 }
 
@@ -740,13 +784,29 @@ export async function exitDemoMode() {
 }
 
 export async function enterDemoMode(store, backupDatabase) {
+  const previous = localStorage.getItem(MODE_KEY) || 'real';
   localStorage.setItem(MODE_KEY, 'demo');
-  const demoDb = await openDatabase({ name: DEMO_DB_NAME });
-  const access = createDbAccess(demoDb);
-  const demoStore = createAppStore({ db: access, deviceId: 'demo-device', userId: 'demo-owner' });
-  await demoStore.ensureMeta();
-  if (await demoStore.isEmpty()) await generateDemoData(demoStore);
+  try {
+    const demoDb = await openDatabase({ name: DEMO_DB_NAME });
+    const access = createDbAccess(demoDb);
+    const demoStore = createAppStore({ db: access, deviceId: 'demo-device', userId: 'demo-owner' });
+    await demoStore.ensureMeta();
+    const mode = state.mode;
+    state.mode = 'demo';
+    const ready = await ensureDemoSeed(access, demoStore);
+    state.mode = mode;
+    if (!ready) {
+      localStorage.setItem(MODE_KEY, previous);
+      return false;
+    }
+  } catch (error) {
+    console.error('enter demo failed', error);
+    localStorage.setItem(MODE_KEY, previous);
+    showBanner('demo-seed', t('demo.seedFailed'), { tone: 'error', actionLabel: t('demo.retry'), onAction: () => location.reload() });
+    return false;
+  }
   location.reload();
+  return true;
 }
 
 export function getAppState() {
