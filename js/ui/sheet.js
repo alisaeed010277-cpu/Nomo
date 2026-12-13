@@ -2,6 +2,7 @@
 // and never exits the app from inside it.
 
 import { t } from '../i18n/ar.js';
+import { toast } from './toast.js';
 
 const stack = [];
 // Closing a sheet pops the history entry we pushed; that popstate must not close the
@@ -23,7 +24,14 @@ export function sheetDepth() {
   return stack.length;
 }
 
-export function closeTopSheet(fromHistory) {
+export function closeTopSheet(fromHistory, force) {
+  const top = stack[stack.length - 1];
+  if (top && top.dirty === true && !force) {
+    // × , backdrop, Escape and a history pop all land here: say why instead of
+    // dropping the draft. The explicit «إلغاء» button passes force.
+    toast(t('common.unsavedBlock'), { tone: 'warning' });
+    return false;
+  }
   const entry = stack.pop();
   if (!entry) return false;
   entry.node.classList.remove('sheet--open');
@@ -37,6 +45,7 @@ export function closeTopSheet(fromHistory) {
     entry.backdrop.remove();
   }, 180);
   if (typeof entry.onClose === 'function') entry.onClose();
+  clearUnsavedIfEmpty();
   return true;
 }
 
@@ -54,6 +63,21 @@ export function closeSheetSilently() {
   return true;
 }
 
+// A module-level mirror on globalThis: whichever copy of this module the views and the
+// router end up holding, the answer about unsaved work is the same one.
+export function setUnsaved(value) {
+  globalThis.__nomoUnsaved = Boolean(value);
+  if (!value) stack.forEach((entry) => { entry.dirty = false; });
+}
+
+export function hasDirtySheet() {
+  return stack.some((entry) => entry.dirty === true) || globalThis.__nomoUnsaved === true;
+}
+
+function clearUnsavedIfEmpty() {
+  if (!stack.length) globalThis.__nomoUnsaved = false;
+}
+
 export function closeAllSheets() {
   while (stack.length) {
     const entry = stack.pop();
@@ -61,6 +85,7 @@ export function closeAllSheets() {
     entry.backdrop.remove();
     if (typeof entry.onClose === 'function') entry.onClose();
   }
+  clearUnsavedIfEmpty();
 }
 
 /**
@@ -137,7 +162,7 @@ export function openSheet(options) {
 
   host.appendChild(backdrop);
   host.appendChild(node);
-  const entry = { node, backdrop, onClose: options.onClose, pushedState: true, id: options.id || `sheet-${stack.length + 1}` };
+  const entry = { node, backdrop, onClose: options.onClose, pushedState: true, dirty: false, id: options.id || `sheet-${stack.length + 1}` };
   stack.push(entry);
   history.pushState({ sheet: entry.id }, '');
   backdrop.addEventListener('click', () => closeTopSheet());
@@ -152,6 +177,10 @@ export function openSheet(options) {
     body,
     close: () => closeTopSheet(),
     setBusy: (busy) => node.classList.toggle('sheet--busy', Boolean(busy)),
+    // The router asks whether a sheet holds unsaved work before a route change
+    // closes it: a draft is never thrown away without a word.
+    setDirty: (value) => { entry.dirty = Boolean(value); },
+    isDirty: () => entry.dirty === true,
   };
 }
 
@@ -176,6 +205,11 @@ export function confirmSheet({ title, message, confirmLabel, cancelLabel, tone, 
       input.autocomplete = 'off';
       field.appendChild(label);
       field.appendChild(input);
+      const error = document.createElement('span');
+      error.className = 'field__error';
+      error.hidden = true;
+      error.textContent = t('validation.confirmMismatch');
+      field.appendChild(error);
       content.appendChild(field);
     }
     let confirmed = false;
@@ -193,6 +227,8 @@ export function confirmSheet({ title, message, confirmLabel, cancelLabel, tone, 
           onClick: () => {
             if (requireText && input && input.value.trim() !== String(expected || '').trim()) {
               input.classList.add('input--error');
+              const error = input.parentElement && input.parentElement.querySelector('.field__error');
+              if (error) error.hidden = false;
               input.focus();
               return;
             }
@@ -209,7 +245,13 @@ export function confirmSheet({ title, message, confirmLabel, cancelLabel, tone, 
         },
       ],
     });
-    if (input) input.addEventListener('input', () => input.classList.remove('input--error'));
+    if (input) {
+      input.addEventListener('input', () => {
+        input.classList.remove('input--error');
+        const error = input.parentElement && input.parentElement.querySelector('.field__error');
+        if (error) error.hidden = true;
+      });
+    }
     sheet.node.setAttribute('data-tone', tone || 'default');
   });
 }

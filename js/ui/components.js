@@ -287,7 +287,9 @@ export function searchSelect({ items, value, placeholder, onSelect, title, allow
         }));
       }
       if (filtered.length === 0) {
-        listNode.appendChild(emptyState({ title: t('common.noResults'), hint: t('common.noResultsHint') }));
+        listNode.appendChild(items.length === 0
+          ? emptyState({ title: t('common.pickerEmptyTitle'), hint: t('common.pickerEmptyHint') })
+          : emptyState({ title: t('common.noResults'), hint: t('common.noResultsHint') }));
       }
       for (const item of filtered) {
         listNode.appendChild(listRow({

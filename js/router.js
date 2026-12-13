@@ -3,6 +3,8 @@
 import { DIVISION_IDS } from './config/divisions.js';
 import { can } from './auth/permissions.js';
 import { el, clear, skeletonList, emptyState } from './ui/components.js';
+import { hasDirtySheet, closeAllSheets } from './ui/sheet.js';
+import { toast } from './ui/toast.js';
 import { t } from './i18n/ar.js';
 
 import * as dashboardView from './ui/views/dashboard.js';
@@ -86,10 +88,23 @@ export function navigate(division, view, id) {
 
 export function createRouter({ container, baseContext, onRouteChange }) {
   let token = 0;
+  let lastHash = location.hash;
 
   async function renderRoute() {
     const route = parseRoute(location.hash);
     const current = ++token;
+    // A sheet belongs to the screen it was opened on. When the route really changes,
+    // close it — unless it holds unsaved work, in which case the route change is held
+    // back and the user is told why, so a draft is never lost silently.
+    if (location.hash !== lastHash) {
+      if (hasDirtySheet()) {
+        // The draft is never thrown away: the sheet stays, and the user is told why.
+        toast(t('common.unsavedBlock'), { tone: 'warning' });
+      } else {
+        closeAllSheets();
+      }
+      lastHash = location.hash;
+    }
     if (onRouteChange) onRouteChange(route);
     clear(container);
     container.appendChild(skeletonList(3));

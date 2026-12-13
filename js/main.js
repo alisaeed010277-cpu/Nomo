@@ -719,7 +719,7 @@ function openQuickAdd() {
     { view: 'customers', label: t('parties.newCustomer'), permission: 'manageParties' },
     { view: 'suppliers', label: t('parties.newSupplier'), permission: 'manageParties' },
     { view: 'items', label: t('items.new'), permission: 'manageItems' },
-    { view: 'payments', label: t('payments.new'), permission: 'collect' },
+    { view: 'payments', label: t('nav.payments'), permission: 'collect' },
     { view: 'expenses', label: t('expenses.new'), permission: 'directExpenses' },
   ];
   for (const option of options) {

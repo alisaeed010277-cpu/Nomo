@@ -13,7 +13,8 @@ export const RISKY_SNAPSHOT_LIMIT = 5;
 
 export function backupFileName(dateString, kind) {
   const date = String(dateString || new Date().toISOString()).slice(0, 10);
-  return kind === 'auto' ? `backup-auto-${date}.json` : `backup-${date}.json`;
+  // The name has to be recognisable outside the app: nomo-backup[-auto]-YYYY-MM-DD.json
+  return kind === 'auto' ? `nomo-backup-auto-${date}.json` : `nomo-backup-${date}.json`;
 }
 
 /** Stable stringify (sorted keys) so the checksum does not depend on key order. */

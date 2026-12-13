@@ -85,6 +85,9 @@ export const messages = {
     noDataHint: 'ابدأ بإضافة أول سجل من الزر بالأعلى.',
     noResults: 'لا توجد نتائج',
     noResultsHint: 'جرّب كلمة أخرى أو ابحث باسم مختلف.',
+    pickerEmptyTitle: 'لا توجد عناصر للاختيار',
+    pickerEmptyHint: 'أضف ما تحتاجه من شاشته أولاً ثم عد إلى هنا.',
+    unsavedBlock: 'لديك تعديلات غير محفوظة — أغلق النموذج أو احفظه أولاً.',
     notFound: 'غير موجود',
     unknown: 'غير معروف',
     yes: 'نعم',
@@ -434,6 +437,7 @@ export const messages = {
   },
   reports: {
     period: 'الفترة',
+    todayOnly: 'هذا التقرير يعرض بيانات اليوم فقط، مهما كانت الفترة المختارة.',
     document: 'طباعة',
     excel: 'تصدير Excel',
     alerts: 'تنبيهات',

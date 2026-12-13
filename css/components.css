@@ -456,6 +456,23 @@
   max-width: 100%;
 }
 
+
+/* Three or more options in a 175px field overflowed the box at 390 and the last one
+   slid off the RTL edge, untappable. Wrap them instead of hiding them. */
+@media (max-width: 480px) {
+  .segmented {
+    display: flex;
+    flex-wrap: wrap;
+    width: 100%;
+    row-gap: 2px;
+  }
+
+  .segmented__item {
+    flex: 1 1 auto;
+    text-align: center;
+  }
+}
+
 .segmented__item {
   min-height: 36px;
   padding: 6px var(--space-3);
@@ -1220,6 +1237,22 @@
   fill: var(--color-muted);
   font-size: 12px;
   font-family: var(--font-family);
+}
+
+.chart__label--max {
+  font-weight: 600;
+}
+
+.chart__value {
+  fill: var(--color-text);
+  font-size: 11px;
+  font-weight: 600;
+  font-family: var(--font-family);
+}
+
+.chart__bar {
+  fill: var(--division-color);
+  opacity: 0.85;
 }
 
 .chart__slice--0 {

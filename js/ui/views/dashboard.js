@@ -135,7 +135,14 @@ export async function render(ctx) {
       expenses: dataset.expenses,
       range: previous,
     });
-    const figures = todayFigures({ documents: dataset.documents, payments: dataset.payments, asOf });
+    // Same scope rule as todaySummaryReport: a division card shows its own movements
+    // plus the shared ones, never another division's cash.
+    const inScope = (row) => division === 'consolidated' || row.division === division || row.division === 'shared';
+    const figures = todayFigures({
+      documents: (dataset.documents || []).filter(inScope),
+      payments: (dataset.payments || []).filter(inScope),
+      asOf,
+    });
 
     if (division === 'consolidated') {
       body.appendChild(consolidatedCards(profit, previousProfit, figures, dataset, derived, settings));

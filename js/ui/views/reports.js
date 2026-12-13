@@ -87,12 +87,13 @@ export async function render(ctx) {
       case 'cheques':
         return chequesReport({ payments: dataset.payments, parties: dataset.parties, division });
       case 'todaySummary':
+        // «ملخص اليوم» reports today whatever the period selector says.
         return todaySummaryReport({
           documents: dataset.documents,
           payments: dataset.payments,
           accounts: dataset.accounts,
           accountBalances: derived.accountBalances,
-          asOf: r.to,
+          asOf: today(),
           division,
         });
       case 'itemsWithoutCost':
@@ -125,6 +126,7 @@ export async function render(ctx) {
       openId: state.openId,
       onToggle: (id) => {
         state.openId = id;
+        renderPeriodControl();
         renderBody();
       },
     }));
@@ -144,6 +146,7 @@ export async function render(ctx) {
           columns,
           rows,
           renderCell: (row, column) => {
+            if (column.key === 'scope' && row.scope) return t(`divisions.${row.scope}`);
             const source = report.columns.find((entry) => entry.key === column.key);
             return formatCell(row[column.key], source ? source.type : 'text', row, source);
           },
@@ -192,7 +195,11 @@ export async function render(ctx) {
     }));
     const rows = report.rows.map((row) => {
       const cells = {};
-      for (const column of report.columns) cells[column.key] = formatCell(row[column.key], column.type, row, column);
+      for (const column of report.columns) {
+        cells[column.key] = column.key === 'scope' && row.scope
+          ? t(`divisions.${row.scope}`)
+          : formatCell(row[column.key], column.type, row, column);
+      }
       return cells;
     });
     const plan = buildLinesPlan({
@@ -285,6 +292,10 @@ export async function render(ctx) {
   function renderPeriodControl() {
     const current = range();
     clear(periodSelector);
+    if (state.openId === 'todaySummary') {
+      periodSelector.appendChild(el('p', { class: 'muted' }, t('reports.todayOnly')));
+      return;
+    }
     periodSelector.appendChild(el('div', { class: 'period-bar__row' },
       el('span', { class: 'period-bar__label' }, t('reports.period')),
       segmented({

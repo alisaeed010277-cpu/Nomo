@@ -15,7 +15,7 @@ import {
   searchSelect, emptyState, chip, dataTable, segmented, sectionTitle, inlineError, printBlock, afterSave,
   dateInput, monthInput,
 } from '../components.js';
-import { openSheet, confirmSheet, closeTopSheet } from '../sheet.js';
+import { openSheet, confirmSheet, closeTopSheet, setUnsaved } from '../sheet.js';
 import { buildInvoicePlan, documentTitle } from '../../docs/documents.js';
 import { openDocumentPreview } from '../../docs/preview.js';
 import { documentFileName } from '../../docs/files.js';
@@ -600,6 +600,14 @@ export async function openEditor(ctx, { type, existing, division }) {
     }
   };
 
+  let dirty = false;
+  const markDirty = () => {
+    if (dirty) return;
+    dirty = true;
+    setUnsaved(true);
+    sheet.setDirty(true);
+  };
+
   const sheet = openSheet({
     title: isEdit
       ? t('documents.editTitle', { type: typeLabel(docType), number: existing.number })
@@ -609,11 +617,14 @@ export async function openEditor(ctx, { type, existing, division }) {
     content: body,
     summary: totalsNode,
     actions: [
-      { label: t('common.cancel'), onClick: () => {} },
+      // the explicit way out of a dirty editor: discard on purpose
+      { label: t('common.cancel'), closeOnClick: false, onClick: () => closeTopSheet(false, true) },
       isEdit ? null : { label: t('documents.saveAndNew'), onClick: () => save(true) },
       { label: t('common.save'), primary: true, closeOnClick: false, onClick: () => save(false) },
     ].filter(Boolean),
   });
+  body.addEventListener('input', markDirty, true);
+  body.addEventListener('change', markDirty, true);
 }
 
 function accountsForMethod(accounts, method) {

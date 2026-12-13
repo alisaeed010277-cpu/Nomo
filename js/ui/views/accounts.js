@@ -29,8 +29,6 @@ export async function render(ctx) {
     container.appendChild(emptyState({
       title: t('treasury.onlyConsolidated'),
       hint: t('treasury.movementsHint'),
-      actionLabel: t('nav.treasury'),
-      onAction: () => ctx.navigate('dashboard'),
     }));
     return;
   }
@@ -47,7 +45,7 @@ export async function render(ctx) {
   }));
 
   container.appendChild(el('div', { class: 'kpi-grid' },
-    kpiCard({ label: t('treasury.total'), value: money(totals.total), hint: t('treasury.totalHint'), tone: 'positive' }),
+    kpiCard({ label: t('treasury.total'), value: money(totals.total), hint: t('treasury.totalHint'), tone: totals.total < 0 ? 'negative' : 'positive' }),
     kpiCard({ label: t('treasury.todayCollected'), value: money(figures.collected), hint: t('treasury.cashBasis') }),
     kpiCard({ label: t('treasury.todayPaid'), value: money(figures.paid) }),
     kpiCard({ label: t('treasury.chequesReceivedToday'), value: money(figures.chequesReceivedToday), hint: t('treasury.movementsHint') }),

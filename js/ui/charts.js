@@ -75,16 +75,41 @@ export function lineChart({ points, height = 190, formatValue }) {
     y: padding.top + chartHeight - (Math.abs(point.value) / max) * chartHeight,
     point,
   }));
-  if (coords.length > 1) {
+  const nonZero = coords.filter((coord) => coord.point.value !== 0);
+  const show = (value) => (formatValue ? formatValue(value) : String(value));
+  // One month of data is one month, not a diagonal: a single bar with its value.
+  if (nonZero.length === 1) {
+    const coord = nonZero[0];
+    const barWidth = Math.min(48, Math.max(14, chartWidth / Math.max(coords.length, 1) - 6));
+    svg.appendChild(svgEl('rect', {
+      x: coord.x - barWidth / 2,
+      y: coord.y,
+      width: barWidth,
+      height: Math.max(2, padding.top + chartHeight - coord.y),
+      class: 'chart__bar',
+    }));
+  } else if (coords.length > 1) {
     const path = coords.map((coord, index) => `${index === 0 ? 'M' : 'L'}${coord.x.toFixed(1)},${coord.y.toFixed(1)}`).join(' ');
     svg.appendChild(svgEl('path', { d: path, class: 'chart__line' }));
   }
+  // The scale, so the picture can be read without hovering anything.
+  svg.appendChild(svgEl('text', { x: width / 2, y: padding.top - 2, 'text-anchor': 'middle', class: 'chart__label chart__label--max' }, show(max)));
+  // On a narrow screen the axis label plus the peak and the latest value is what reads;
+  // more than that collides at 390.
+  const peak = nonZero.reduce((best, coord) => (!best || coord.point.value > best.point.value ? coord : best), null);
+  const latest = nonZero[nonZero.length - 1] || null;
+  const labelledCoords = new Set([peak, latest].filter(Boolean));
   coords.forEach((coord, index) => {
     const circle = svgEl('circle', { cx: coord.x, cy: coord.y, r: 3.5, class: 'chart__dot' });
-    circle.appendChild(svgEl('title', {}, `${coord.point.label}: ${formatValue ? formatValue(coord.point.value) : coord.point.value}`));
+    circle.appendChild(svgEl('title', {}, `${coord.point.label}: ${show(coord.point.value)}`));
     svg.appendChild(circle);
     if (index % Math.ceil(coords.length / 6) === 0) {
       svg.appendChild(svgEl('text', { x: coord.x, y: height - 10, 'text-anchor': 'middle', class: 'chart__label' }, coord.point.label));
+    }
+    if (labelledCoords.has(coord)) {
+      // keep the label inside the frame at either edge
+      const labelX = Math.min(width - padding.right - 34, Math.max(padding.left + 34, coord.x));
+      svg.appendChild(svgEl('text', { x: labelX, y: coord.y - 8, 'text-anchor': 'middle', class: 'chart__value' }, show(coord.point.value)));
     }
   });
   return svg;
