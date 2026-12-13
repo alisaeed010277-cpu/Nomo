@@ -43,7 +43,8 @@ export async function render(ctx) {
     if (!result.findings.length) {
       body.appendChild(emptyState({ title: t('integrity.cleanTitle'), hint: t('integrity.cleanHint') }));
     } else {
-      const card_ = card({ title: t('integrity.foundTitle') });
+      const found = card({ title: t('integrity.foundTitle') });
+      const card_ = found.querySelector('.card__body');
       for (const finding of result.findings) {
         card_.appendChild(el('div', { class: 'stack' },
           el('div', { class: 'row-actions' },
@@ -51,16 +52,17 @@ export async function render(ctx) {
             el('span', { class: 'muted' }, digits(String(finding.count)))),
           ...finding.samples.map((sample) => el('p', { class: 'muted mono' }, sample))));
       }
-      body.appendChild(card_);
+      body.appendChild(found);
     }
 
-    const counts = card({ title: t('integrity.countsTitle') });
+    const countsCard = card({ title: t('integrity.countsTitle') });
+    const counts = countsCard.querySelector('.card__body');
     for (const [key, value] of Object.entries(result.counts)) {
       counts.appendChild(el('div', { class: 'summary-row' },
         el('span', {}, t(`backup.stores.${key}`) === `backup.stores.${key}` ? key : t(`backup.stores.${key}`)),
         el('strong', {}, digits(String(value)))));
     }
-    body.appendChild(counts);
+    body.appendChild(countsCard);
     body.appendChild(el('p', { class: 'muted' }, t('integrity.readOnlyNote')));
     body.appendChild(el('div', { class: 'row-actions' },
       button({ label: t('integrity.rerun'), onClick: () => run() })));

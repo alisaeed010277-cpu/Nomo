@@ -10,7 +10,7 @@
  * - activate deletes only caches whose name starts with pt-cache- and is not current
  */
 
-const CACHE_NAME = 'pt-cache-v20';
+const CACHE_NAME = 'pt-cache-v21';
 const CACHE_PREFIX = 'pt-cache-';
 
 const APP_SHELL = [
@@ -100,7 +100,15 @@ const APP_SHELL = [
 self.addEventListener('install', (event) => {
   // No skipWaiting here: a new release must not take over underneath a running page.
   // The app shows its update banner and the user's tap posts SKIP_WAITING.
-  event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.addAll(APP_SHELL)));
+  //
+  // cache: 'reload' on every entry is load-bearing. GitHub Pages serves max-age=600, so a
+  // plain addAll can copy a still-fresh HTTP-cached module from the PREVIOUS release into
+  // this new versioned cache — and the worker is cache-first, so the old module would stick
+  // for the life of that cache. One tap on «تحديث الآن» right after using the app is
+  // exactly that case.
+  event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.addAll(
+    APP_SHELL.map((url) => new Request(url, { cache: 'reload' })),
+  )));
 });
 
 self.addEventListener('activate', (event) => {

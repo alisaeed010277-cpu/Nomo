@@ -168,3 +168,23 @@ Offline-first Arabic (RTL) PWA for a poultry-supply trading business with three 
 - Backup/restore with checksum, typed confirmation, empty-write guard and rolling snapshots in a separate database (`ptBackup`).
 - Milestones M1–M4 are done: local app, cloud sync over a Cloudflare Worker + D1, the profit/credit/cheque model, printable documents (PDF and Excel, no libraries), and up to five full-access users with an audit trail the Worker creates for itself.
 - Verify with `node tests/qa.check.mjs`, `node --test 'tests/*.test.mjs'`, and the optional browser QA scripts in `tests/`.
+
+## M5 — التقوية والاستعادة والأداء والإصدار
+
+- **اختبار فوضى مُولَّد (٥٠٠ بذرة)**: أربعة أجهزة محاكاة ومستخدمان على محرّك المزامنة الحقيقي والعامل
+  الحقيقي، كتابات عشوائية على كل الجداول، فترات انقطاع، طلبات مكررة ومسقوطة، إعادة تشغيل في منتصف
+  الدفع والسحب، انحراف ساعة ±ساعتين، استيراد مدموج، وتعطيل مستخدم أثناء التشغيل.
+  التشغيل: `sh tests/m5.chaos.seeds.sh 1 500 10` (عملية لكل بذرة — ساعة المزامنة متغيّر عام، فالعزل
+  ضروري). النتيجة المسجّلة في `tests/m5-chaos-per-seed-*.txt`.
+- **مراجعة أمان**: `docs/SECURITY-REVIEW.md` — سياسة CSP، فحص XSS، حدود الطلب، الرموز والتقييد، الأسرار.
+- **قياسات أداء**: `docs/PERFORMANCE.md` — ١٠٬٠٠٠ فاتورة و٣٬٠٠٠ طرف و١٬٥٠٠ صنف، وخنق معالج ٤×.
+- **دليل استعادة**: `docs/RECOVERY-RUNBOOK.md` — عشر تدريبات مع النتيجة المتوقعة.
+- **فحص سلامة البيانات**: الترس ⚙ ← «فحص سلامة البيانات» — للقراءة فقط، يبلّغ ولا يصلح
+  (`js/domain/integrity.js`).
+- **أدوات المالك**: «تنزيل نسخة السيرفر» مع تذكير أسبوعي، وعدّاد طلبات اليوم مقابل حد Cloudflare،
+  في شاشة المزامنة.
+- **دليل سريع وقائمة إصدار**: `docs/QUICK-GUIDE.md` و`docs/RELEASE-CHECKLIST.md` وقوائم فحص
+  الأجهزة الحقيقية في `docs/OWNER-CHECKLISTS.md`.
+- **السياسة الأمنية في الصفحة**: `index.html` يحمل `<meta http-equiv="Content-Security-Policy">`
+  بـ`script-src 'self'`؛ ناظر التحميل في `js/boot-guard.js` حتى لا تحتاج الصفحة سكربتًا داخليًا.
+  `connect-src` يسمح بأي `https:` لأن عنوان الـWorker يُضبط داخل التطبيق؛ ضيّقه إلى نطاقك إن أردت.
