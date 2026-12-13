@@ -24,7 +24,7 @@
  * Every response carries serverTime so a device can measure its clock offset.
  */
 
-const WORKER_VERSION = '3.1.0';
+const WORKER_VERSION = '3.2.0';
 
 // ===== RULES-DATA BEGIN =====
 export const SYNC_LIMITS = {
@@ -389,6 +389,9 @@ export function rowScope(store, body) {
 export function visibleTo(user, row) {
   if (!user) return false;
   if (user.role === 'owner') return true;
+  // A full-access user (the only kind M4 creates: up to five users, no roles) sees every
+  // record in the workspace. Without this a second user's device pulled nothing at all.
+  if (user.permissions && user.permissions.all === true) return true;
   const scope = rowScope(row.store, row.body);
   if (scope === 'public' || scope === 'shared') return true;
   if (scope === 'owner') return false;
