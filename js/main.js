@@ -549,8 +549,18 @@ function registerServiceWorker() {
         tone: 'info',
         actionLabel: t('sw.reload'),
         onAction: () => {
+          // reload only once the new worker actually controls the page: reloading
+          // immediately races the activation and lands back on the old cache, so the
+          // app looked unchanged after an update the user had just accepted
+          let reloaded = false;
+          const reloadOnce = () => {
+            if (reloaded) return;
+            reloaded = true;
+            location.reload();
+          };
+          navigator.serviceWorker.addEventListener('controllerchange', reloadOnce, { once: true });
           worker.postMessage({ type: 'SKIP_WAITING' });
-          location.reload();
+          setTimeout(reloadOnce, 2500);
         },
         dismissible: true,
       });
