@@ -65,6 +65,11 @@ class FakeObjectStore {
     return this.run(() => {
       const copy = clone(record);
       const key = copy[this.keyPath];
+      // Real IndexedDB throws when the store's keyPath yields nothing; the fake
+      // must too, or a schema mismatch silently "works" in tests.
+      if (key === undefined || key === null) {
+        throw new Error("DataError: Evaluating the object store's key path did not yield a value");
+      }
       this.data.set(key, copy);
       return key;
     });
@@ -196,6 +201,10 @@ class FakeDatabase {
     const store = new FakeObjectStore(name, options.keyPath || 'id');
     this.stores.set(name, store);
     return store;
+  }
+
+  deleteObjectStore(name) {
+    this.stores.delete(name);
   }
 
   transaction(storeNames, mode = 'readonly') {

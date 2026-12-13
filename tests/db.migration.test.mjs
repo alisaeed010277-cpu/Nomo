@@ -81,3 +81,34 @@ test('a real version 1 database upgrades in place and keeps every record', async
   }
   access.close();
 });
+
+test('a database whose meta store was created with keyPath id is repaired in place', async () => {
+  const factory = createFakeIndexedDB();
+  // The shipped v1 build created every store with keyPath 'id', including meta,
+  // which the current release reads and writes by 'key'. Opening that database
+  // used to throw "Evaluating the object store's key path did not yield a value"
+  // on the first meta write, and the app failed to boot.
+  const legacy = await new Promise((resolve, reject) => {
+    const request = factory.open('ptLegacy', 2);
+    request.onupgradeneeded = () => {
+      const db = request.result;
+      for (const name of ['parties', 'meta', 'settings']) db.createObjectStore(name, { keyPath: 'id' });
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  legacy.stores.get('meta').data.set('meta', { id: 'meta', schemaVersion: 1, deviceId: 'device-legacy' });
+  legacy.close();
+
+  const raw = await openDatabase({ factory, name: 'ptLegacy', version: SCHEMA_VERSION });
+  const access = createDbAccess(raw);
+  const metaStore = raw.stores.get('meta');
+  assert.equal(metaStore.keyPath, 'key');
+  const carried = await access.get('meta', 'meta');
+  assert.equal(carried.deviceId, 'device-legacy');
+  assert.equal(carried.key, 'meta');
+  assert.equal(carried.id, undefined);
+  await access.put('meta', { key: 'deviceId', value: 'device-new' });
+  assert.equal((await access.get('meta', 'deviceId')).value, 'device-new');
+  access.close();
+});

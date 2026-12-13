@@ -6,7 +6,7 @@
  * - activate deletes only caches whose name starts with pt-cache- and is not current
  */
 
-const CACHE_NAME = 'pt-cache-v1';
+const CACHE_NAME = 'pt-cache-v2';
 const CACHE_PREFIX = 'pt-cache-';
 const NETWORK_TIMEOUT_MS = 4000;
 

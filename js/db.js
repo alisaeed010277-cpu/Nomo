@@ -27,7 +27,7 @@ export const LOCAL_STORES = ['meta', 'outbox', 'syncState', 'stockMovements', 'a
 
 export const ALL_STORES = [...SYNCED_STORES, ...LOCAL_STORES];
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 const STORE_DEFS = {
   parties: { keyPath: 'id', indexes: [['byDivision', 'division'], ['byNormalized', 'nameNormalized']] },
@@ -130,6 +130,57 @@ function transactionDone(transaction) {
   });
 }
 
+/**
+ * Repairs stores whose on-disk keyPath no longer matches STORE_DEFS.
+ *
+ * An earlier release created every store with `keyPath: 'id'`, including `meta`,
+ * which this release reads and writes by `key`. IndexedDB never rewrites an
+ * existing store's keyPath, so such a database throws
+ * "Evaluating the object store's key path did not yield a value" on the first
+ * meta write and the whole app fails to boot. Recreate the store with the
+ * current keyPath and carry the rows over, renaming the key field when the
+ * record still holds the old one.
+ */
+function repairStoreKeyPaths(db, transaction, done) {
+  const names = Object.keys(STORE_DEFS).filter((name) => {
+    if (!db.objectStoreNames.contains(name)) return false;
+    const existing = transaction.objectStore(name);
+    return existing.keyPath !== STORE_DEFS[name].keyPath;
+  });
+  const next = (index) => {
+    if (index >= names.length) {
+      done();
+      return;
+    }
+    const name = names[index];
+    const def = STORE_DEFS[name];
+    const store = transaction.objectStore(name);
+    const previousKeyPath = store.keyPath;
+    const request = store.getAll();
+    const carry = () => {
+      const rows = request.result || [];
+      db.deleteObjectStore(name);
+      const recreated = db.createObjectStore(name, { keyPath: def.keyPath });
+      for (const [indexName, keyPath] of def.indexes) {
+        if (!recreated.indexNames.contains(indexName)) recreated.createIndex(indexName, keyPath, { unique: false });
+      }
+      for (const row of rows) {
+        const record = { ...row };
+        if (typeof previousKeyPath === 'string' && record[def.keyPath] === undefined && record[previousKeyPath] !== undefined) {
+          record[def.keyPath] = record[previousKeyPath];
+          if (previousKeyPath !== def.keyPath) delete record[previousKeyPath];
+        }
+        if (record[def.keyPath] === undefined || record[def.keyPath] === null) continue;
+        recreated.put(record);
+      }
+      next(index + 1);
+    };
+    request.onsuccess = carry;
+    request.onerror = () => next(index + 1);
+  };
+  next(0);
+}
+
 function ensureStores(db, transaction) {
   for (const [name, def] of Object.entries(STORE_DEFS)) {
     const store = db.objectStoreNames.contains(name)
@@ -181,8 +232,11 @@ export function openDatabase(options = {}) {
     request.onupgradeneeded = (event) => {
       const db = request.result;
       const transaction = request.transaction;
-      ensureStores(db, transaction);
-      runDataMigrations(db, transaction, event.oldVersion || 0);
+      const oldVersion = event.oldVersion || 0;
+      repairStoreKeyPaths(db, transaction, () => {
+        ensureStores(db, transaction);
+        runDataMigrations(db, transaction, oldVersion);
+      });
     };
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error || new Error('Could not open the database'));
