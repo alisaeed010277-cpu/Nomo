@@ -24,10 +24,18 @@
  * Every response carries serverTime so a device can measure its clock offset.
  */
 
-const WORKER_VERSION = '2.0.0';
+const WORKER_VERSION = '3.0.0';
 
 // ===== RULES-DATA BEGIN =====
 export const SYNC_LIMITS = {
+  // M3 protocol guard. The client sends PROTOCOL_VERSION on pull/push; the server
+  // returns minClientProtocol from /health and /me. A client below the minimum pauses
+  // sync (reads and local work continue) and shows 'يلزم تحديث التطبيق'.
+  // Bump minClientProtocol whenever a synced record changes shape in a way an old
+  // client could damage by writing. It ships as 2 so the deployed M2 apps keep
+  // syncing; raise it to 3 once every device runs M3.
+  minClientProtocol: 2,
+  protocolVersion: 3,
   maxChangesPerPush: 200,
   maxPushBytes: 1048576,
   maxPullLimit: 500,
@@ -75,6 +83,7 @@ export const STORE_RULES = {
       address: 'string',
       notes: 'text',
       creditLimit: 'money|null',
+      creditDays: 'int|null',
       isCustomer: 'bool',
       isSupplier: 'bool',
       linkGroupId: 'id|null',
@@ -121,6 +130,7 @@ export const STORE_RULES = {
       invoiceDiscount: 'invoiceDiscount',
       paidNow: 'money|null',
       paidAccountId: 'id|null',
+      paidMethod: 'string|null',
       notes: 'text',
       sourceDocumentId: 'id|null',
       status: 'string',
@@ -139,13 +149,15 @@ export const STORE_RULES = {
       direction: 'direction',
       amount: 'money',
       discount: 'money|null',
-      accountId: 'id',
+      // A cheque has no account until it is cleared, so accountId is optional for it.
+      accountId: 'id|null',
       method: 'string',
+      cheque: 'cheque|null',
       date: 'date',
       note: 'text',
       allocations: 'allocations',
     },
-    required: ['partyId', 'direction', 'amount', 'accountId', 'date'],
+    required: ['partyId', 'direction', 'amount', 'date'],
   },
   accounts: {
     scope: 'division',
@@ -235,6 +247,11 @@ export const STORE_RULES = {
       negativeStockAllowed: 'bool',
       chicksDefaultTracksStock: 'bool',
       nearExpiryThresholds: 'intArray',
+      creditDaysCustomer: 'int|null',
+      creditDaysSupplier: 'int|null',
+      chequeBalanceAt: 'string',
+      medsExpiryRequired: 'bool',
+      showInvoiceBalances: 'bool',
       categories: 'json',
       divisionNames: 'json',
     },
@@ -257,7 +274,7 @@ const TYPE_CHECKS = {
   division: (value) => DIVISION_VALUES.indexOf(value) !== -1,
   role: (value) => value === 'customer' || value === 'supplier',
   direction: (value) => value === 'in' || value === 'out',
-  accountKind: (value) => value === 'cash' || value === 'bank',
+  accountKind: (value) => value === 'cash' || value === 'bank' || value === 'postal',
   scopeValue: (value) => value === 'shared' || value === 'chicks' || value === 'feed' || value === 'meds',
   docType: (value) => DOCUMENT_TYPE_VALUES.indexOf(value) !== -1,
   allocationMethod: (value) => ['fixedPercent', 'salesShare', 'equal', 'none'].indexOf(value) !== -1,
@@ -283,6 +300,13 @@ const TYPE_CHECKS = {
     && (row.sourceLineIndex === undefined || row.sourceLineIndex === null || Number.isInteger(row.sourceLineIndex))),
   allocations: (value) => Array.isArray(value) && value.length <= 300 && value.every((row) => isPlainObject(row)
     && TYPE_CHECKS.id(row.documentId) && Number.isInteger(row.amount)),
+  cheque: (value) => isPlainObject(value)
+    && (value.number === undefined || value.number === null || (typeof value.number === 'string' && value.number.length <= 60))
+    && (value.bankName === undefined || value.bankName === null || (typeof value.bankName === 'string' && value.bankName.length <= 120))
+    && typeof value.dueDate === 'string' && value.dueDate.length <= 40
+    && ['pending', 'cleared', 'bounced', 'cancelled'].indexOf(value.status) !== -1
+    && (value.statusDate === undefined || value.statusDate === null || (typeof value.statusDate === 'string' && value.statusDate.length <= 40))
+    && (value.clearedAccountId === undefined || value.clearedAccountId === null || TYPE_CHECKS.id(value.clearedAccountId)),
   invoiceDiscount: (value) => isPlainObject(value)
     && (value.type === 'amount' || value.type === 'percent')
     && (value.value === null || value.value === undefined || Number.isInteger(value.value)),
@@ -687,6 +711,8 @@ async function handleSetup(env, request, cors) {
     expiresAt: issued.expiresAt,
     hashIterations: iterations,
     hashMs,
+    protocolVersion: SYNC_LIMITS.protocolVersion,
+    minClientProtocol: SYNC_LIMITS.minClientProtocol,
   }, 200, cors);
 }
 
@@ -774,8 +800,26 @@ async function handleLogin(env, request, cors) {
 
 /* --------------------------------------------------------------- sync pull */
 
+/**
+ * Protocol guard (brief: PROTOCOL_VERSION / minClientProtocol).
+ * A client below the minimum is refused here as well as paused on the client, so an old
+ * build can never write a record shape it does not know. A body with no protocolVersion
+ * comes from the M2 client, which is protocol 2.
+ */
+function requireProtocol(body) {
+  const protocol = Number.isInteger(body.protocolVersion) ? body.protocolVersion : 2;
+  if (protocol < SYNC_LIMITS.minClientProtocol) {
+    throw new ApiError(426, 'client-too-old', {
+      minClientProtocol: SYNC_LIMITS.minClientProtocol,
+      protocolVersion: SYNC_LIMITS.protocolVersion,
+    });
+  }
+  return protocol;
+}
+
 async function handlePull(env, request, actor, cors) {
   const body = await readJson(request);
+  requireProtocol(body);
   if (body.workspaceId && body.workspaceId !== actor.workspaceId) {
     throw new ApiError(409, 'workspace-mismatch', { serverWorkspaceId: actor.workspaceId });
   }
@@ -1270,7 +1314,13 @@ export default {
     try {
       if (!env.DB) throw new ApiError(500, 'd1-binding-missing');
       if (url.pathname === '/health') {
-        return jsonResponse({ ok: true, service: 'nomo-sync', version: WORKER_VERSION }, 200, cors);
+        return jsonResponse({
+          ok: true,
+          service: 'nomo-sync',
+          version: WORKER_VERSION,
+          protocolVersion: SYNC_LIMITS.protocolVersion,
+          minClientProtocol: SYNC_LIMITS.minClientProtocol,
+        }, 200, cors);
       }
       if (url.pathname === '/setup' && request.method === 'POST') {
         return await handleSetup(env, request, cors);
@@ -1280,7 +1330,13 @@ export default {
       }
       if (url.pathname === '/me' && request.method === 'GET') {
         const actor = await loadActor(env, request);
-        return jsonResponse({ user: actor.user, device: actor.device, workspaceId: actor.workspaceId }, 200, cors);
+        return jsonResponse({
+          user: actor.user,
+          device: actor.device,
+          workspaceId: actor.workspaceId,
+          protocolVersion: SYNC_LIMITS.protocolVersion,
+          minClientProtocol: SYNC_LIMITS.minClientProtocol,
+        }, 200, cors);
       }
       if (url.pathname === '/sync/pull' && request.method === 'POST') {
         const actor = await loadActor(env, request);
