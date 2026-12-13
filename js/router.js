@@ -2,7 +2,7 @@
 
 import { DIVISION_IDS } from './config/divisions.js';
 import { can } from './auth/permissions.js';
-import { clear, skeletonList, emptyState } from './ui/components.js';
+import { el, clear, skeletonList, emptyState } from './ui/components.js';
 import { t } from './i18n/ar.js';
 
 import * as dashboardView from './ui/views/dashboard.js';
@@ -101,18 +101,28 @@ export function createRouter({ container, baseContext, onRouteChange }) {
       return;
     }
     const renderer = ROUTES[route.view];
+    // Each render draws into its own stage. A view that finishes after a newer
+    // route has started therefore drops its whole stage instead of appending a
+    // second screen under the new one (the launcher + settings stacking bug).
+    const stage = el('div', { class: 'view-stage' });
     const ctx = {
       ...baseContext,
       route,
-      container,
+      container: stage,
       navigate: (view, id) => navigate(route.division, view, id),
       rerender: () => renderRoute(),
       isStale: () => current !== token,
     };
     try {
       clear(container);
+      container.appendChild(stage);
       await renderer(ctx);
+      if (current !== token) stage.remove();
     } catch (error) {
+      if (current !== token) {
+        stage.remove();
+        return;
+      }
       clear(container);
       container.appendChild(emptyState({
         title: t('errors.viewFailed'),

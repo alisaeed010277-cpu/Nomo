@@ -133,6 +133,10 @@
   display: none;
 }
 
+.view-stage {
+  display: contents;
+}
+
 .view {
   flex: 1;
   padding: var(--space-4);

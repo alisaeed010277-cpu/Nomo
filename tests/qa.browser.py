@@ -137,6 +137,26 @@ def main():
             except Exception as error:  # noqa: BLE001
                 flows["searchError"] = str(error)
 
+            # launcher gear -> settings: the new screen must replace the launcher,
+            # not stack underneath it (closing the sheet pops history asynchronously,
+            # which used to race the navigation and re-render the launcher)
+            try:
+                page.goto(f"http://localhost:{PORT}/index.html#/", wait_until="load")
+                page.wait_for_selector(".launcher", timeout=5000)
+                page.click(".launcher-gear", timeout=5000)
+                page.wait_for_selector(".sheet--open", timeout=5000)
+                page.click(".sheet .list-row", timeout=5000)
+                page.wait_for_timeout(900)
+                flows["gearToSettingsHash"] = "#/consolidated/settings" in page.url
+                # the launcher must be gone: it used to stay on screen with the
+                # settings page rendered underneath it
+                flows["gearToSettingsSingleScreen"] = page.eval_on_selector_all(
+                    "#view .launcher", "nodes => nodes.length"
+                ) == 0
+                page.screenshot(path=str(SHOTS / "flow-gear-settings.png"))
+            except Exception as error:  # noqa: BLE001
+                flows["gearError"] = str(error)
+
             # --- every screen at every viewport and theme ----------------------
             for width, height in viewports:
                 page.set_viewport_size({"width": width, "height": height})

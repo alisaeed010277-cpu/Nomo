@@ -7,7 +7,7 @@ import { can, visibleDivisions } from './auth/permissions.js';
 import { createRouter, navigate, parseRoute, routeFor } from './router.js';
 import { setDigitStyle, digits, today, date } from './ui/format.js';
 import { el, clear, button, iconButton } from './ui/components.js';
-import { openSheet, closeTopSheet, sheetDepth, confirmSheet } from './ui/sheet.js';
+import { openSheet, closeTopSheet, closeSheetSilently, sheetDepth, confirmSheet } from './ui/sheet.js';
 import { toast, showBanner, hideBanner } from './ui/toast.js';
 import { openBackupDatabase, saveSnapshot, latestUsableSnapshot, shouldRunAutoBackup, requestPersistentStorage, storageStatus, buildBackupFile, downloadText, backupFileName } from './backup.js';
 import { localStatus, createStatusStore } from './sync/status.js';
@@ -286,8 +286,13 @@ function openSettingsSheet() {
       type: 'button',
       class: 'list-row',
       onClick: () => {
-        closeTopSheet();
-        navigate('consolidated', option.view);
+        // closeTopSheet() pops the sheet's history entry asynchronously, and that
+        // back navigation would land after the new route and re-render the
+        // launcher under it. Replace the sheet's entry with the route instead.
+        const target = routeFor('consolidated', option.view);
+        closeSheetSilently();
+        history.replaceState(null, '', target);
+        window.dispatchEvent(new HashChangeEvent('hashchange'));
       },
     }, el('span', { class: 'list-row__main' }, el('span', { class: 'list-row__title' }, option.label))));
   }
