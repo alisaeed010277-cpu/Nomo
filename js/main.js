@@ -55,6 +55,7 @@ async function snapshotBeforeUpgrade(factory, name, version, backupDatabase) {
 }
 
 export async function boot() {
+  if (typeof window !== 'undefined') window.__nomoBooted = true;
   state.mode = currentMode();
   const factory = globalThis.indexedDB;
   const dbName = dbNameFor(state.mode);
