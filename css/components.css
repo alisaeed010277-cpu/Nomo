@@ -1235,7 +1235,9 @@
 
 .chart__label {
   fill: var(--color-muted);
-  font-size: 12px;
+  /* the SVG viewBox is 640 wide and scales to ~320 on a phone, so text has to be
+     sized in viewBox units to stay readable at 390 */
+  font-size: 18px;
   font-family: var(--font-family);
 }
 
@@ -1245,7 +1247,7 @@
 
 .chart__value {
   fill: var(--color-text);
-  font-size: 11px;
+  font-size: 18px;
   font-weight: 600;
   font-family: var(--font-family);
 }

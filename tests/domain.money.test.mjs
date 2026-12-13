@@ -58,7 +58,8 @@ test('formatting piasters is stable and grouped', () => {
   assert.equal(piastersToPlain(123450), '1234.50');
   assert.equal(piastersToPlain(-5), '-0.05');
   assert.equal(formatMoney(123450), '1,234.50');
-  assert.equal(formatMoney(123450, { digits: 'arabic' }), '١,٢٣٤.٥٠');
+  // one numbering system, separators included: the Arabic decimal and thousands marks
+  assert.equal(formatMoney(123450, { digits: 'arabic' }), '١٬٢٣٤٫٥٠');
   assert.equal(formatMoney(123450, { decimals: 0 }), '1,235');
   assert.equal(toWesternDigits('١٢٣'), '123');
   assert.equal(toArabicDigits('123'), '١٢٣');

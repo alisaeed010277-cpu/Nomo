@@ -106,7 +106,10 @@ export function formatMoney(piasters, options = {}) {
   if (decimals === 0) value = divRoundHalfUp(value, PI_PER_EGP) * PI_PER_EGP;
   const plain = piastersToPlain(value);
   let text = groupThousands(decimals === 0 ? plain.split('.')[0] : plain);
-  if (options.digits === 'arabic') text = toArabicDigits(text);
+  if (options.digits === 'arabic') {
+    // one numbering system, separators included: ٨٬٠٠٠٫٠٠ not ٨,٠٠٠.٠٠
+    text = toArabicDigits(text).replace(/,/g, '\u066C').replace(/\./g, '\u066B');
+  }
   if (options.symbol) text = `${text} ${options.symbol}`;
   // in right-to-left text a bare leading minus drifts to the wrong end of the
   // number, so a negative amount is isolated as one left-to-right run

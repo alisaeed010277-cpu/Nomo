@@ -172,11 +172,6 @@ export async function render(ctx) {
         label: t('reports.document'),
         tone: 'ghost',
         onClick: () => openReportDocument(id, report),
-      }),
-      button({
-        label: t('common.print'),
-        tone: 'ghost',
-        onClick: () => printReport(report, t(`reports.titles.${id === 'incomeStatement' ? 'incomeStatement' : id}`), range()),
       })));
     return wrapper;
   }

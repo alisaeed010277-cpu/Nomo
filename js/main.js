@@ -13,7 +13,7 @@ import { setDigitStyle, digits, today, date, dateTime } from './ui/format.js';
 import { el, clear, button, iconButton } from './ui/components.js';
 import { openSheet, closeTopSheet, closeSheetSilently, sheetDepth, confirmSheet } from './ui/sheet.js';
 import { toast, showBanner, hideBanner } from './ui/toast.js';
-import { openBackupDatabase, saveSnapshot, latestUsableSnapshot, shouldRunAutoBackup, requestPersistentStorage, storageStatus, buildBackupFile, downloadText, backupFileName } from './backup.js';
+import { openBackupDatabase, saveSnapshot, listSnapshots, latestUsableSnapshot, shouldRunAutoBackup, requestPersistentStorage, storageStatus, buildBackupFile, downloadText, backupFileName } from './backup.js';
 import { localStatus, createStatusStore } from './sync/status.js';
 import { searchAll } from './domain/search.js';
 import { generateDemoData } from './demo.js';
@@ -363,6 +363,16 @@ export async function attemptAutoBackup(store, backupDatabase) {
     const file = buildBackupFile({ data, createdAt: new Date().toISOString(), schemaVersion: SCHEMA_VERSION });
     const hasData = Object.values(file.counts).some((value) => value > 0);
     if (!hasData) return;
+    // Once per calendar day, decided from the snapshots themselves: a trader who opens
+    // the app ten times in an evening still has yesterday and last week to go back to.
+    const existing = await listSnapshots(backupDatabase);
+    const todayKey = today();
+    const already = (existing || []).some((snapshot) => snapshot.kind === 'daily'
+      && String(snapshot.at || '').slice(0, 10) === todayKey);
+    if (already) {
+      await store.setMeta('lastBackupAt', new Date().toISOString());
+      return;
+    }
     await saveSnapshot(backupDatabase, { kind: 'daily', data, note: 'auto daily' });
     await store.setMeta('lastBackupAt', new Date().toISOString());
     const filename = backupFileName(today(), 'auto');

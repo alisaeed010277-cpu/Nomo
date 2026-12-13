@@ -31,6 +31,9 @@ import { accountTotals } from '../js/domain/treasury.js';
 import { startDevServer, call, TEST_SETUP_KEY } from './fixtures/dev-server.mjs';
 
 const SEEDS = Number(process.env.M5_SEEDS || 500);
+// Batches run in disjoint windows so the 500 seeds can be covered across short runs:
+// M5_SEED_START=71 M5_SEEDS=70 covers seeds 71..140.
+const SEED_START = Number(process.env.M5_SEED_START || 1);
 const ROUNDS = Number(process.env.M5_ROUNDS || 4);
 
 let server;
@@ -307,7 +310,7 @@ test(`${SEEDS} seeds of four-device chaos converge`, { timeout: 3600000 }, async
   const failures = [];
   let passed = 0;
   const startedAt = Date.now();
-  for (let seed = 1; seed <= SEEDS; seed += 1) {
+  for (let seed = SEED_START; seed < SEED_START + SEEDS; seed += 1) {
     const dice = random(seed);
     const tag = `seed ${seed}`;
     try {

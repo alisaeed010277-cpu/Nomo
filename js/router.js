@@ -98,11 +98,14 @@ export function createRouter({ container, baseContext, onRouteChange }) {
     // back and the user is told why, so a draft is never lost silently.
     if (location.hash !== lastHash) {
       if (hasDirtySheet()) {
-        // The draft is never thrown away: the sheet stays, and the user is told why.
+        // One rule: a clean sheet closes and the route proceeds; a dirty one keeps its
+        // draft and the navigation is refused, so the screen and the sheet never disagree.
+        const previous = lastHash;
+        history.replaceState(null, '', previous || '#/');
         toast(t('common.unsavedBlock'), { tone: 'warning' });
-      } else {
-        closeAllSheets();
+        return;
       }
+      closeAllSheets();
       lastHash = location.hash;
     }
     if (onRouteChange) onRouteChange(route);

@@ -69,7 +69,7 @@ export async function render(ctx) {
       if (column.key === 'amount') return money(payment.amount);
       if (column.key === 'receipt') {
         return button({
-          label: t('payments.receipt'),
+          label: t('documents.preview'),
           size: 'sm',
           tone: 'ghost',
           onClick: () => previewReceipt(ctx, payment, party),

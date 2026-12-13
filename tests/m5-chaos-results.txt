@@ -1,0 +1,21 @@
+start=1 count=20 rounds=2 pass=1 fail=0
+start=41 count=20 rounds=2 pass=1 fail=0
+start=61 count=20 rounds=2 pass=1 fail=0
+start=21 count=20 rounds=2 pass=1 fail=0
+start=121 count=20 rounds=2 pass=1 fail=0
+start=101 count=20 rounds=2 pass=1 fail=0
+start=81 count=20 rounds=2 pass=1 fail=0
+start=141 count=20 rounds=2 pass=1 fail=0
+start=241 count=20 rounds=2 pass=1 fail=0
+start=201 count=20 rounds=2 pass=1 fail=0
+start=181 count=20 rounds=2 pass=1 fail=0
+start=221 count=20 rounds=2 pass=1 fail=0
+start=321 count=20 rounds=2 pass=1 fail=0
+start=301 count=20 rounds=2 pass=1 fail=0
+start=281 count=20 rounds=2 pass=1 fail=0
+start=261 count=20 rounds=2 pass=1 fail=0
+start=401 count=20 rounds=2 pass=0 fail=1
+not ok 1 - 20 seeds of four-device chaos converge
+start=361 count=20 rounds=2 pass=1 fail=0
+start=381 count=20 rounds=2 pass=1 fail=0
+start=341 count=20 rounds=2 pass=1 fail=0

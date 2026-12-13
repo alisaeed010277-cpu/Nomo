@@ -81,6 +81,34 @@ for (const file of jsFiles) {
 }
 
 // 5. Manifest icons must exist.
+// `node --check` parses a file as CommonJS and can miss an ESM syntax error, which is how
+// a stray paren in reports.js once passed every check and broke the app in the browser.
+// SourceTextModule parses each file as the browser will, without resolving its imports.
+const vm = await import('node:vm');
+if (typeof vm.SourceTextModule === 'function') {
+  for (const file of jsFiles) {
+    try {
+      new vm.SourceTextModule(readFileSync(file, 'utf8'), { identifier: file });
+    } catch (error) {
+      problems.push(`SYNTAX ${relative(ROOT, file)}: ${error.message}`);
+    }
+  }
+} else {
+  // no --experimental-vm-modules: ask a child process that has it
+  const probe = `const fs=require('fs'),vm=require('vm'),path=require('path');
+function walk(d){return fs.readdirSync(d,{withFileTypes:true}).flatMap(e=>e.isDirectory()?walk(path.join(d,e.name)):[path.join(d,e.name)]);}
+for(const f of walk(${JSON.stringify(join(ROOT, 'js'))}).filter(f=>f.endsWith('.js'))){
+  try{ new vm.SourceTextModule(fs.readFileSync(f,'utf8'),{identifier:f}); }catch(e){ console.log('SYNTAX '+path.relative(${JSON.stringify(ROOT)},f)+': '+e.message); }
+}`;
+  try {
+    const out = execFileSync(process.execPath, ['--experimental-vm-modules', '-e', probe], { encoding: 'utf8', stdio: 'pipe' });
+    for (const line of out.split('\n')) if (line.startsWith('SYNTAX ')) problems.push(line.trim());
+  } catch (error) {
+    const out = String(error.stdout || '');
+    for (const line of out.split('\n')) if (line.startsWith('SYNTAX ')) problems.push(line.trim());
+  }
+}
+
 const manifest = JSON.parse(readFileSync(join(ROOT, 'manifest.webmanifest'), 'utf8'));
 for (const icon of manifest.icons) {
   const path = icon.src.replace(/^\.\//, '');
