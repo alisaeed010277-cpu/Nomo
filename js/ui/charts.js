@@ -1,67 +1,148 @@
-// Hand-written SVG charts. No libraries.
-import { esc, money } from './format.js';
+// Hand-written SVG charts. No chart library, no remote assets.
 
-export function groupedBars(groups, series) {
-  // groups: [{label}], series: [{name, colour, values:[piasters]}]
-  const W = 640, H = 260, padB = 34, padT = 14;
-  const max = Math.max(1, ...series.flatMap((s) => s.values.map(Math.abs)));
-  const gw = W / groups.length;
-  const bw = Math.min(42, (gw - 24) / series.length);
-  let svg = `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img">`;
-  svg += `<line x1="0" y1="${H - padB}" x2="${W}" y2="${H - padB}" stroke="var(--border)"/>`;
-  groups.forEach((g, gi) => {
-    const gx = gi * gw + (gw - bw * series.length) / 2;
-    series.forEach((s, si) => {
-      const v = s.values[gi] || 0;
-      const h = Math.max(2, (Math.abs(v) / max) * (H - padB - padT));
-      const x = gx + si * bw;
-      const y = H - padB - h;
-      svg += `<rect x="${x}" y="${y}" width="${bw - 4}" height="${h}" rx="5" fill="${s.colour}"><title>${esc(g.label)} — ${esc(s.name)}: ${money(v)}</title></rect>`;
-    });
-    svg += `<text x="${gi * gw + gw / 2}" y="${H - 10}" text-anchor="middle" font-size="15" fill="var(--muted)" font-weight="700">${esc(g.label)}</text>`;
-  });
-  svg += '</svg>';
-  const legend = series.map((s) => `<span><span class="dot" style="background:${s.colour}"></span>${esc(s.name)}</span>`).join('');
-  return svg + `<div class="legend">${legend}</div>`;
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+function svgEl(tag, attrs, text) {
+  const node = document.createElementNS(SVG_NS, tag);
+  for (const [key, value] of Object.entries(attrs || {})) {
+    if (value === undefined || value === null) continue;
+    node.setAttribute(key, String(value));
+  }
+  if (text !== undefined) node.textContent = text;
+  return node;
 }
 
-export function trendLine(points, colour = '#2563eb') {
-  // points: [{label, value}]
-  const W = 640, H = 220, padB = 30, padT = 16, padX = 18;
-  const max = Math.max(1, ...points.map((p) => Math.abs(p.value)));
-  const min = Math.min(0, ...points.map((p) => p.value));
-  const range = max - min || 1;
-  const x = (i) => padX + (i * (W - padX * 2)) / Math.max(1, points.length - 1);
-  const y = (v) => padT + (1 - (v - min) / range) * (H - padB - padT);
-  let svg = `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img">`;
-  svg += `<line x1="0" y1="${y(0)}" x2="${W}" y2="${y(0)}" stroke="var(--border)"/>`;
-  const path = points.map((p, i) => `${i === 0 ? 'M' : 'L'}${x(i).toFixed(1)},${y(p.value).toFixed(1)}`).join(' ');
-  svg += `<path d="${path}" fill="none" stroke="${colour}" stroke-width="3" stroke-linejoin="round"/>`;
-  points.forEach((p, i) => {
-    svg += `<circle cx="${x(i)}" cy="${y(p.value)}" r="4" fill="${colour}"><title>${esc(p.label)}: ${money(p.value)}</title></circle>`;
-    if (i % 2 === 0 || points.length <= 6) {
-      svg += `<text x="${x(i)}" y="${H - 8}" text-anchor="middle" font-size="12" fill="var(--muted)">${esc(p.label)}</text>`;
+function niceMax(value) {
+  if (!value || value <= 0) return 100;
+  const magnitude = 10 ** Math.floor(Math.log10(value));
+  const scaled = value / magnitude;
+  const step = scaled <= 1 ? 1 : scaled <= 2 ? 2 : scaled <= 5 ? 5 : 10;
+  return step * magnitude;
+}
+
+/** Grouped bars: series [{key, label, color, values:[]}], labels: string[] */
+export function barChart({ series, labels, height = 200, formatValue }) {
+  const width = 640;
+  const padding = { top: 16, right: 12, bottom: 34, left: 12 };
+  const chartHeight = height - padding.top - padding.bottom;
+  const chartWidth = width - padding.left - padding.right;
+  const max = niceMax(Math.max(1, ...series.flatMap((entry) => entry.values.map((value) => Math.abs(value)))));
+  const groupWidth = chartWidth / Math.max(1, labels.length);
+  const barWidth = Math.max(4, (groupWidth * 0.6) / Math.max(1, series.length));
+  const svg = svgEl('svg', { viewBox: `0 0 ${width} ${height}`, class: 'chart', role: 'img' });
+  for (let line = 0; line <= 4; line += 1) {
+    const y = padding.top + (chartHeight * line) / 4;
+    svg.appendChild(svgEl('line', { x1: padding.left, x2: width - padding.right, y1: y, y2: y, class: 'chart__grid' }));
+  }
+  labels.forEach((label, labelIndex) => {
+    const groupX = padding.left + groupWidth * labelIndex + groupWidth * 0.2;
+    series.forEach((entry, seriesIndex) => {
+      const value = entry.values[labelIndex] || 0;
+      const barHeight = max ? (Math.abs(value) / max) * chartHeight : 0;
+      const x = groupX + barWidth * seriesIndex;
+      const y = padding.top + chartHeight - barHeight;
+      const bar = svgEl('rect', {
+        x, y, width: barWidth - 2, height: Math.max(0, barHeight), rx: 4, class: `chart__bar chart__bar--${seriesIndex}`,
+      });
+      bar.appendChild(svgEl('title', {}, `${entry.label}: ${formatValue ? formatValue(value) : value}`));
+      svg.appendChild(bar);
+    });
+    svg.appendChild(svgEl('text', {
+      x: padding.left + groupWidth * labelIndex + groupWidth / 2,
+      y: height - 12,
+      'text-anchor': 'middle',
+      class: 'chart__label',
+    }, label));
+  });
+  return svg;
+}
+
+/** Line chart: points [{label, value}] */
+export function lineChart({ points, height = 190, formatValue }) {
+  const width = 640;
+  const padding = { top: 16, right: 16, bottom: 30, left: 16 };
+  const chartWidth = width - padding.left - padding.right;
+  const chartHeight = height - padding.top - padding.bottom;
+  const max = niceMax(Math.max(1, ...points.map((point) => Math.abs(point.value))));
+  const step = points.length > 1 ? chartWidth / (points.length - 1) : 0;
+  const svg = svgEl('svg', { viewBox: `0 0 ${width} ${height}`, class: 'chart', role: 'img' });
+  for (let line = 0; line <= 4; line += 1) {
+    const y = padding.top + (chartHeight * line) / 4;
+    svg.appendChild(svgEl('line', { x1: padding.left, x2: width - padding.right, y1: y, y2: y, class: 'chart__grid' }));
+  }
+  const coords = points.map((point, index) => ({
+    x: padding.left + step * index,
+    y: padding.top + chartHeight - (Math.abs(point.value) / max) * chartHeight,
+    point,
+  }));
+  if (coords.length > 1) {
+    const path = coords.map((coord, index) => `${index === 0 ? 'M' : 'L'}${coord.x.toFixed(1)},${coord.y.toFixed(1)}`).join(' ');
+    svg.appendChild(svgEl('path', { d: path, class: 'chart__line' }));
+  }
+  coords.forEach((coord, index) => {
+    const circle = svgEl('circle', { cx: coord.x, cy: coord.y, r: 3.5, class: 'chart__dot' });
+    circle.appendChild(svgEl('title', {}, `${coord.point.label}: ${formatValue ? formatValue(coord.point.value) : coord.point.value}`));
+    svg.appendChild(circle);
+    if (index % Math.ceil(coords.length / 6) === 0) {
+      svg.appendChild(svgEl('text', { x: coord.x, y: height - 10, 'text-anchor': 'middle', class: 'chart__label' }, coord.point.label));
     }
   });
-  return svg + '</svg>';
+  return svg;
 }
 
-const DONUT_COLOURS = ['#2563eb', '#1d9e6c', '#ea7a1f', '#9333ea', '#c0392b', '#0e7490', '#b7791f', '#64748b'];
-export function donut(slices) {
-  // slices: [{label, value}]
-  const total = slices.reduce((a, s) => a + Math.abs(s.value), 0) || 1;
-  const R = 84, C = 2 * Math.PI * R;
-  let offset = 0;
-  let svg = `<svg class="chart" viewBox="0 0 220 220" role="img" style="max-width:240px;margin:auto">`;
-  slices.forEach((s, i) => {
-    const frac = Math.abs(s.value) / total;
-    svg += `<circle cx="110" cy="110" r="${R}" fill="none" stroke="${DONUT_COLOURS[i % DONUT_COLOURS.length]}" stroke-width="30"
-      stroke-dasharray="${(frac * C).toFixed(1)} ${C.toFixed(1)}" stroke-dashoffset="${(-offset * C).toFixed(1)}"
-      transform="rotate(-90 110 110)"><title>${esc(s.label)}: ${money(s.value)}</title></circle>`;
-    offset += frac;
+/** Donut: slices [{label, value, colorIndex}] */
+export function donutChart({ slices, size = 180, formatValue }) {
+  const total = slices.reduce((sum, slice) => sum + Math.max(0, slice.value), 0);
+  const radius = size / 2;
+  const inner = radius * 0.6;
+  const svg = svgEl('svg', { viewBox: `0 0 ${size} ${size}`, class: 'chart chart--donut', role: 'img' });
+  if (total === 0) {
+    svg.appendChild(svgEl('circle', { cx: radius, cy: radius, r: (radius + inner) / 2, class: 'chart__ring-empty', 'stroke-width': radius - inner }));
+    return svg;
+  }
+  let angle = -Math.PI / 2;
+  slices.forEach((slice, index) => {
+    const value = Math.max(0, slice.value);
+    if (value === 0) return;
+    const sweep = (value / total) * Math.PI * 2;
+    const outerStart = { x: radius + radius * 0.96 * Math.cos(angle), y: radius + radius * 0.96 * Math.sin(angle) };
+    const outerEnd = { x: radius + radius * 0.96 * Math.cos(angle + sweep), y: radius + radius * 0.96 * Math.sin(angle + sweep) };
+    const innerEnd = { x: radius + inner * Math.cos(angle + sweep), y: radius + inner * Math.sin(angle + sweep) };
+    const innerStart = { x: radius + inner * Math.cos(angle), y: radius + inner * Math.sin(angle) };
+    const large = sweep > Math.PI ? 1 : 0;
+    const path = [
+      `M${outerStart.x.toFixed(2)},${outerStart.y.toFixed(2)}`,
+      `A${radius * 0.96},${radius * 0.96} 0 ${large} 1 ${outerEnd.x.toFixed(2)},${outerEnd.y.toFixed(2)}`,
+      `L${innerEnd.x.toFixed(2)},${innerEnd.y.toFixed(2)}`,
+      `A${inner},${inner} 0 ${large} 0 ${innerStart.x.toFixed(2)},${innerStart.y.toFixed(2)}`,
+      'Z',
+    ].join(' ');
+    const sliceNode = svgEl('path', { d: path, class: `chart__slice chart__slice--${index % 6}` });
+    sliceNode.appendChild(svgEl('title', {}, `${slice.label}: ${formatValue ? formatValue(slice.value) : slice.value}`));
+    svg.appendChild(sliceNode);
+    angle += sweep;
   });
-  svg += '</svg>';
-  const legend = slices.map((s, i) =>
-    `<span><span class="dot" style="background:${DONUT_COLOURS[i % DONUT_COLOURS.length]}"></span>${esc(s.label)} <span class="num">${money(s.value)}</span></span>`).join('');
-  return svg + `<div class="legend">${legend}</div>`;
+  return svg;
+}
+
+export function chartLegend(items) {
+  const wrapper = document.createElement('div');
+  wrapper.className = 'chart-legend';
+  items.forEach((item, index) => {
+    const entry = document.createElement('span');
+    entry.className = 'chart-legend__item';
+    const dot = document.createElement('span');
+    dot.className = `chart-legend__dot chart-legend__dot--${item.colorIndex === undefined ? index % 6 : item.colorIndex}`;
+    entry.appendChild(dot);
+    const label = document.createElement('span');
+    label.textContent = item.label;
+    entry.appendChild(label);
+    if (item.value !== undefined) {
+      const value = document.createElement('strong');
+      value.textContent = item.value;
+      entry.appendChild(value);
+    }
+    wrapper.appendChild(entry);
+  });
+  return wrapper;
 }

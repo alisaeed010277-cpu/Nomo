@@ -1,3 +1,0 @@
--- M2 extension point — D1 schema is created in Milestone M2 per the brief.
--- Tables planned: users, devices, records, changes, conflicts,
--- login_attempts, push_batches, meta. Do not apply yet.

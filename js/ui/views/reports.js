@@ -1,249 +1,353 @@
-import { store, todayStr } from '../../store.js';
-import { ar } from '../../i18n/ar.js';
-import { esc, money, qty, dateAr, downloadCsv, periodRange } from '../format.js';
-import { emptyState, divisionName, partyDisplayName, printHeader } from '../components.js';
+// Reports: an accordion of reports with a period filter, CSV export and print.
+
+import {
+  salesAndPurchasesReport, itemProfitabilityReport, partyProfitabilityReport, agingReport,
+  supplierDuesReport, treasuryMovementReport, expensesByCategoryReport, stockValuationReport,
+  slowMovingReport, nearExpiryReport, itemsWithoutCostReport, auditReport,
+} from '../../domain/reports.js';
+import { incomeStatement, computeProfit } from '../../domain/profit.js';
 import { can } from '../../auth/permissions.js';
-import * as R from '../../domain/reports.js';
-import { profitReport } from '../../domain/profit.js';
-import { DIVISION_IDS } from '../../config/divisions.js';
-import { DOC_LABEL } from './documents.js';
+import { t } from '../../i18n/ar.js';
+import { money, qty, date as fmtDate, dateTime, digits, today, startOfMonth, endOfMonth, monthLabel } from '../format.js';
+import { el, frag, clear, pageHeader, card, button, field, textInput, emptyState, accordion, dataTable, periodRange, printBlock, segmented, dateInput } from '../components.js';
+import { toast } from '../toast.js';
 
-const live = (s) => store.live(s);
+const REPORT_LIST = [
+  { id: 'sales', titleKey: 'reports.titles.sales', needsCost: false },
+  { id: 'purchases', titleKey: 'reports.titles.purchases', needsCost: false },
+  { id: 'itemProfitability', titleKey: 'reports.titles.itemProfitability', needsCost: true },
+  { id: 'customerProfitability', titleKey: 'reports.titles.customerProfitability', needsCost: true },
+  { id: 'supplierProfitability', titleKey: 'reports.titles.supplierProfitability', needsCost: true },
+  { id: 'customerAging', titleKey: 'reports.titles.customerAging', needsCost: false },
+  { id: 'supplierAging', titleKey: 'reports.titles.supplierAging', needsCost: false },
+  { id: 'supplierDues', titleKey: 'reports.titles.supplierDues', needsCost: false },
+  { id: 'treasury', titleKey: 'reports.titles.treasury', needsCost: false },
+  { id: 'expenses', titleKey: 'reports.titles.expenses', needsCost: false },
+  { id: 'stockValuation', titleKey: 'reports.titles.stockValuation', needsCost: true },
+  { id: 'slowMoving', titleKey: 'reports.titles.slowMoving', needsCost: true },
+  { id: 'nearExpiry', titleKey: 'reports.titles.nearExpiry', needsCost: false },
+  { id: 'itemsWithoutCost', titleKey: 'reports.titles.itemsWithoutCost', needsCost: true },
+  { id: 'incomeStatement', titleKey: 'reports.titles.incomeStatement', needsCost: true },
+  { id: 'audit', titleKey: 'reports.titles.audit', needsCost: false, ownerOnly: true },
+];
 
-function table(headers, rows) {
-  if (!rows.length) return emptyState();
-  return `<div class="table-wrap"><table><thead><tr>${headers.map((h) => `<th>${esc(h)}</th>`).join('')}</tr></thead>
-    <tbody>${rows.map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
-}
-const num = (v) => `<span class="num">${money(v)}</span>`;
+export async function render(ctx) {
+  const { store, route, container } = ctx;
+  const division = route.division;
+  const dataset = await store.loadDataset();
+  const derived = await store.derived();
+  const state = { openId: null, period: 'month', from: '', to: '' };
+  const bodyNode = el('div', { class: 'stack' });
 
-export function renderReports(root, division) {
-  const state = { open: null, from: periodRange('month').from, to: todayStr(), month: todayStr().slice(0, 7) };
-  const divisions = division === 'all' ? DIVISION_IDS : [division];
+  const costDivision = division === 'consolidated' ? 'chicks' : division;
+  const canSeeCost = can('viewCostProfit', costDivision);
 
-  const reportDefs = [
-    {
-      id: 'salesPurchases', title: ar.reportSalesPurchases,
-      build() {
-        const rows = R.salesPurchasesByPeriod(store.data, division, state.from, state.to);
-        return {
-          headers: [ar.date, ar.invoiceNo, ar.movements, division === 'all' ? ar.scope : ar.party, ar.total, ar.paidNow, ar.remaining],
-          rows: rows.map((r) => {
-            const party = store.byId('parties', r.partyId);
-            return [esc(dateAr(r.date)), `<span class="num">${esc(r.number)}</span>`, esc(DOC_LABEL[r.type]),
-              esc(division === 'all' ? `${party ? partyDisplayName(party, 'all') : '—'}` : (party ? party.name : '—')),
-              num(r.total), num(r.paidNow), num(r.remaining)];
-          }),
-          csv: rows.map((r) => [r.date, r.number, DOC_LABEL[r.type], r.total / 100, r.paidNow / 100, r.remaining / 100]),
-        };
-      },
-    },
-    {
-      id: 'itemProfit', title: ar.reportItemProfit,
-      build() {
-        const rows = [];
-        const csv = [];
-        for (const d of divisions) {
-          const profit = R.itemProfitability(store.data, store.stock.cogsByDoc, d, state.from, state.to);
-          const cogs = R.itemCogsFromMovements(store.stock.movements, d, state.from, state.to);
-          for (const r of profit) {
-            const item = store.byId('items', r.itemId);
-            const c = cogs.get(r.itemId) || 0;
-            rows.push([esc(item ? item.name : '—'), esc(divisionName(d)), `<span class="num">${qty(r.qty3)}</span>`, num(r.sales), num(c), num(r.sales - c)]);
-            csv.push([item ? item.name : '', divisionName(d), r.qty3 / 1000, r.sales / 100, c / 100, (r.sales - c) / 100]);
-          }
-        }
-        return { headers: [ar.item, ar.scope, ar.quantity, ar.netSales, ar.cogs, ar.grossProfit], rows, csv };
-      },
-    },
-    {
-      id: 'customerProfit', title: ar.reportCustomerProfit,
-      build() {
-        const rows = []; const csv = [];
-        for (const d of divisions) {
-          for (const r of R.customerProfitability(store.data, store.stock.cogsByDoc, d, state.from, state.to)) {
-            const party = store.byId('parties', r.partyId);
-            rows.push([esc(party ? partyDisplayName(party, division) : '—'), num(r.netSales), num(r.cogs), num(r.grossProfit)]);
-            csv.push([party ? party.name : '', r.netSales / 100, r.cogs / 100, r.grossProfit / 100]);
-          }
-        }
-        return { headers: [ar.customer, ar.netSales, ar.cogs, ar.grossProfit], rows, csv };
-      },
-    },
-    {
-      id: 'agingCustomers', title: ar.reportAgingCustomers,
-      build() { return agingBuild('customer'); },
-    },
-    {
-      id: 'agingSuppliers', title: ar.reportAgingSuppliers,
-      build() { return agingBuild('supplier'); },
-    },
-    {
-      id: 'dues', title: ar.reportDuesCalendar,
-      build() {
-        const rows = R.agingReport(store.data, division, 'supplier', todayStr());
-        return {
-          headers: [ar.supplier, ar.balance, ar.notDue, ar.overdue1_30, ar.overdue31_60, ar.overdue61_90, ar.overdue90],
-          rows: rows.map((r) => [esc(partyDisplayName(r.party, division)), num(r.balance),
-            num(r.buckets.notDue), num(r.buckets.d1_30), num(r.buckets.d31_60), num(r.buckets.d61_90), num(r.buckets.d90plus)]),
-          csv: rows.map((r) => [r.party.name, r.balance / 100, r.buckets.notDue / 100, r.buckets.d1_30 / 100, r.buckets.d31_60 / 100, r.buckets.d61_90 / 100, r.buckets.d90plus / 100]),
-        };
-      },
-    },
-    {
-      id: 'treasury', title: `${ar.reportTreasury} (${ar.cashBasis})`,
-      build() {
-        const rows = R.treasuryMovement(store.data, state.from, state.to);
-        return {
-          headers: [ar.date, ar.account, ar.movements, ar.amount],
-          rows: rows.map((r) => {
-            const acc = store.byId('accounts', r.accountId);
-            return [esc(dateAr(r.date)), esc(acc ? acc.name : '—'), esc(r.ref), num(r.amount)];
-          }),
-          csv: rows.map((r) => [r.date, r.ref, r.amount / 100]),
-        };
-      },
-    },
-    {
-      id: 'expenses', title: ar.reportExpenses,
-      build() {
-        const rows = R.expensesByCategory(store.data, state.from, state.to)
-          .filter((r) => division === 'all' || r.scope === division || r.scope === 'shared');
-        return {
-          headers: [ar.scope, ar.category, ar.amount],
-          rows: rows.map((r) => [esc(r.scope === 'shared' ? ar.shared : divisionName(r.scope)), esc(r.category), num(r.total)]),
-          csv: rows.map((r) => [r.scope, r.category, r.total / 100]),
-        };
-      },
-    },
-    {
-      id: 'stockValue', title: ar.reportStockValue,
-      build() {
-        const rows = R.stockValuation(store.data, store.stock, division);
-        return {
-          headers: [ar.item, ar.scope, ar.quantity, ar.avgCost, ar.stockValue],
-          rows: rows.map((r) => [esc(r.item.name), esc(divisionName(r.item.division)),
-            `<span class="num">${qty(r.qty3)}</span>`, num(Math.round(r.avgCost || 0)), num(r.value)]),
-          csv: rows.map((r) => [r.item.name, r.item.division, r.qty3 / 1000, r.value / 100]),
-        };
-      },
-    },
-    {
-      id: 'slow', title: ar.reportSlowMoving,
-      build() {
-        const rows = divisions.flatMap((d) => R.slowMoving(store.data, d, state.from, state.to)
-          .map((item) => [esc(item.name), esc(divisionName(d))]));
-        return { headers: [ar.item, ar.scope], rows, csv: rows.map((r) => r.map((c) => c.replace(/<[^>]+>/g, ''))) };
-      },
-    },
-    ...(division === 'all' || division === 'meds' ? [{
-      id: 'nearExpiry', title: ar.reportNearExpiry,
-      build() {
-        const rows = R.nearExpiry(store.data, store.stock, todayStr(), 90);
-        return {
-          headers: [ar.item, ar.lotNo, ar.expiry, ar.quantity, ar.days],
-          rows: rows.map((r) => [esc(r.item.name), esc(r.lotNo || '—'), esc(dateAr(r.expiry)),
-            `<span class="num">${qty(r.qty3)}</span>`, `<span class="num">${r.daysLeft}</span>`]),
-          csv: rows.map((r) => [r.item.name, r.lotNo, r.expiry, r.qty3 / 1000, r.daysLeft]),
-        };
-      },
-    }] : []),
-    {
-      id: 'noCost', title: ar.reportNoCost,
-      build() {
-        const rows = R.itemsWithoutCost(store.data, store.stock, division);
-        return {
-          headers: [ar.item, ar.scope],
-          rows: rows.map((i) => [esc(i.name), esc(divisionName(i.division))]),
-          csv: rows.map((i) => [i.name, i.division]),
-        };
-      },
-    },
-    {
-      id: 'income', title: `${ar.reportIncome} (${ar.accrualBasis})`,
-      build() {
-        const report = profitReport(store.data, store.stock.cogsByDoc, state.month + '-01', state.month + '-31');
-        const rows = [];
-        const line = (label, fn) => rows.push([esc(label), ...DIVISION_IDS.map((d) => num(fn(report.divisions[d])))]);
-        line(ar.netSales, (f) => f.netSales);
-        line(ar.cogs, (f) => f.cogs);
-        line(ar.grossProfit, (f) => f.grossProfit);
-        line(ar.directExpenses, (f) => f.directExpenses);
-        line(ar.contributionMargin, (f) => f.contributionMargin);
-        for (const [cat, split] of Object.entries(report.allocatedByCategory)) {
-          rows.push([`${esc(ar.sharedExpenses)} — ${esc(cat)}`, ...DIVISION_IDS.map((d) => num(split[d]))]);
-        }
-        line(ar.netProfit, (f) => f.netProfit);
-        return {
-          headers: ['', ...DIVISION_IDS.map((d) => divisionName(d))],
-          rows,
-          csv: rows.map((r) => r.map((c) => String(c).replace(/<[^>]+>/g, ''))),
-          note: `${ar.companyNetProfit}: ${money(report.companyNetProfit)} ${ar.egp}${report.hasPolicy ? '' : ' • ' + ar.allocationNotSet}`,
-        };
-      },
-    },
-    {
-      id: 'audit', title: ar.reportAudit,
-      build() {
-        const rows = live('auditLog').sort((a, b) => (a.at < b.at ? 1 : -1)).slice(0, 300);
-        return {
-          headers: [ar.date, ar.movements, ar.scope, ar.notes],
-          rows: rows.map((r) => [esc(dateAr(r.at)), esc(`${r.action} ${r.entity}`),
-            esc(r.division ? (r.division === 'shared' ? ar.shared : divisionName(r.division)) : '—'), esc(r.summary || '')]),
-          csv: rows.map((r) => [r.at, r.action, r.entity, r.summary || '']),
-        };
-      },
-    },
-  ];
-
-  function agingBuild(role) {
-    const rows = R.agingReport(store.data, division, role, todayStr());
-    return {
-      headers: [role === 'customer' ? ar.customer : ar.supplier, ar.balance, ar.notDue, ar.overdue1_30, ar.overdue31_60, ar.overdue61_90, ar.overdue90],
-      rows: rows.map((r) => [esc(partyDisplayName(r.party, division)), num(r.balance),
-        num(r.buckets.notDue), num(r.buckets.d1_30), num(r.buckets.d31_60), num(r.buckets.d61_90), num(r.buckets.d90plus)]),
-      csv: rows.map((r) => [r.party.name, r.balance / 100, r.buckets.notDue / 100, r.buckets.d1_30 / 100, r.buckets.d31_60 / 100, r.buckets.d61_90 / 100, r.buckets.d90plus / 100]),
-    };
+  function range() {
+    return periodRange(state.period, state.from, state.to);
   }
 
-  const draw = () => {
-    root.innerHTML = `
-      ${printHeader(store.settings.businessName, store.settings.logo)}
-      <div class="toolbar"><h1 style="margin:0">${esc(ar.reports)}</h1><span class="spacer"></span>
-        <input type="date" id="r-from" value="${esc(state.from)}" aria-label="${esc(ar.from)}" style="padding:10px;border:1px solid var(--border);border-radius:10px;background:var(--surface)">
-        <input type="date" id="r-to" value="${esc(state.to)}" aria-label="${esc(ar.to)}" style="padding:10px;border:1px solid var(--border);border-radius:10px;background:var(--surface)">
-        <input type="month" id="r-month" value="${esc(state.month)}" aria-label="${esc(ar.month)}" style="padding:10px;border:1px solid var(--border);border-radius:10px;background:var(--surface)">
-      </div>
-      ${reportDefs.map((def) => `
-        <div class="accordion">
-          <button data-acc="${def.id}" aria-expanded="${state.open === def.id}">
-            <span>${esc(def.title)}</span><span>${state.open === def.id ? '▲' : '▼'}</span></button>
-          ${state.open === def.id ? `<div class="acc-body" id="acc-${def.id}"></div>` : ''}
-        </div>`).join('')}`;
-    root.querySelector('#r-from').addEventListener('change', (e) => { state.from = e.target.value; draw(); });
-    root.querySelector('#r-to').addEventListener('change', (e) => { state.to = e.target.value; draw(); });
-    root.querySelector('#r-month').addEventListener('change', (e) => { state.month = e.target.value; draw(); });
-    root.querySelectorAll('[data-acc]').forEach((b) => b.addEventListener('click', () => {
-      state.open = state.open === b.dataset.acc ? null : b.dataset.acc;
-      draw();
-    }));
-    if (state.open) {
-      const def = reportDefs.find((d) => d.id === state.open);
-      const host = root.querySelector(`#acc-${def.id}`);
-      const built = def.build();
-      host.innerHTML = `
-        ${built.note ? `<p><b>${esc(built.note)}</b></p>` : ''}
-        ${table(built.headers, built.rows)}
-        <div class="toolbar no-print" style="margin-top:12px">
-          <button class="btn secondary" id="csv">${esc(ar.exportCsv)}</button>
-          <button class="btn secondary" id="print">${esc(ar.print)}</button>
-        </div>`;
-      host.querySelector('#csv').addEventListener('click', () => {
-        downloadCsv(`${def.id}-${state.from}-${state.to}.csv`, [built.headers, ...built.csv]);
-      });
-      host.querySelector('#print').addEventListener('click', () => window.print());
+  function buildReport(id) {
+    const r = range();
+    const asOf = r.to;
+    switch (id) {
+      case 'sales':
+        return salesAndPurchasesReport({ documents: dataset.documents, range: r, division, type: 'sale', parties: dataset.parties, mixedDivisions: division === 'consolidated' });
+      case 'purchases':
+        return salesAndPurchasesReport({ documents: dataset.documents, range: r, division, type: 'purchase', parties: dataset.parties, mixedDivisions: division === 'consolidated' });
+      case 'itemProfitability':
+        return itemProfitabilityReport({ items: dataset.items, documents: dataset.documents, docCosts: derived.stock.docCosts, range: r, division });
+      case 'customerProfitability':
+        return partyProfitabilityReport({ parties: dataset.parties, documents: dataset.documents, docCosts: derived.stock.docCosts, range: r, division, role: 'customer' });
+      case 'supplierProfitability':
+        return partyProfitabilityReport({ parties: dataset.parties, documents: dataset.documents, docCosts: derived.stock.docCosts, range: r, division, role: 'supplier' });
+      case 'customerAging':
+        return agingReport({ parties: dataset.parties, documents: dataset.documents, payments: dataset.payments, openingBalances: dataset.openingBalances, role: 'customer', asOf, division });
+      case 'supplierAging':
+        return agingReport({ parties: dataset.parties, documents: dataset.documents, payments: dataset.payments, openingBalances: dataset.openingBalances, role: 'supplier', asOf, division });
+      case 'supplierDues':
+        return supplierDuesReport({ parties: dataset.parties, documents: dataset.documents, payments: dataset.payments, openingBalances: dataset.openingBalances, asOf, division });
+      case 'treasury':
+        return treasuryMovementReport({ accounts: dataset.accounts, accountBalances: derived.accountBalances.accounts, range: r, division });
+      case 'expenses':
+        return expensesByCategoryReport({ expenses: dataset.expenses, range: r, division });
+      case 'stockValuation':
+        return stockValuationReport({ items: dataset.items, itemState: derived.stock.itemState, division, includeCost: canSeeCost });
+      case 'slowMoving':
+        return slowMovingReport({ items: dataset.items, documents: dataset.documents, itemState: derived.stock.itemState, division, asOf, days: 60 });
+      case 'nearExpiry':
+        return nearExpiryReport({ items: dataset.items, lots: derived.stock.lots, asOf, division });
+      case 'itemsWithoutCost':
+        return itemsWithoutCostReport({ items: dataset.items, division });
+      case 'incomeStatement':
+        return incomeStatementReport(dataset, derived, division, r);
+      case 'audit':
+        return auditReport({ auditLog: dataset.auditLog, range: r, division });
+      default:
+        return { id, columns: [], rows: [], totals: {} };
     }
-  };
-  draw();
+  }
+
+  function renderBody() {
+    clear(bodyNode);
+    const items = REPORT_LIST
+      .filter((report) => !report.ownerOnly || can('manageUsers'))
+      .filter((report) => !report.needsCost || canSeeCost)
+      .filter((report) => report.id !== 'nearExpiry' || division === 'meds' || division === 'consolidated')
+      .map((report) => ({
+        id: report.id,
+        title: t(report.titleKey),
+        content: state.openId === report.id ? renderReportBody(report.id) : null,
+      }));
+    bodyNode.appendChild(accordion({
+      items,
+      openId: state.openId,
+      onToggle: (id) => {
+        state.openId = id;
+        renderBody();
+      },
+    }));
+  }
+
+  function renderReportBody(id) {
+    const report = buildReport(id);
+    const wrapper = el('div', { class: 'stack' });
+    if (report.meta && report.meta.basis) {
+      wrapper.appendChild(el('p', { class: 'muted' }, t(`reports.basis.${report.meta.basis}`)));
+    }
+    if (id === 'incomeStatement') {
+      wrapper.appendChild(report.node);
+    } else {
+      const columns = report.columns.map((column) => ({ key: column.key, label: t(column.labelKey), align: column.type === 'money' || column.type === 'qty' || column.type === 'number' || column.type === 'percent' ? 'end' : null }));
+      const rows = report.rows;
+      wrapper.appendChild(rows.length
+        ? dataTable({
+          columns,
+          rows,
+          renderCell: (row, column) => {
+            const source = report.columns.find((entry) => entry.key === column.key);
+            return formatCell(row[column.key], source ? source.type : 'text', row, source);
+          },
+        })
+        : emptyState({ title: t('common.noData'), hint: t('reports.emptyHint') }));
+      if (report.totals && Object.keys(report.totals).length) {
+        const totalsRow = el('div', { class: 'totals-summary' });
+        for (const column of report.columns.filter((entry) => entry.total)) {
+          totalsRow.appendChild(el('div', { class: 'summary-row' },
+            el('span', {}, t(column.labelKey)),
+            el('strong', {}, formatCell(report.totals[column.key], column.type))));
+        }
+        wrapper.appendChild(totalsRow);
+      }
+    }
+    wrapper.appendChild(el('div', { class: 'row-actions' },
+      button({
+        label: t('reports.exportCsv'),
+        tone: 'ghost',
+        onClick: () => exportCsv(report, `${id}-${range().from}-${range().to}.csv`),
+      }),
+      button({
+        label: t('common.print'),
+        tone: 'ghost',
+        onClick: () => printReport(report, t(`reports.titles.${id === 'incomeStatement' ? 'incomeStatement' : id}`), range()),
+      })));
+    return wrapper;
+  }
+
+  function formatCell(value, type, row, column) {
+    if (value === null || value === undefined || value === '') return '—';
+    switch (type) {
+      case 'money':
+        return money(value);
+      case 'qty':
+        return qty(value, row && row.unit);
+      case 'date':
+        return fmtDate(value);
+      case 'datetime':
+        return dateTime(value);
+      case 'percent':
+        return digits(`${(value / 100).toFixed(2)}%`);
+      case 'number':
+        return digits(value);
+      case 'bool':
+        return value ? t('common.yes') : t('common.no');
+      default:
+        if (column && column.key === 'user') {
+          return value === 'local-owner' ? t('users.owner') : String(value);
+        }
+        if (column && column.key === 'party' && row && row.partyId) {
+          return row.party || value;
+        }
+        return String(value);
+    }
+  }
+
+  const periodSelector = el('div', { class: 'period-bar' });
+
+  function renderPeriodControl() {
+    const current = range();
+    clear(periodSelector);
+    periodSelector.appendChild(el('div', { class: 'period-bar__row' },
+      el('span', { class: 'period-bar__label' }, t('reports.period')),
+      segmented({
+        options: [
+          { value: 'today', label: t('period.today') },
+          { value: 'week', label: t('period.week') },
+          { value: 'month', label: t('period.month') },
+          { value: 'custom', label: t('period.custom') },
+        ],
+        value: state.period,
+        onChange: (value) => {
+          state.period = value;
+          if (value === 'custom' && (!state.from || !state.to)) {
+            state.from = current.from;
+            state.to = current.to;
+          }
+          renderPeriodControl();
+          renderBody();
+        },
+      })));
+    if (state.period === 'custom') {
+      periodSelector.appendChild(el('div', { class: 'period-bar__row period-bar__row--dates' },
+        field({
+          label: t('common.from'),
+          control: dateInput({
+            value: state.from,
+            allowClear: true,
+            onChange: (value) => {
+              state.from = value || '';
+              renderBody();
+            },
+          }),
+        }),
+        field({
+          label: t('common.to'),
+          control: dateInput({
+            value: state.to,
+            allowClear: true,
+            onChange: (value) => {
+              state.to = value || '';
+              renderBody();
+            },
+          }),
+        })));
+    }
+    periodSelector.appendChild(el('p', { class: 'period-bar__summary muted' },
+      t('reports.rangeSummary', { from: fmtDate(current.from), to: fmtDate(current.to) })));
+  }
+
+  container.appendChild(pageHeader({
+    title: t('nav.reports'),
+    subtitle: division === 'consolidated' ? t('common.allDivisions') : t(`divisions.${division}`),
+  }));
+  renderPeriodControl();
+  container.appendChild(periodSelector);
+  container.appendChild(bodyNode);
+  renderBody();
 }
-export { can };
+
+function incomeStatementReport(dataset, derived, division, range) {
+  const targetDivision = division === 'consolidated' ? null : division;
+  const profit = computeProfit({
+    documents: dataset.documents,
+    docCosts: derived.stock.docCosts,
+    expenses: dataset.expenses,
+    policies: dataset.allocationPolicies,
+    range,
+  });
+  const divisions = targetDivision ? [targetDivision] : ['chicks', 'feed', 'meds'];
+  const node = el('div', { class: 'stack' });
+  const rows = [];
+  for (const id of divisions) {
+    const figures = profit.divisions[id];
+    rows.push({ id, label: t(`divisions.${id}`), netSales: figures.netSales, cogs: -figures.cogs, gross: figures.grossProfit, direct: -figures.directExpenses, contribution: figures.contributionMargin, allocated: -figures.allocatedShared, net: figures.netProfit });
+  }
+  const table = el('table', { class: 'table table--compact' });
+  table.appendChild(el('thead', {}, el('tr', {},
+    el('th', {}, ''),
+    el('th', { class: 'align-end' }, t('reports.income.netSales')),
+    el('th', { class: 'align-end' }, t('reports.income.cogs')),
+    el('th', { class: 'align-end' }, t('reports.income.gross')),
+    el('th', { class: 'align-end' }, t('reports.income.direct')),
+    el('th', { class: 'align-end' }, t('reports.income.contribution')),
+    el('th', { class: 'align-end' }, t('reports.income.allocated')),
+    el('th', { class: 'align-end' }, t('reports.income.net')))));
+  const tbody = el('tbody');
+  for (const row of rows) {
+    tbody.appendChild(el('tr', {},
+      el('td', {}, row.label),
+      el('td', { class: 'align-end' }, money(row.netSales)),
+      el('td', { class: 'align-end' }, money(row.cogs)),
+      el('td', { class: 'align-end' }, money(row.gross)),
+      el('td', { class: 'align-end' }, money(row.direct)),
+      el('td', { class: 'align-end' }, money(row.contribution)),
+      el('td', { class: 'align-end' }, money(row.allocated)),
+      el('td', { class: 'align-end' }, el('strong', {}, money(row.net)))));
+  }
+  tbody.appendChild(el('tr', { class: 'table__total' },
+    el('td', {}, t('reports.income.company')),
+    el('td', { class: 'align-end' }, money(profit.netSalesTotal)),
+    el('td', { class: 'align-end' }, money(-profit.cogsTotal)),
+    el('td', { class: 'align-end' }, money(profit.grossProfitTotal)),
+    el('td', { class: 'align-end' }, money(-profit.directExpensesTotal)),
+    el('td', { class: 'align-end' }, money(profit.contributionTotal)),
+    el('td', { class: 'align-end' }, money(-profit.allocatedTotal)),
+    el('td', { class: 'align-end' }, el('strong', {}, money(profit.companyNetProfit)))));
+  table.appendChild(tbody);
+  node.appendChild(table);
+  if (profit.unallocatedShared > 0) {
+    node.appendChild(el('p', { class: 'banner banner--warning' }, t('reports.unallocatedNote', { amount: money(profit.unallocatedShared) })));
+  }
+  node.appendChild(el('p', { class: 'muted' }, t('reports.basis.accrual')));
+  return { id: 'incomeStatement', columns: [], rows: [], totals: {}, node, profit };
+}
+
+function exportCsv(report, filename) {
+  if (!report.columns || !report.rows) {
+    toast(t('reports.noExport'), { tone: 'warning' });
+    return;
+  }
+  const header = report.columns.map((column) => t(column.labelKey));
+  const lines = [header.join(',')];
+  for (const row of report.rows) {
+    lines.push(report.columns.map((column) => {
+      const value = row[column.key];
+      if (value === null || value === undefined) return '';
+      const text = String(value).replace(/"/g, '""');
+      return `"${text}"`;
+    }).join(','));
+  }
+  const csv = `\uFEFF${lines.join('\r\n')}`;
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+  toast(t('reports.exported'), { tone: 'success' });
+}
+
+function printReport(report, title, range) {
+  const wrapper = el('div', { class: 'print-sheet' });
+  wrapper.appendChild(el('h2', { class: 'print-sheet__title' }, title));
+  wrapper.appendChild(el('p', {}, `${fmtDate(range.from)} - ${fmtDate(range.to)}`));
+  if (report.columns && report.columns.length) {
+    const table = el('table', { class: 'print-table' });
+    table.appendChild(el('thead', {}, el('tr', {}, report.columns.map((column) => el('th', {}, t(column.labelKey))))));
+    const tbody = el('tbody');
+    for (const row of report.rows) {
+      tbody.appendChild(el('tr', {}, report.columns.map((column) => {
+        const value = row[column.key];
+        if (column.type === 'money') return el('td', {}, money(value || 0));
+        if (column.type === 'qty') return el('td', {}, qty(value || 0));
+        if (column.type === 'date') return el('td', {}, value ? fmtDate(value) : '');
+        return el('td', {}, value === null || value === undefined ? '' : String(value));
+      })));
+    }
+    table.appendChild(tbody);
+    wrapper.appendChild(table);
+  }
+  printBlock(wrapper, title);
+}

@@ -1,21 +1,35 @@
 <!DOCTYPE html>
-<html lang="ar" dir="rtl">
+<html lang="ar" dir="rtl" data-theme="light">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#0f2e23">
-<title>نمو — الكتاكيت والعلف والأدوية</title>
-<link rel="manifest" href="./manifest.webmanifest">
-<link rel="icon" href="./icons/icon-192.png" type="image/png">
-<link rel="apple-touch-icon" href="./icons/icon-192.png">
-<link rel="stylesheet" href="./css/tokens.css">
-<link rel="stylesheet" href="./css/base.css">
-<link rel="stylesheet" href="./css/layout.css">
-<link rel="stylesheet" href="./css/components.css">
-<link rel="stylesheet" href="./css/print.css">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#082820">
+  <meta name="description" content="نمو — إدارة توزيع مستلزمات الدواجن: كتاكيت، علف، أدوية. يعمل بدون إنترنت.">
+  <meta name="color-scheme" content="light dark">
+  <title>نمو</title>
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" href="./icons/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="./icons/icon-192.png">
+  <link rel="stylesheet" href="./css/tokens.css">
+  <link rel="stylesheet" href="./css/base.css">
+  <link rel="stylesheet" href="./css/layout.css">
+  <link rel="stylesheet" href="./css/components.css">
+  <link rel="stylesheet" href="./css/print.css">
 </head>
-<body>
-<div id="app"></div>
-<script type="module" src="./js/main.js"></script>
+<body data-division="consolidated">
+  <div id="app">
+    <main id="view" class="view" tabindex="-1">
+      <div class="skeleton-list">
+        <div class="skeleton skeleton--row"></div>
+        <div class="skeleton skeleton--row"></div>
+        <div class="skeleton skeleton--row"></div>
+      </div>
+    </main>
+  </div>
+  <div id="print-area"></div>
+  <noscript>
+    <p style="padding:16px;font-family:sans-serif">هذا التطبيق يحتاج JavaScript ليعمل.</p>
+  </noscript>
+  <script type="module" src="./js/main.js"></script>
 </body>
 </html>

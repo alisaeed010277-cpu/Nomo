@@ -1,74 +1,223 @@
-// Bottom sheets with history integration: Back closes the top sheet first.
-import { ar } from '../i18n/ar.js';
-import { esc } from './format.js';
+// Bottom sheets with a real history state, so one Back press closes the sheet
+// and never exits the app from inside it.
+
+import { t } from '../i18n/ar.js';
 
 const stack = [];
-let suppressPop = false;
+// Closing a sheet pops the history entry we pushed; that popstate must not close the
+// sheet underneath it, so the next pop event is consumed instead.
+let pendingHistoryPops = 0;
 
-window.addEventListener('popstate', () => {
-  if (suppressPop) { suppressPop = false; return; }
-  const top = stack[stack.length - 1];
-  if (top) top.close(true);
-});
+function sheetHost() {
+  let host = document.getElementById('sheet-host');
+  if (!host) {
+    host = document.createElement('div');
+    host.id = 'sheet-host';
+    host.className = 'sheet-host';
+    document.body.appendChild(host);
+  }
+  return host;
+}
 
-export function openSheet({ title, bodyHtml, onMount }) {
+export function sheetDepth() {
+  return stack.length;
+}
+
+export function closeTopSheet(fromHistory) {
+  const entry = stack.pop();
+  if (!entry) return false;
+  entry.node.classList.remove('sheet--open');
+  entry.backdrop.classList.remove('sheet-backdrop--open');
+  if (!fromHistory && entry.pushedState) {
+    pendingHistoryPops += 1;
+    history.back();
+  }
+  setTimeout(() => {
+    entry.node.remove();
+    entry.backdrop.remove();
+  }, 180);
+  if (typeof entry.onClose === 'function') entry.onClose();
+  return true;
+}
+
+/** Closes the top sheet without touching history (used when the route itself changes). */
+export function closeSheetSilently() {
+  const entry = stack.pop();
+  if (!entry) return false;
+  entry.node.classList.remove('sheet--open');
+  entry.backdrop.classList.remove('sheet-backdrop--open');
+  setTimeout(() => {
+    entry.node.remove();
+    entry.backdrop.remove();
+  }, 180);
+  if (typeof entry.onClose === 'function') entry.onClose();
+  return true;
+}
+
+export function closeAllSheets() {
+  while (stack.length) {
+    const entry = stack.pop();
+    entry.node.remove();
+    entry.backdrop.remove();
+    if (typeof entry.onClose === 'function') entry.onClose();
+  }
+}
+
+/**
+ * Opens a sheet.
+ * options: { title, subtitle, content (Node), actions: [{label, tone, onClick, primary}],
+ *            size: 'auto'|'full', onClose, id }
+ */
+export function openSheet(options) {
+  const host = sheetHost();
   const backdrop = document.createElement('div');
   backdrop.className = 'sheet-backdrop';
-  backdrop.innerHTML = `
-    <div class="sheet" role="dialog" aria-modal="true" aria-label="${esc(title)}">
-      <div class="sheet-handle"></div>
-      <div class="sheet-head"><h2>${esc(title)}</h2>
-        <button class="btn ghost" data-close aria-label="${esc(ar.close)}">✕</button></div>
-      <div class="sheet-body">${bodyHtml}</div>
-    </div>`;
-  document.body.appendChild(backdrop);
-  document.body.style.overflow = 'hidden';
-  history.pushState({ sheet: true }, '');
-  const sheet = {
-    el: backdrop,
-    body: backdrop.querySelector('.sheet-body'),
-    close(fromPop = false) {
-      const i = stack.indexOf(sheet);
-      if (i >= 0) stack.splice(i, 1);
-      backdrop.remove();
-      if (!stack.length) document.body.style.overflow = '';
-      if (!fromPop) { suppressPop = true; history.back(); }
-      if (sheet.onClose) sheet.onClose();
-    },
-    onClose: null,
+  const node = document.createElement('section');
+  node.className = `sheet sheet--${options.size || 'auto'}`;
+  node.setAttribute('role', 'dialog');
+  node.setAttribute('aria-modal', 'true');
+  node.setAttribute('aria-label', options.title || '');
+
+  const handle = document.createElement('div');
+  handle.className = 'sheet__handle';
+  node.appendChild(handle);
+
+  const header = document.createElement('header');
+  header.className = 'sheet__header';
+  const titleWrap = document.createElement('div');
+  const title = document.createElement('h2');
+  title.className = 'sheet__title';
+  title.textContent = options.title || '';
+  titleWrap.appendChild(title);
+  if (options.subtitle) {
+    const subtitle = document.createElement('p');
+    subtitle.className = 'sheet__subtitle';
+    subtitle.textContent = options.subtitle;
+    titleWrap.appendChild(subtitle);
+  }
+  header.appendChild(titleWrap);
+  const closeButton = document.createElement('button');
+  closeButton.type = 'button';
+  closeButton.className = 'icon-button';
+  closeButton.setAttribute('aria-label', t('common.close'));
+  closeButton.textContent = '×';
+  closeButton.addEventListener('click', () => closeTopSheet());
+  header.appendChild(closeButton);
+  node.appendChild(header);
+
+  const body = document.createElement('div');
+  body.className = 'sheet__body';
+  if (options.content) body.appendChild(options.content);
+  node.appendChild(body);
+
+  if (options.summary) {
+    const summary = document.createElement('div');
+    summary.className = 'sheet__summary';
+    summary.appendChild(options.summary);
+    node.appendChild(summary);
+  }
+
+  if (options.actions && options.actions.length) {
+    const footer = document.createElement('footer');
+    footer.className = 'sheet__footer';
+    for (const action of options.actions) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = `button ${action.primary ? 'button--primary' : 'button--ghost'}${action.tone ? ` button--${action.tone}` : ''}`;
+      button.textContent = action.label;
+      if (action.disabled) button.disabled = true;
+      button.addEventListener('click', async () => {
+        if (action.closeOnClick !== false) closeTopSheet();
+        if (typeof action.onClick === 'function') await action.onClick();
+      });
+      footer.appendChild(button);
+    }
+    node.appendChild(footer);
+  }
+
+  host.appendChild(backdrop);
+  host.appendChild(node);
+  const entry = { node, backdrop, onClose: options.onClose, pushedState: true, id: options.id || `sheet-${stack.length + 1}` };
+  stack.push(entry);
+  history.pushState({ sheet: entry.id }, '');
+  backdrop.addEventListener('click', () => closeTopSheet());
+  requestAnimationFrame(() => {
+    backdrop.classList.add('sheet-backdrop--open');
+    node.classList.add('sheet--open');
+    const focusable = node.querySelector('input, select, textarea, button');
+    if (focusable && options.focus !== false) focusable.focus({ preventScroll: true });
+  });
+  return {
+    node,
+    body,
+    close: () => closeTopSheet(),
+    setBusy: (busy) => node.classList.toggle('sheet--busy', Boolean(busy)),
   };
-  stack.push(sheet);
-  backdrop.addEventListener('click', (e) => { if (e.target === backdrop) sheet.close(); });
-  backdrop.querySelector('[data-close]').addEventListener('click', () => sheet.close());
-  if (onMount) onMount(sheet);
-  const first = backdrop.querySelector('input,select,textarea,button:not([data-close])');
-  if (first && window.innerWidth >= 768) first.focus();
-  return sheet;
 }
 
-export function confirmSheet({ title, message, confirmLabel, danger, typeToConfirm }) {
+/** Confirmation sheet with an optional typed confirmation. Resolves true when confirmed. */
+export function confirmSheet({ title, message, confirmLabel, cancelLabel, tone, requireText, expected, expectedLabel }) {
   return new Promise((resolve) => {
+    const content = document.createElement('div');
+    const text = document.createElement('p');
+    text.className = 'sheet__message';
+    text.textContent = message || '';
+    content.appendChild(text);
+    let input = null;
+    if (requireText) {
+      const field = document.createElement('label');
+      field.className = 'field';
+      const label = document.createElement('span');
+      label.className = 'field__label';
+      label.textContent = expectedLabel || '';
+      input = document.createElement('input');
+      input.className = 'input';
+      input.type = 'text';
+      input.autocomplete = 'off';
+      field.appendChild(label);
+      field.appendChild(input);
+      content.appendChild(field);
+    }
+    let confirmed = false;
     const sheet = openSheet({
       title,
-      bodyHtml: `
-        <p>${esc(message)}</p>
-        ${typeToConfirm ? `<div class="field"><label>${esc(ar.typeToConfirm)}: <b>${esc(typeToConfirm)}</b></label>
-          <input id="confirm-type" autocomplete="off"></div>` : ''}
-        <div class="sheet-actions">
-          <button class="btn ${danger ? 'danger' : ''}" id="confirm-yes">${esc(confirmLabel || ar.confirm)}</button>
-          <button class="btn secondary" id="confirm-no">${esc(ar.cancel)}</button>
-        </div>`,
-      onMount(s) {
-        const yes = s.body.querySelector('#confirm-yes');
-        const input = s.body.querySelector('#confirm-type');
-        if (input) {
-          yes.disabled = true;
-          input.addEventListener('input', () => { yes.disabled = input.value.trim() !== typeToConfirm; });
-        }
-        yes.addEventListener('click', () => { s.close(); resolve(true); });
-        s.body.querySelector('#confirm-no').addEventListener('click', () => { s.close(); resolve(false); });
-      },
+      content,
+      onClose: () => resolve(confirmed),
+      actions: [
+        { label: cancelLabel || t('common.cancel'), onClick: () => {} },
+        {
+          label: confirmLabel || t('common.confirm'),
+          primary: !tone || tone === 'danger',
+          tone,
+          closeOnClick: false,
+          onClick: () => {
+            if (requireText && input && input.value.trim() !== String(expected || '').trim()) {
+              input.classList.add('input--error');
+              input.focus();
+              return;
+            }
+            confirmed = true;
+            closeTopSheet();
+          },
+        },
+      ],
     });
-    sheet.onClose = () => resolve(false);
+    if (input) input.addEventListener('input', () => input.classList.remove('input--error'));
+    sheet.node.setAttribute('data-tone', tone || 'default');
   });
 }
+
+window.addEventListener('popstate', () => {
+  if (pendingHistoryPops > 0) {
+    pendingHistoryPops -= 1;
+    return;
+  }
+  if (stack.length) closeTopSheet(true);
+});
+
+window.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && stack.length) {
+    event.preventDefault();
+    closeTopSheet();
+  }
+});

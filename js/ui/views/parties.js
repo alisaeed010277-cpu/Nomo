@@ -1,216 +1,435 @@
-// Customers & suppliers: identical components parameterised by role.
-import { store, todayStr } from '../../store.js';
-import { ar } from '../../i18n/ar.js';
-import { esc, money, dateAr, balanceLabel, downloadCsv } from '../format.js';
-import { emptyState, partyDisplayName, printHeader } from '../components.js';
-import { openSheet, confirmSheet } from '../sheet.js';
-import { toast } from '../toast.js';
+// Customers and suppliers: one set of components parameterised by role.
+
+import { computePartyBalances, computeAging, computeDocumentTotals } from '../../domain/ledger.js';
 import { can } from '../../auth/permissions.js';
-import { normalizeArabic, matchesQuery } from '../../domain/search.js';
-import { partyBalance, agingBuckets, openDocuments } from '../../domain/ledger.js';
-import { documentTotals } from '../../domain/stock.js';
-import { parseMoney, formatMoney } from '../../domain/money.js';
-import { openPaymentSheet } from './payments.js';
-import { openDocumentSheet } from './documents.js';
+import { normalizeArabic } from '../../domain/search.js';
+import { t } from '../../i18n/ar.js';
+import { money, qty, date as fmtDate, digits, today, balanceWords } from '../format.js';
+import {
+  el, frag, clear, pageHeader, card, button, iconButton, field, textInput, numberInput, textArea,
+  emptyState, chip, dataTable, segmented, sectionTitle, printBlock, afterSave,
+} from '../components.js';
+import { openSheet, confirmSheet, closeTopSheet } from '../sheet.js';
+import { toast } from '../toast.js';
 
-const live = (s) => store.live(s);
-const DOC_LABEL = { sale: ar.sale, purchase: ar.purchase, saleReturn: ar.saleReturn, purchaseReturn: ar.purchaseReturn, compensation: ar.compensation, purchaseCredit: ar.purchaseCredit };
+const TYPE_LABEL = {
+  sale: 'documents.types.sale',
+  purchase: 'documents.types.purchase',
+  saleReturn: 'documents.types.saleReturn',
+  purchaseReturn: 'documents.types.purchaseReturn',
+  compensation: 'documents.types.compensation',
+  purchaseCredit: 'documents.types.purchaseCredit',
+};
 
-export function renderParties(root, division, role) {
-  const state = { q: '' };
-  const title = role === 'customer' ? ar.customers : ar.suppliers;
-  const draw = () => {
-    const today = todayStr();
-    const parties = live('parties')
-      .filter((p) => p.division === division && (role === 'customer' ? p.isCustomer : p.isSupplier))
-      .filter((p) => matchesQuery(p.name + ' ' + (p.phone || ''), state.q))
-      .map((p) => ({ p, bal: partyBalance(p.id, role, store.data), aging: agingBuckets(p.id, role, store.data, today) }))
-      .sort((a, b) => b.bal - a.bal);
-    root.innerHTML = `
-      <div class="toolbar"><h1 style="margin:0">${esc(title)}</h1><span class="spacer"></span>
-        <button class="btn" id="add-party">${esc(role === 'customer' ? ar.newCustomer : ar.newSupplier)}</button></div>
-      <div class="toolbar"><div class="search-box"><input id="q" placeholder="${esc(ar.search)}" value="${esc(state.q)}"></div></div>
-      ${parties.length ? parties.map(({ p, bal, aging }) => `
-        <a class="list-row" href="#/${division}/party/${p.id}/${role}">
-          <span class="grow"><span class="title">${esc(p.name)}</span>
-            <div class="muted small">${esc(p.phone || '')}${p.creditLimit && bal > p.creditLimit ? ` <span class="chip bad">${esc(ar.creditLimitWarning)}</span>` : ''}</div></span>
-          ${aging.total - aging.notDue > 0 ? `<span class="chip bad">${esc(ar.overdue)}</span>` : ''}
-          ${balanceLabel(bal, role)}
-        </a>`).join('')
-      : emptyState()}`;
-    root.querySelector('#q').addEventListener('input', (e) => { state.q = e.target.value; draw(); const q = root.querySelector('#q'); q.focus(); q.setSelectionRange(q.value.length, q.value.length); });
-    root.querySelector('#add-party').addEventListener('click', () => openPartySheet(division, role, null, draw));
-  };
-  draw();
-}
+export async function renderList(ctx, { role }) {
+  const { store, route, container, navigate } = ctx;
+  const division = route.division;
+  const dataset = await store.loadDataset();
+  const derived = await store.derived();
+  const state = { search: '', page: 1, pageSize: 50 };
 
-export function openPartySheet(division, role, party, onDone) {
-  const isNew = !party;
-  const sheet = openSheet({
-    title: isNew ? (role === 'customer' ? ar.newCustomer : ar.newSupplier) : ar.edit,
-    bodyHtml: `
-      <div class="form-grid">
-        <div class="field"><label>${esc(ar.name)} *</label><input id="f-name" value="${esc(party ? party.name : '')}"></div>
-        <div class="field"><label>${esc(ar.phone)}</label><input id="f-phone" inputmode="tel" value="${esc(party ? party.phone || '' : '')}"></div>
-        <div class="field"><label>${esc(ar.address)}</label><input id="f-address" value="${esc(party ? party.address || '' : '')}"></div>
-        <div class="field"><label>${esc(ar.creditLimit)} (${esc(ar.egp)})</label>
-          <input id="f-credit" inputmode="decimal" value="${party && party.creditLimit != null ? esc(formatMoney(party.creditLimit)) : ''}"></div>
-      </div>
-      <div class="field"><label><input type="checkbox" id="f-customer" ${party ? (party.isCustomer ? 'checked' : '') : (role === 'customer' ? 'checked' : '')}> ${esc(ar.isCustomer)}</label>
-      <label><input type="checkbox" id="f-supplier" ${party ? (party.isSupplier ? 'checked' : '') : (role === 'supplier' ? 'checked' : '')}> ${esc(ar.isSupplier)}</label></div>
-      ${isNew ? `<div class="field"><label>${esc(ar.openingBalance)} (${esc(ar.egp)})</label>
-        <input id="f-opening" inputmode="decimal" placeholder="0"></div>` : ''}
-      <div class="field"><label>${esc(ar.notes)}</label><textarea id="f-notes" rows="2">${esc(party ? party.notes || '' : '')}</textarea></div>
-      <div class="field error" id="f-error"></div>
-      <div class="sheet-actions">
-        <button class="btn" id="f-save">${esc(ar.save)}</button>
-        <button class="btn secondary" id="f-cancel">${esc(ar.cancel)}</button>
-        ${!isNew ? `<button class="btn danger" id="f-delete">${esc(ar.delete)}</button>` : ''}
-      </div>`,
-    onMount(s) {
-      const $ = (id) => s.body.querySelector(id);
-      $('#f-cancel').addEventListener('click', () => s.close());
-      if (!isNew) $('#f-delete').addEventListener('click', async () => {
-        const ok = await confirmSheet({
-          title: ar.confirmDeleteTitle, message: ar.deleteWarning,
-          confirmLabel: ar.delete, danger: true, typeToConfirm: party.name,
+  const parties = dataset.parties
+    .filter((party) => (division === 'consolidated' ? true : party.division === division))
+    .filter((party) => (role === 'supplier' ? party.isSupplier : party.isCustomer));
+
+  const listNode = el('div', { class: 'stack' });
+
+  function rows() {
+    const needle = normalizeArabic(state.search);
+    return parties
+      .filter((party) => {
+        if (!needle) return true;
+        return normalizeArabic(party.name).includes(needle) || String(party.phone || '').includes(state.search.trim());
+      })
+      .map((party) => {
+        const balances = derived.partyBalances.get(party.id) || { customer: 0, supplier: 0, lastActivity: null };
+        const balance = role === 'supplier' ? balances.supplier : balances.customer;
+        const aging = computeAging({
+          partyId: party.id,
+          role,
+          documents: dataset.documents,
+          payments: dataset.payments,
+          openingBalances: dataset.openingBalances,
+          asOf: today(),
         });
-        if (ok) { await store.softDelete('parties', party.id); toast(ar.deleted); s.close(); if (onDone) onDone(); }
-      });
-      $('#f-save').addEventListener('click', async () => {
-        const name = $('#f-name').value.trim();
-        const err = $('#f-error');
-        if (!name) { err.textContent = ar.requiredField; return; }
-        const norm = normalizeArabic(name);
-        const dup = live('parties').some((p) => p.division === division && p.nameNormalized === norm && (!party || p.id !== party.id));
-        if (dup) { err.textContent = ar.duplicateName; return; }
-        const creditRaw = $('#f-credit').value.trim();
-        const fields = {
-          ...(party ? { id: party.id } : {}),
-          division, name, nameNormalized: norm,
-          phone: $('#f-phone').value.trim(), address: $('#f-address').value.trim(),
-          notes: $('#f-notes').value.trim(),
-          creditLimit: creditRaw === '' ? null : parseMoney(creditRaw),
-          isCustomer: $('#f-customer').checked, isSupplier: $('#f-supplier').checked,
-          linkGroupId: party ? party.linkGroupId || null : null,
-        };
-        if (!fields.isCustomer && !fields.isSupplier) fields.isCustomer = role === 'customer';
-        const saved = await store.save('parties', fields, { summary: name });
-        if (isNew) {
-          const opening = parseMoney($('#f-opening').value);
-          if (opening) {
-            await store.save('openingBalances', {
-              partyId: saved.id, role, amount: opening, date: todayStr(),
-            }, { summary: name });
-          }
+        const overdue = aging.buckets.d1_30 + aging.buckets.d31_60 + aging.buckets.d61_90 + aging.buckets.d90plus;
+        return { ...party, balance, overdue, lastActivity: balances.lastActivity };
+      })
+      .sort((a, b) => Math.abs(b.balance) - Math.abs(a.balance));
+  }
+
+  function renderRows() {
+    clear(listNode);
+    const all = rows();
+    if (all.length === 0) {
+      listNode.appendChild(emptyState({
+        title: role === 'supplier' ? t('parties.emptySuppliers') : t('parties.emptyCustomers'),
+        hint: t('parties.emptyHint'),
+        actionLabel: role === 'supplier' ? t('parties.newSupplier') : t('parties.newCustomer'),
+        onAction: () => openEditor(ctx, { role, division: division === 'consolidated' ? 'chicks' : division }),
+      }));
+      return;
+    }
+    const visible = all.slice(0, state.page * state.pageSize);
+    listNode.appendChild(dataTable({
+      columns: [
+        { key: 'name', label: t('parties.name') },
+        { key: 'phone', label: t('parties.phone') },
+        { key: 'balance', label: t('parties.balance'), align: 'end' },
+        { key: 'overdue', label: t('parties.overdue'), align: 'end' },
+      ],
+      rows: visible,
+      onRowClick: (party) => navigate('parties', party.id),
+      renderCell: (party, column) => {
+        if (column.key === 'name') {
+          const suffix = division === 'consolidated' ? ` (${t(`divisions.${party.division}`)})` : '';
+          return `${party.name}${suffix}`;
         }
-        toast(ar.saved);
-        s.close();
-        if (onDone) onDone(saved);
-      });
-    },
-  });
-  return sheet;
+        if (column.key === 'phone') return party.phone ? digits(party.phone) : '—';
+        if (column.key === 'balance') {
+          const words = balanceWords(party.balance, role);
+          return chip(`${t(words.key)} ${money(words.amount)}`, words.tone);
+        }
+        if (column.key === 'overdue') return party.overdue > 0 ? chip(money(party.overdue), 'negative') : '—';
+        return '';
+      },
+    }));
+    if (all.length > visible.length) {
+      listNode.appendChild(button({
+        label: t('common.loadMore'),
+        tone: 'ghost',
+        onClick: () => {
+          state.page += 1;
+          renderRows();
+        },
+      }));
+    }
+  }
+
+  container.appendChild(pageHeader({
+    title: role === 'supplier' ? t('nav.suppliers') : t('nav.customers'),
+    subtitle: division === 'consolidated' ? t('common.allDivisions') : t(`divisions.${division}`),
+    actions: button({
+      label: role === 'supplier' ? t('parties.newSupplier') : t('parties.newCustomer'),
+      onClick: () => openEditor(ctx, { role, division: division === 'consolidated' ? 'chicks' : division }),
+    }),
+  }));
+  container.appendChild(el('div', { class: 'filters' },
+    textInput({
+      placeholder: t('parties.searchPlaceholder'),
+      onInput: (value) => {
+        state.search = value;
+        state.page = 1;
+        renderRows();
+      },
+    })));
+  container.appendChild(listNode);
+  renderRows();
+
+  if (route.id === 'new') openEditor(ctx, { role, division: division === 'consolidated' ? 'chicks' : division });
 }
 
-export function renderPartyDetail(root, division, partyId, role) {
-  const party = store.byId('parties', partyId);
-  if (!party || party.deletedAt) { root.innerHTML = emptyState(); return; }
-  const draw = () => {
-    const p = store.byId('parties', partyId);
-    const bal = partyBalance(partyId, role, store.data);
-    const aging = agingBuckets(partyId, role, store.data, todayStr());
-    const docs = live('documents').filter((d) => d.partyId === partyId)
-      .sort((a, b) => (a.date < b.date ? 1 : -1));
-    const pays = live('payments').filter((x) => x.partyId === partyId && x.role === role)
-      .sort((a, b) => (a.date < b.date ? 1 : -1));
-    const opening = live('openingBalances').filter((o) => o.partyId === partyId && o.role === role);
-    // statement with running balance
-    const events = [];
-    for (const o of opening) events.push({ date: o.date || '', label: ar.openingBalance, amount: o.amount, ref: '' });
-    for (const d of docs) {
-      const t = documentTotals(d);
-      let amt = 0;
-      if (role === 'customer') {
-        if (d.type === 'sale') amt = t.total - t.paidNow;
-        else if (d.type === 'saleReturn' || d.type === 'compensation') amt = -(t.total - t.paidNow);
-      } else {
-        if (d.type === 'purchase') amt = t.total - t.paidNow;
-        else if (d.type === 'purchaseReturn' || d.type === 'purchaseCredit') amt = -(t.total - t.paidNow);
-      }
-      if (amt !== 0 || true) events.push({ date: d.date, label: DOC_LABEL[d.type] || d.type, amount: amt, ref: d.number, docId: d.id });
-    }
-    for (const pay of pays) {
-      const settle = (pay.amount || 0) + (pay.discount || 0);
-      const normal = (role === 'customer' && pay.direction === 'in') || (role === 'supplier' && pay.direction === 'out');
-      events.push({ date: pay.date, label: normal ? (role === 'customer' ? ar.collection : ar.paymentOut) : ar.compensation, amount: normal ? -settle : settle, ref: '' });
-    }
-    events.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
-    let running = 0;
-    const stmtRows = events.map((e) => {
-      running += e.amount;
-      return `<tr><td>${esc(dateAr(e.date))}</td><td>${esc(e.label)} ${e.ref ? `<span class="num muted">${esc(e.ref)}</span>` : ''}</td>
-        <td class="num">${money(e.amount)}</td><td class="num"><b>${money(running)}</b></td></tr>`;
-    }).join('');
-    root.innerHTML = `
-      ${printHeader(store.settings.businessName, store.settings.logo)}
-      <div class="toolbar"><h1 style="margin:0">${esc(partyDisplayName(p, division))}</h1>${balanceLabel(bal, role)}
-        <span class="spacer"></span>
-        <button class="btn secondary no-print" id="edit-party">${esc(ar.edit)}</button>
-        <button class="btn secondary no-print" id="print-stmt">${esc(ar.print)}</button>
-        <button class="btn secondary no-print" id="csv-stmt">${esc(ar.exportCsv)}</button></div>
-      <p class="muted">${esc(p.phone || '')} ${esc(p.address || '')}</p>
-      <div class="toolbar no-print">
-        <button class="btn" id="act-pay">${esc(role === 'customer' ? ar.collect : ar.pay)}</button>
-        <button class="btn secondary" id="act-doc">${esc(role === 'customer' ? ar.newSale : ar.newPurchase)}</button>
-        <button class="btn secondary" id="act-opening">${esc(ar.openingBalance)}</button>
-      </div>
-      <div class="grid kpis" style="margin-bottom:16px">
-        <div class="card kpi"><div class="label">${esc(ar.notDue)}</div><div class="value num">${money(aging.notDue)}</div></div>
-        <div class="card kpi"><div class="label">${esc(ar.overdue1_30)}</div><div class="value num">${money(aging.d1_30)}</div></div>
-        <div class="card kpi"><div class="label">${esc(ar.overdue31_60)}</div><div class="value num">${money(aging.d31_60)}</div></div>
-        <div class="card kpi"><div class="label">${esc(ar.overdue61_90)}</div><div class="value num">${money(aging.d61_90)}</div></div>
-        <div class="card kpi"><div class="label">${esc(ar.overdue90)}</div><div class="value num">${money(aging.d90plus)}</div></div>
-      </div>
-      <h2>${esc(ar.statement)}</h2>
-      <div class="table-wrap"><table><thead><tr><th>${esc(ar.date)}</th><th>${esc(ar.movements)}</th><th>${esc(ar.amount)}</th><th>${esc(ar.balance)}</th></tr></thead>
-      <tbody>${stmtRows || `<tr><td colspan="4">${esc(ar.emptyHere)}</td></tr>`}</tbody></table></div>`;
-    root.querySelector('#edit-party').addEventListener('click', () => openPartySheet(division, role, p, draw));
-    root.querySelector('#print-stmt').addEventListener('click', () => window.print());
-    root.querySelector('#csv-stmt').addEventListener('click', () => {
-      let run = 0;
-      const rows = [[ar.date, ar.movements, ar.amount, ar.balance]];
-      for (const e of events) { run += e.amount; rows.push([e.date, `${e.label} ${e.ref}`, e.amount / 100, run / 100]); }
-      downloadCsv(`statement-${p.name}.csv`, rows);
-    });
-    root.querySelector('#act-pay').addEventListener('click', () => openPaymentSheet(division, role, p, draw));
-    root.querySelector('#act-doc').addEventListener('click', () => openDocumentSheet(division, role === 'customer' ? 'sale' : 'purchase', null, draw, p));
-    root.querySelector('#act-opening').addEventListener('click', () => openOpeningSheet(p, role, draw));
+export async function openEditor(ctx, { role, division, party }) {
+  const { store } = ctx;
+  const isEdit = Boolean(party);
+  const draft = {
+    division: party ? party.division : division,
+    name: party ? party.name : '',
+    phone: party ? party.phone || '' : '',
+    address: party ? party.address || '' : '',
+    notes: party ? party.notes || '' : '',
+    creditLimit: party ? party.creditLimit : null,
+    isCustomer: party ? party.isCustomer : role === 'customer',
+    isSupplier: party ? party.isSupplier : role === 'supplier',
   };
-  draw();
-}
+  const body = el('div', { class: 'stack' });
+  const divisionPicker = el('div', { class: 'segmented' });
+  for (const id of ['chicks', 'feed', 'meds']) {
+    divisionPicker.appendChild(el('button', {
+      type: 'button',
+      class: `segmented__item${draft.division === id ? ' segmented__item--active' : ''}`,
+      disabled: isEdit,
+      onClick: () => {
+        if (isEdit) return;
+        draft.division = id;
+        renderDivision();
+      },
+    }, t(`divisions.${id}`)));
+  }
+  const renderDivision = () => {
+    divisionPicker.querySelectorAll('button').forEach((node, index) => {
+      node.classList.toggle('segmented__item--active', draft.division === ['chicks', 'feed', 'meds'][index]);
+    });
+  };
 
-function openOpeningSheet(party, role, onDone) {
-  const existing = live('openingBalances').find((o) => o.partyId === party.id && o.role === role);
+  body.appendChild(field({ label: t('parties.division'), control: divisionPicker, hint: t('parties.divisionHint') }));
+  body.appendChild(field({
+    label: t('parties.name'),
+    control: textInput({ value: draft.name, onInput: (value) => { draft.name = value; } }),
+  }));
+  body.appendChild(el('div', { class: 'grid-2' },
+    field({ label: t('parties.phone'), control: textInput({ value: draft.phone, dir: 'ltr', onInput: (value) => { draft.phone = value; } }) }),
+    field({
+      label: t('parties.creditLimit'),
+      control: numberInput({ value: draft.creditLimit, scale: 2, onChange: (value) => { draft.creditLimit = value; } }),
+      hint: t('parties.creditLimitHint'),
+    })));
+  body.appendChild(field({ label: t('parties.address'), control: textInput({ value: draft.address, onInput: (value) => { draft.address = value; } }) }));
+  body.appendChild(el('div', { class: 'inline-checks' },
+    el('label', { class: 'checkbox' },
+      el('input', {
+        type: 'checkbox',
+        checked: draft.isCustomer,
+        onChange: (event) => { draft.isCustomer = event.target.checked; },
+      }),
+      el('span', { class: 'checkbox__label' }, t('parties.isCustomer'))),
+    el('label', { class: 'checkbox' },
+      el('input', {
+        type: 'checkbox',
+        checked: draft.isSupplier,
+        onChange: (event) => { draft.isSupplier = event.target.checked; },
+      }),
+      el('span', { class: 'checkbox__label' }, t('parties.isSupplier')))));
+  body.appendChild(field({ label: t('common.notes'), control: textArea({ value: draft.notes, onInput: (value) => { draft.notes = value; } }) }));
+
   openSheet({
-    title: ar.openingBalance,
-    bodyHtml: `
-      <div class="field"><label>${esc(ar.amount)} (${esc(ar.egp)})</label>
-        <input id="ob-amount" inputmode="decimal" value="${existing ? esc(formatMoney(existing.amount)) : ''}"></div>
-      <div class="field"><label>${esc(ar.date)}</label><input id="ob-date" type="date" value="${esc(existing ? existing.date || todayStr() : todayStr())}"></div>
-      <div class="sheet-actions"><button class="btn" id="ob-save">${esc(ar.save)}</button>
-      <button class="btn secondary" id="ob-cancel">${esc(ar.cancel)}</button></div>`,
-    onMount(s) {
-      s.body.querySelector('#ob-cancel').addEventListener('click', () => s.close());
-      s.body.querySelector('#ob-save').addEventListener('click', async () => {
-        const amount = parseMoney(s.body.querySelector('#ob-amount').value) || 0;
-        await store.save('openingBalances', {
-          ...(existing ? { id: existing.id } : {}),
-          partyId: party.id, role, amount, date: s.body.querySelector('#ob-date').value || todayStr(),
-        }, { summary: party.name });
-        toast(ar.saved); s.close(); if (onDone) onDone();
-      });
-    },
+    title: isEdit ? t('parties.editTitle') : (role === 'supplier' ? t('parties.newSupplier') : t('parties.newCustomer')),
+    content: body,
+    actions: [
+      { label: t('common.cancel'), onClick: () => {} },
+      {
+        label: t('common.save'),
+        primary: true,
+        closeOnClick: false,
+        onClick: async () => {
+          try {
+            if (isEdit) {
+              await store.update('parties', party.id, draft);
+              toast(t('parties.updated'), { tone: 'success' });
+            } else {
+              await store.create('parties', { ...draft, nameNormalized: normalizeArabic(draft.name), linkGroupId: null });
+              toast(t('parties.created'), { tone: 'success' });
+            }
+            afterSave(ctx, draft.isSupplier && !draft.isCustomer ? 'suppliers' : 'customers');
+          } catch (error) {
+            const message = error && error.code ? t(error.code) : String(error && error.message ? error.message : error);
+            body.insertBefore(el('p', { class: 'inline-error' }, message), body.firstChild);
+          }
+        },
+      },
+    ],
   });
 }
-export { openDocuments };
+
+export async function renderDetail(ctx) {
+  const { store, route, container, navigate } = ctx;
+  const party = await store.get('parties', route.id);
+  if (!party) {
+    container.appendChild(emptyState({ title: t('common.notFound'), hint: t('parties.notFoundHint') }));
+    return;
+  }
+  const dataset = await store.loadDataset();
+  const derived = await store.derived();
+  const balances = derived.partyBalances.get(party.id) || { customer: 0, supplier: 0, lastActivity: null };
+  const role = party.isSupplier && !party.isCustomer ? 'supplier' : 'customer';
+  const balance = role === 'supplier' ? balances.supplier : balances.customer;
+  const words = balanceWords(balance, role);
+  const aging = computeAging({
+    partyId: party.id,
+    role,
+    documents: dataset.documents,
+    payments: dataset.payments,
+    openingBalances: dataset.openingBalances,
+    asOf: today(),
+  });
+  const documents = dataset.documents
+    .filter((document) => document.partyId === party.id)
+    .sort((a, b) => (a.date < b.date ? 1 : -1));
+  const payments = dataset.payments
+    .filter((payment) => payment.partyId === party.id)
+    .sort((a, b) => (a.date < b.date ? 1 : -1));
+
+  container.appendChild(pageHeader({
+    title: party.name,
+    subtitle: `${t(`divisions.${party.division}`)}${party.phone ? ` · ${digits(party.phone)}` : ''}`,
+    actions: frag(
+      button({ label: t('common.edit'), tone: 'ghost', onClick: () => openEditor(ctx, { role, division: party.division, party }) }),
+      button({ label: t('parties.openingBalance'), tone: 'ghost', onClick: () => openOpeningBalance(ctx, party, role) }),
+      button({ label: t('common.print'), tone: 'ghost', onClick: () => printStatement(ctx, party, role, documents, payments, dataset) }),
+      button({
+        label: t('common.delete'),
+        tone: 'danger',
+        onClick: async () => {
+          const confirmed = await confirmSheet({
+            title: t('parties.deleteTitle'),
+            message: t('parties.deleteMessage', { name: party.name }),
+            confirmLabel: t('common.delete'),
+            requireText: true,
+            expected: party.name,
+            expectedLabel: t('parties.typeNameToConfirm'),
+            tone: 'danger',
+          });
+          if (!confirmed) return;
+          await store.remove('parties', party.id);
+          toast(t('parties.deleted'), { tone: 'success' });
+          navigate(role === 'supplier' ? 'suppliers' : 'customers');
+        },
+      })),
+  }));
+
+  container.appendChild(el('div', { class: 'kpi-grid' },
+    el('div', { class: `kpi kpi--${words.tone}` },
+      el('span', { class: 'kpi__label' }, t('parties.balance')),
+      el('strong', { class: 'kpi__value' }, money(words.amount)),
+      el('span', { class: 'kpi__hint' }, t(words.key))),
+    el('div', { class: 'kpi' },
+      el('span', { class: 'kpi__label' }, t('parties.overdue')),
+      el('strong', { class: 'kpi__value' }, money(aging.buckets.d1_30 + aging.buckets.d31_60 + aging.buckets.d61_90 + aging.buckets.d90plus)),
+      el('span', { class: 'kpi__hint' }, t('parties.agingHint'))),
+    el('div', { class: 'kpi' },
+      el('span', { class: 'kpi__label' }, t('parties.creditLimit')),
+      el('strong', { class: 'kpi__value' }, party.creditLimit ? money(party.creditLimit) : '—'),
+      el('span', { class: 'kpi__hint' }, party.creditLimit && balance > party.creditLimit ? t('parties.overLimit') : '')),
+    el('div', { class: 'kpi' },
+      el('span', { class: 'kpi__label' }, t('parties.lastActivity')),
+      el('strong', { class: 'kpi__value kpi__value--date' }, balances.lastActivity ? fmtDate(balances.lastActivity) : '—'),
+      el('span', { class: 'kpi__hint' }, balances.lastActivity ? '' : t('parties.noActivity')))));
+
+  container.appendChild(card({
+    title: t('parties.aging'),
+    children: el('div', { class: 'aging-grid' },
+      agingCell(t('reports.aging.notDue'), aging.buckets.notDue),
+      agingCell(t('reports.aging.d1_30'), aging.buckets.d1_30),
+      agingCell(t('reports.aging.d31_60'), aging.buckets.d31_60),
+      agingCell(t('reports.aging.d61_90'), aging.buckets.d61_90),
+      agingCell(t('reports.aging.d90plus'), aging.buckets.d90plus)),
+  }));
+
+  container.appendChild(card({
+    title: t('parties.documents'),
+    actions: button({
+      label: t('documents.new'),
+      tone: 'ghost',
+      onClick: () => navigate(role === 'supplier' ? 'purchases' : 'sales', 'new'),
+    }),
+    children: dataTable({
+      columns: [
+        { key: 'number', label: t('documents.number') },
+        { key: 'date', label: t('common.date') },
+        { key: 'type', label: t('documents.type') },
+        { key: 'total', label: t('common.total'), align: 'end' },
+      ],
+      rows: documents,
+      onRowClick: (document) => navigate('documents', document.id),
+      renderCell: (document, column) => {
+        if (column.key === 'date') return fmtDate(document.date);
+        if (column.key === 'type') return t(TYPE_LABEL[document.type] || document.type);
+        if (column.key === 'total') return money(computeDocumentTotals(document).total);
+        return el('span', { class: 'mono' }, document.number);
+      },
+    }),
+  }));
+
+  container.appendChild(card({
+    title: t('parties.payments'),
+    children: dataTable({
+      columns: [
+        { key: 'date', label: t('common.date') },
+        { key: 'direction', label: t('payments.direction') },
+        { key: 'amount', label: t('common.total'), align: 'end' },
+        { key: 'note', label: t('common.notes') },
+      ],
+      rows: payments,
+      renderCell: (payment, column) => {
+        if (column.key === 'date') return fmtDate(payment.date);
+        if (column.key === 'direction') return payment.direction === 'in' ? t('payments.in') : t('payments.out');
+        if (column.key === 'amount') return money(payment.amount);
+        return payment.note || '—';
+      },
+    }),
+  }));
+}
+
+function agingCell(label, value) {
+  return el('div', { class: 'aging-cell' },
+    el('span', { class: 'aging-cell__label' }, label),
+    el('strong', { class: `aging-cell__value${value > 0 ? ' aging-cell__value--due' : ''}` }, money(value)));
+}
+
+async function openOpeningBalance(ctx, party, role) {
+  const { store } = ctx;
+  const existing = (await store.list('openingBalances')).find((row) => row.partyId === party.id && row.role === role);
+  const body = el('div', { class: 'stack' });
+  let amount = existing ? existing.amount : 0;
+  body.appendChild(el('p', { class: 'muted' }, role === 'supplier' ? t('parties.openingSupplierHint') : t('parties.openingCustomerHint')));
+  body.appendChild(field({
+    label: t('parties.openingAmount'),
+    control: numberInput({
+      value: amount,
+      scale: 2,
+      onChange: (value) => { amount = value || 0; },
+    }),
+  }));
+  openSheet({
+    title: t('parties.openingBalance'),
+    content: body,
+    actions: [
+      { label: t('common.cancel'), onClick: () => {} },
+      {
+        label: t('common.save'),
+        primary: true,
+        closeOnClick: false,
+        onClick: async () => {
+          if (existing) await store.update('openingBalances', existing.id, { amount });
+          else await store.create('openingBalances', { partyId: party.id, role, amount, division: party.division });
+          toast(t('common.saved'), { tone: 'success' });
+          closeTopSheet();
+          ctx.rerender();
+        },
+      },
+    ],
+  });
+}
+
+async function printStatement(ctx, party, role, documents, payments, dataset) {
+  const rows = [];
+  const opening = dataset.openingBalances.find((row) => row.partyId === party.id && row.role === role);
+  if (opening) rows.push({ date: '', label: t('parties.openingBalance'), debit: opening.amount, credit: 0 });
+  for (const document of documents.slice().reverse()) {
+    const totals = computeDocumentTotals(document);
+    const isDebit = role === 'supplier' ? ['purchaseReturn', 'purchaseCredit'].includes(document.type) : document.type === 'sale';
+    rows.push({
+      date: fmtDate(document.date),
+      label: `${document.number} ${t(TYPE_LABEL[document.type] || document.type)}`,
+      debit: isDebit ? totals.total : 0,
+      credit: isDebit ? 0 : totals.total,
+    });
+  }
+  for (const payment of payments.slice().reverse()) {
+    rows.push({
+      date: fmtDate(payment.date),
+      label: t('parties.payment'),
+      debit: payment.direction === 'in' ? 0 : payment.amount,
+      credit: payment.direction === 'in' ? payment.amount : 0,
+    });
+  }
+  const wrapper = el('div', { class: 'print-sheet' });
+  wrapper.appendChild(el('h2', { class: 'print-sheet__title' }, `${t('parties.statement')} · ${party.name}`));
+  const table = el('table', { class: 'print-table' });
+  table.appendChild(el('thead', {}, el('tr', {},
+    el('th', {}, t('common.date')),
+    el('th', {}, t('documents.type')),
+    el('th', {}, t('reports.columns.debit')),
+    el('th', {}, t('reports.columns.credit')))));
+  const tbody = el('tbody');
+  for (const row of rows) {
+    tbody.appendChild(el('tr', {},
+      el('td', {}, row.date),
+      el('td', {}, row.label),
+      el('td', {}, row.debit ? money(row.debit) : ''),
+      el('td', {}, row.credit ? money(row.credit) : '')));
+  }
+  table.appendChild(tbody);
+  wrapper.appendChild(table);
+  printBlock(wrapper, party.name);
+}

@@ -1,146 +1,355 @@
-import { store, todayStr } from '../../store.js';
-import { ar } from '../../i18n/ar.js';
-import { esc, money, qty, dateAr } from '../format.js';
-import { emptyState } from '../components.js';
-import { openSheet, confirmSheet } from '../sheet.js';
-import { toast } from '../toast.js';
+// Items, stock on hand, stock card and lots.
+
+import { DIVISIONS, DIVISION_IDS, itemAltUnits } from '../../config/divisions.js';
+import { normalizeArabic } from '../../domain/search.js';
 import { can } from '../../auth/permissions.js';
-import { normalizeArabic, matchesQuery } from '../../domain/search.js';
-import { parseMoney, formatMoney } from '../../domain/money.js';
-import { parseQty, formatQty } from '../../domain/qty.js';
-import { DIVISION_CONFIG, defaultAltUnits } from '../../config/divisions.js';
-import { nearExpiry } from '../../domain/reports.js';
+import { unitsForItem } from '../../domain/qty.js';
+import { costPerBaseUnit } from '../../domain/stock.js';
+import { t } from '../../i18n/ar.js';
+import { money, qty, date as fmtDate, digits, today } from '../format.js';
+import {
+  el, frag, clear, pageHeader, card, button, iconButton, field, textInput, numberInput,
+  emptyState, chip, dataTable, segmented, sectionTitle, afterSave,
+} from '../components.js';
+import { openSheet, confirmSheet, closeTopSheet } from '../sheet.js';
+import { toast } from '../toast.js';
 
-const live = (s) => store.live(s);
+export async function renderList(ctx) {
+  const { store, route, container, navigate } = ctx;
+  const division = route.division;
+  const dataset = await store.loadDataset();
+  const derived = await store.derived();
+  const state = { search: '', page: 1, pageSize: 50 };
 
-export function renderItems(root, division) {
-  const state = { q: '' };
-  const draw = () => {
-    const items = live('items')
-      .filter((i) => i.division === division)
-      .filter((i) => matchesQuery(i.name, state.q))
+  const items = dataset.items.filter((item) => (division === 'consolidated' ? true : item.division === division));
+  const listNode = el('div', { class: 'stack' });
+
+  function rows() {
+    const needle = normalizeArabic(state.search);
+    return items
+      .filter((item) => (needle ? normalizeArabic(item.name).includes(needle) : true))
+      .map((item) => {
+        const stock = derived.stock.itemState.get(item.id);
+        return { ...item, onHand: stock ? stock.qty3 : 0, value: stock ? stock.valuePiasters : 0, provisional: stock ? stock.provisional : false };
+      })
       .sort((a, b) => a.name.localeCompare(b.name, 'ar'));
-    const expiryAlerts = division === 'meds' ? nearExpiry(store.data, store.stock, todayStr(), 90) : [];
-    root.innerHTML = `
-      <div class="toolbar"><h1 style="margin:0">${esc(ar.items)}</h1><span class="spacer"></span>
-        <button class="btn" id="add-item">${esc(ar.newItem)}</button></div>
-      <div class="toolbar"><div class="search-box"><input id="q" placeholder="${esc(ar.search)}" value="${esc(state.q)}"></div></div>
-      ${expiryAlerts.length ? `<div class="banner">⚠️ ${esc(ar.nearExpiry)}: ${expiryAlerts.map((r) => `${esc(r.item.name)} (${esc(dateAr(r.expiry))})`).join('، ')}</div>` : ''}
-      ${items.length ? items.map((item) => {
-        const st = store.stock.items.get(item.id) || { qty3: 0, value: 0 };
-        const low = item.tracksStock && item.minStock && st.qty3 <= item.minStock;
-        return `<a class="list-row" href="#/${division}/item/${item.id}">
-          <span class="grow"><span class="title">${esc(item.name)}</span>
-            <div class="muted small">${esc(item.baseUnit)}${item.active ? '' : ' • ' + esc(ar.inactive)}</div></span>
-          ${low ? `<span class="chip warn">${esc(ar.lowStock)}</span>` : ''}
-          ${item.tracksStock ? `<span class="chip ${st.qty3 < 0 ? 'bad' : ''}">${esc(ar.stock)}: <span class="num">${qty(st.qty3)}</span></span>` : ''}
-          ${can('viewCostProfit', division) && item.tracksStock ? `<span class="chip num">${money(st.value)}</span>` : ''}
-        </a>`;
-      }).join('') : emptyState()}`;
-    root.querySelector('#q').addEventListener('input', (e) => { state.q = e.target.value; draw(); const q = root.querySelector('#q'); q.focus(); q.setSelectionRange(q.value.length, q.value.length); });
-    root.querySelector('#add-item').addEventListener('click', () => openItemSheet(division, null, draw));
-  };
-  draw();
+  }
+
+  function renderRows() {
+    clear(listNode);
+    const all = rows();
+    if (all.length === 0) {
+      listNode.appendChild(emptyState({
+        title: t('items.emptyTitle'),
+        hint: t('items.emptyHint'),
+        actionLabel: t('items.new'),
+        onAction: () => openEditor(ctx, { division: division === 'consolidated' ? 'chicks' : division }),
+      }));
+      return;
+    }
+    const visible = all.slice(0, state.page * state.pageSize);
+    const columns = [
+      { key: 'name', label: t('items.name') },
+      { key: 'onHand', label: t('items.onHand'), align: 'end' },
+    ];
+    if (can('viewCostProfit', division === 'consolidated' ? 'chicks' : division)) {
+      columns.push({ key: 'value', label: t('items.value'), align: 'end' });
+    }
+    listNode.appendChild(dataTable({
+      columns,
+      rows: visible,
+      onRowClick: (item) => navigate('item', item.id),
+      renderCell: (item, column) => {
+        if (column.key === 'name') {
+          const suffix = division === 'consolidated' ? ` (${t(`divisions.${item.division}`)})` : '';
+          const low = item.tracksStock !== false && item.minStock && item.onHand <= item.minStock;
+          return el('span', { class: 'cell-stack' },
+            el('span', {}, `${item.name}${suffix}`),
+            low ? chip(t('items.lowStock'), 'warning') : null);
+        }
+        if (column.key === 'onHand') {
+          if (item.tracksStock === false) return el('span', { class: 'muted' }, t('items.noStock'));
+          const negative = item.onHand < 0;
+          return chip(qty(item.onHand, item.baseUnit), negative ? 'negative' : 'neutral');
+        }
+        if (column.key === 'value') return money(item.value);
+        return '';
+      },
+    }));
+    if (all.length > visible.length) {
+      listNode.appendChild(button({
+        label: t('common.loadMore'),
+        tone: 'ghost',
+        onClick: () => {
+          state.page += 1;
+          renderRows();
+        },
+      }));
+    }
+  }
+
+  container.appendChild(pageHeader({
+    title: t('nav.items'),
+    subtitle: division === 'consolidated' ? t('common.allDivisions') : t(`divisions.${division}`),
+    actions: button({ label: t('items.new'), onClick: () => openEditor(ctx, { division: division === 'consolidated' ? 'chicks' : division }) }),
+  }));
+  container.appendChild(el('div', { class: 'filters' },
+    textInput({
+      placeholder: t('items.searchPlaceholder'),
+      onInput: (value) => {
+        state.search = value;
+        state.page = 1;
+        renderRows();
+      },
+    })));
+  container.appendChild(listNode);
+  renderRows();
+
+  if (route.id === 'new') openEditor(ctx, { division: division === 'consolidated' ? 'chicks' : division });
 }
 
-export function openItemSheet(division, item, onDone) {
-  const cfg = DIVISION_CONFIG[division];
-  const isNew = !item;
-  const attrs = item ? item.attrs || {} : {};
+export async function openEditor(ctx, { division, item }) {
+  const { store } = ctx;
+  const isEdit = Boolean(item);
+  const draft = {
+    division: item ? item.division : division,
+    name: item ? item.name : '',
+    baseUnit: item ? item.baseUnit : (DIVISIONS[item ? item.division : division] || DIVISIONS.chicks).baseUnitAr,
+    altUnits: item ? item.altUnits || [] : [],
+    defaultSalePrice: item ? item.defaultSalePrice : null,
+    defaultCost: item ? item.defaultCost : null,
+    minStock: item ? item.minStock : null,
+    tracksStock: item ? item.tracksStock !== false : true,
+    active: item ? item.active !== false : true,
+    attrs: { ...(item ? item.attrs || {} : {}) },
+  };
+  const body = el('div', { class: 'stack' });
+  const attrsNode = el('div', { class: 'stack' });
+
+  const renderAttrs = () => {
+    clear(attrsNode);
+    const config = DIVISIONS[draft.division];
+    if (!config) return;
+    for (const attr of config.attrs) {
+      attrsNode.appendChild(field({
+        label: attr.labelAr,
+        control: attr.type === 'number'
+          ? numberInput({
+            value: draft.attrs[attr.key] || 0,
+            scale: 3,
+            onChange: (value) => {
+              draft.attrs[attr.key] = value;
+              renderUnits();
+            },
+          })
+          : textInput({ value: draft.attrs[attr.key] || '', onInput: (value) => { draft.attrs[attr.key] = value; } }),
+      }));
+    }
+  };
+
+  const unitsNode = el('div', { class: 'stack' });
+  const renderUnits = () => {
+    clear(unitsNode);
+    const units = itemAltUnits(draft.division, draft.attrs);
+    draft.altUnits = units;
+    if (units.length === 0) {
+      unitsNode.appendChild(el('p', { class: 'muted' }, t('items.noAltUnits')));
+      return;
+    }
+    for (const unit of units) {
+      unitsNode.appendChild(el('p', { class: 'muted' }, `${unit.name} = ${digits(unit.factor)} × ${draft.baseUnit}`));
+    }
+  };
+
+  const divisionPicker = el('div', { class: 'segmented' });
+  for (const id of DIVISION_IDS) {
+    divisionPicker.appendChild(el('button', {
+      type: 'button',
+      class: `segmented__item${draft.division === id ? ' segmented__item--active' : ''}`,
+      disabled: isEdit,
+      onClick: () => {
+        if (isEdit) return;
+        draft.division = id;
+        draft.baseUnit = DIVISIONS[id].baseUnitAr;
+        draft.tracksStock = DIVISIONS[id].defaultTracksStock;
+        divisionPicker.querySelectorAll('button').forEach((node, index) => {
+          node.classList.toggle('segmented__item--active', DIVISION_IDS[index] === id);
+        });
+        renderAttrs();
+        renderUnits();
+      },
+    }, t(`divisions.${id}`)));
+  }
+
+  body.appendChild(field({ label: t('items.division'), control: divisionPicker }));
+  body.appendChild(field({ label: t('items.name'), control: textInput({ value: draft.name, onInput: (value) => { draft.name = value; } }) }));
+  body.appendChild(field({
+    label: t('items.baseUnit'),
+    control: textInput({ value: draft.baseUnit, onInput: (value) => { draft.baseUnit = value; } }),
+  }));
+  body.appendChild(sectionTitle(t('items.attributes')));
+  body.appendChild(attrsNode);
+  body.appendChild(sectionTitle(t('items.units')));
+  body.appendChild(unitsNode);
+  body.appendChild(el('div', { class: 'grid-2' },
+    field({
+      label: t('items.salePrice'),
+      control: numberInput({ value: draft.defaultSalePrice, scale: 2, onChange: (value) => { draft.defaultSalePrice = value || 0; } }),
+    }),
+    field({
+      label: t('items.cost'),
+      control: numberInput({ value: draft.defaultCost, scale: 2, onChange: (value) => { draft.defaultCost = value || 0; } }),
+      hint: t('items.costHint'),
+    })));
+  body.appendChild(el('div', { class: 'grid-2' },
+    field({
+      label: t('items.minStock'),
+      control: numberInput({ value: draft.minStock, scale: 3, onChange: (value) => { draft.minStock = value || 0; } }),
+    }),
+    field({
+      label: t('items.tracksStock'),
+      control: el('label', { class: 'checkbox' },
+        el('input', {
+          type: 'checkbox',
+          checked: draft.tracksStock,
+          onChange: (event) => { draft.tracksStock = event.target.checked; },
+        }),
+        el('span', { class: 'checkbox__label' }, t('items.tracksStockHint'))),
+    })));
+
+  renderAttrs();
+  renderUnits();
+
   openSheet({
-    title: isNew ? ar.newItem : ar.edit,
-    bodyHtml: `
-      <div class="form-grid">
-        <div class="field"><label>${esc(ar.name)} *</label><input id="i-name" value="${esc(item ? item.name : '')}"></div>
-        <div class="field"><label>${esc(ar.unit)}</label><input id="i-unit" value="${esc(item ? item.baseUnit : cfg.baseUnit)}"></div>
-        <div class="field"><label>${esc(ar.defaultSalePrice)} (${esc(ar.egp)})</label>
-          <input id="i-price" inputmode="decimal" value="${item && item.defaultSalePrice ? esc(formatMoney(item.defaultSalePrice)) : ''}"></div>
-        <div class="field"><label>${esc(ar.defaultCost)} (${esc(ar.egp)})</label>
-          <input id="i-cost" inputmode="decimal" value="${item && item.defaultCost ? esc(formatMoney(item.defaultCost)) : ''}"></div>
-        <div class="field"><label>${esc(ar.minStock)}</label>
-          <input id="i-min" inputmode="decimal" value="${item && item.minStock ? esc(formatQty(item.minStock)) : ''}"></div>
-        ${cfg.attrs.map((a) => `<div class="field"><label>${esc(a.labelAr)}</label>
-          <input id="i-attr-${a.key}" ${a.numeric ? 'inputmode="decimal"' : ''} value="${esc(attrs[a.key] != null ? attrs[a.key] : '')}"></div>`).join('')}
-      </div>
-      <div class="field">
-        <label><input type="checkbox" id="i-tracks" ${!item ? (cfg.tracksStockDefault ? 'checked' : '') : (item.tracksStock ? 'checked' : '')}> ${esc(ar.tracksStock)}</label>
-        <label><input type="checkbox" id="i-active" ${!item || item.active ? 'checked' : ''}> ${esc(ar.active)}</label>
-      </div>
-      <div class="field error" id="i-error"></div>
-      <div class="sheet-actions">
-        <button class="btn" id="i-save">${esc(ar.save)}</button>
-        <button class="btn secondary" id="i-cancel">${esc(ar.cancel)}</button>
-        ${!isNew ? `<button class="btn danger" id="i-delete">${esc(ar.delete)}</button>` : ''}
-      </div>`,
-    onMount(s) {
-      const $ = (id) => s.body.querySelector(id);
-      $('#i-cancel').addEventListener('click', () => s.close());
-      if (!isNew) $('#i-delete').addEventListener('click', async () => {
-        const ok = await confirmSheet({ title: ar.confirmDeleteTitle, message: ar.deleteWarning, confirmLabel: ar.delete, danger: true, typeToConfirm: item.name });
-        if (ok) { await store.softDelete('items', item.id); toast(ar.deleted); s.close(); if (onDone) onDone(); }
-      });
-      $('#i-save').addEventListener('click', async () => {
-        const name = $('#i-name').value.trim();
-        if (!name) { $('#i-error').textContent = ar.requiredField; return; }
-        const norm = normalizeArabic(name);
-        const dup = live('items').some((i) => i.division === division && i.nameNormalized === norm && (!item || i.id !== item.id));
-        if (dup) { $('#i-error').textContent = ar.duplicateName; return; }
-        const newAttrs = {};
-        for (const a of cfg.attrs) {
-          const v = $(`#i-attr-${a.key}`).value.trim();
-          newAttrs[a.key] = a.numeric ? (Number(v) || null) : v;
-        }
-        const saved = await store.save('items', {
-          ...(item ? { id: item.id } : {}),
-          division, name, nameNormalized: norm,
-          baseUnit: $('#i-unit').value.trim() || cfg.baseUnit,
-          altUnits: defaultAltUnits(division, newAttrs),
-          defaultSalePrice: parseMoney($('#i-price').value) || 0,
-          defaultCost: parseMoney($('#i-cost').value) || 0,
-          minStock: parseQty($('#i-min').value) || 0,
-          tracksStock: $('#i-tracks').checked,
-          active: $('#i-active').checked,
-          attrs: newAttrs,
-        }, { summary: name });
-        toast(ar.saved); s.close(); if (onDone) onDone(saved);
-      });
-    },
+    title: isEdit ? t('items.editTitle') : t('items.new'),
+    content: body,
+    size: 'full',
+    actions: [
+      { label: t('common.cancel'), onClick: () => {} },
+      {
+        label: t('common.save'),
+        primary: true,
+        closeOnClick: false,
+        onClick: async () => {
+          try {
+            if (isEdit) {
+              await store.update('items', item.id, draft);
+              toast(t('items.updated'), { tone: 'success' });
+            } else {
+              await store.create('items', { ...draft, nameNormalized: normalizeArabic(draft.name) });
+              toast(t('items.created'), { tone: 'success' });
+            }
+            afterSave(ctx, 'items');
+          } catch (error) {
+            const message = error && error.code ? t(error.code) : String(error && error.message ? error.message : error);
+            body.insertBefore(el('p', { class: 'inline-error' }, message), body.firstChild);
+          }
+        },
+      },
+    ],
   });
 }
 
-export function renderItemDetail(root, division, itemId) {
-  const item = store.byId('items', itemId);
-  if (!item || item.deletedAt) { root.innerHTML = emptyState(); return; }
-  const draw = () => {
-    const it = store.byId('items', itemId);
-    const st = store.stock.items.get(itemId) || { qty3: 0, value: 0, avgCost: 0, lots: [] };
-    const movements = store.stock.movements.filter((m) => m.itemId === itemId)
-      .sort((a, b) => (a.date < b.date ? 1 : -1));
-    const cfg = DIVISION_CONFIG[division];
-    root.innerHTML = `
-      <div class="toolbar"><h1 style="margin:0">${esc(it.name)}</h1><span class="spacer"></span>
-        <button class="btn secondary" id="edit-item">${esc(ar.edit)}</button></div>
-      <div class="grid kpis" style="margin-bottom:16px">
-        <div class="card kpi"><div class="label">${esc(ar.stock)} (${esc(it.baseUnit)})</div><div class="value num">${qty(st.qty3)}</div></div>
-        ${can('viewCostProfit', division) ? `
-        <div class="card kpi"><div class="label">${esc(ar.stockValue)}</div><div class="value num">${money(st.value)}</div></div>
-        <div class="card kpi"><div class="label">${esc(ar.avgCost)}</div><div class="value num">${money(Math.round(st.avgCost || 0))}</div></div>` : ''}
-        <div class="card kpi"><div class="label">${esc(ar.defaultSalePrice)}</div><div class="value num">${money(it.defaultSalePrice)}</div></div>
-      </div>
-      ${cfg.attrs.some((a) => it.attrs && it.attrs[a.key]) ? `<div class="card" style="margin-bottom:16px">
-        ${cfg.attrs.filter((a) => it.attrs && it.attrs[a.key]).map((a) => `<div><b>${esc(a.labelAr)}:</b> ${esc(it.attrs[a.key])}</div>`).join('')}
-      </div>` : ''}
-      ${division === 'meds' && st.lots && st.lots.length ? `<h2>${esc(ar.lotNo)} / ${esc(ar.expiry)}</h2>
-        <div class="table-wrap" style="margin-bottom:16px"><table><thead><tr><th>${esc(ar.lotNo)}</th><th>${esc(ar.expiry)}</th><th>${esc(ar.quantity)}</th></tr></thead>
-        <tbody>${st.lots.map((l) => `<tr><td>${esc(l.lotNo || '—')}</td><td>${esc(dateAr(l.expiry))}</td><td class="num">${qty(l.qty3)}</td></tr>`).join('')}</tbody></table></div>` : ''}
-      <h2>${esc(ar.stockCard)}</h2>
-      <div class="table-wrap"><table><thead><tr><th>${esc(ar.date)}</th><th>${esc(ar.movements)}</th><th>${esc(ar.quantity)}</th><th>${esc(ar.unitCost)}</th></tr></thead>
-      <tbody>${movements.length ? movements.map((m) => `<tr><td>${esc(dateAr(m.date))}</td>
-        <td>${esc({ sale: ar.sale, purchase: ar.purchase, saleReturn: ar.saleReturn, purchaseReturn: ar.purchaseReturn }[m.refType] || m.refType)}</td>
-        <td class="num ${m.qty3 < 0 ? 'negative' : 'positive'}">${qty(m.qty3)}</td>
-        <td class="num">${can('viewCostProfit', division) ? money(m.unitCost) : '—'}</td></tr>`).join('')
-        : `<tr><td colspan="4">${esc(ar.emptyHere)}</td></tr>`}</tbody></table></div>`;
-    root.querySelector('#edit-item').addEventListener('click', () => openItemSheet(division, it, draw));
-  };
-  draw();
+export async function renderDetail(ctx) {
+  const { store, route, container, navigate } = ctx;
+  const item = await store.get('items', route.id);
+  if (!item) {
+    container.appendChild(emptyState({ title: t('common.notFound'), hint: t('items.notFoundHint') }));
+    return;
+  }
+  const dataset = await store.loadDataset();
+  const derived = await store.derived();
+  const stock = derived.stock.itemState.get(item.id) || { qty3: 0, valuePiasters: 0, costMilli: 0, provisional: false };
+  const movements = derived.stock.movements
+    .filter((movement) => movement.itemId === item.id)
+    .sort((a, b) => (a.date === b.date ? (a.createdAt < b.createdAt ? 1 : -1) : a.date < b.date ? 1 : -1));
+  const lots = (derived.stock.lots.get(item.id) || []).filter((lot) => lot.qty3 > 0);
+  const canSeeCost = can('viewCostProfit', item.division);
+
+  container.appendChild(pageHeader({
+    title: item.name,
+    subtitle: `${t(`divisions.${item.division}`)} · ${item.baseUnit}`,
+    actions: frag(
+      button({ label: t('common.edit'), tone: 'ghost', onClick: () => openEditor(ctx, { division: item.division, item }) }),
+      button({
+        label: t('common.delete'),
+        tone: 'danger',
+        onClick: async () => {
+          const confirmed = await confirmSheet({
+            title: t('items.deleteTitle'),
+            message: t('items.deleteMessage', { name: item.name }),
+            confirmLabel: t('common.delete'),
+            requireText: true,
+            expected: item.name,
+            expectedLabel: t('parties.typeNameToConfirm'),
+            tone: 'danger',
+          });
+          if (!confirmed) return;
+          await store.remove('items', item.id);
+          toast(t('items.deleted'), { tone: 'success' });
+          navigate('items');
+        },
+      })),
+  }));
+
+  container.appendChild(el('div', { class: 'kpi-grid' },
+    el('div', { class: 'kpi' },
+      el('span', { class: 'kpi__label' }, t('items.onHand')),
+      el('strong', { class: `kpi__value${stock.qty3 < 0 ? ' text-negative' : ''}` }, qty(stock.qty3, item.baseUnit))),
+    canSeeCost
+      ? el('div', { class: 'kpi' },
+        el('span', { class: 'kpi__label' }, t('items.avgCost')),
+        el('strong', { class: 'kpi__value' }, money(costPerBaseUnit(stock))),
+        el('span', { class: 'kpi__hint' }, t('items.perBaseUnit', { unit: item.baseUnit })))
+      : null,
+    canSeeCost
+      ? el('div', { class: 'kpi' },
+        el('span', { class: 'kpi__label' }, t('items.value')),
+        el('strong', { class: 'kpi__value' }, money(stock.valuePiasters)),
+        stock.provisional ? el('span', { class: 'kpi__hint' }, t('items.provisionalCost')) : null)
+      : null));
+
+  if (item.division === 'meds' && lots.length) {
+    container.appendChild(card({
+      title: t('items.lots'),
+      children: dataTable({
+        columns: [
+          { key: 'lotNo', label: t('documents.lotNo') },
+          { key: 'expiry', label: t('documents.expiry') },
+          { key: 'qty3', label: t('items.onHand'), align: 'end' },
+        ],
+        rows: lots,
+        renderCell: (lot, column) => {
+          if (column.key === 'expiry') {
+            const days = Math.floor((new Date(`${lot.expiry}T00:00:00Z`) - new Date(`${today()}T00:00:00Z`)) / 86400000);
+            return el('span', { class: days <= 30 ? 'text-negative' : '' }, `${fmtDate(lot.expiry)} (${digits(days)} ${t('common.days')})`);
+          }
+          if (column.key === 'qty3') return qty(lot.qty3, item.baseUnit);
+          return lot.lotNo || '—';
+        },
+      }),
+    }));
+  }
+
+  container.appendChild(card({
+    title: t('items.stockCard'),
+    children: dataTable({
+      columns: [
+        { key: 'date', label: t('common.date') },
+        { key: 'refNumber', label: t('documents.number') },
+        { key: 'type', label: t('documents.type') },
+        { key: 'qty3', label: t('documents.qty'), align: 'end' },
+        { key: 'qtyAfter3', label: t('items.balanceAfter'), align: 'end' },
+      ],
+      rows: movements,
+      onRowClick: (movement) => navigate('documents', movement.refId),
+      renderCell: (movement, column) => {
+        if (column.key === 'date') return fmtDate(movement.date);
+        if (column.key === 'type') return t(`documents.types.${movement.refType}`);
+        if (column.key === 'qty3') return el('span', { class: movement.qty3 < 0 ? 'text-negative' : 'text-positive' }, qty(movement.qty3, item.baseUnit));
+        if (column.key === 'qtyAfter3') return qty(movement.qtyAfter3, item.baseUnit);
+        return el('span', { class: 'mono' }, movement.refNumber);
+      },
+    }),
+  }));
 }

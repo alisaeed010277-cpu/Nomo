@@ -1,128 +1,336 @@
-// IndexedDB promise wrapper + versioned idempotent migrations.
-// Databases: ptApp (real), ptDemo (demo), ptBackup (snapshots).
-export const SOURCE_STORES = [
-  'parties', 'openingBalances', 'items', 'documents', 'payments', 'accounts',
-  'transfers', 'expenses', 'recurringExpenseTemplates', 'allocationPolicies',
-  'auditLog', 'settings', 'counters',
-];
-export const LOCAL_STORES = ['meta', 'outbox'];
-export const ALL_STORES = [...SOURCE_STORES, ...LOCAL_STORES];
-export const SCHEMA_VERSION = 1;
+// IndexedDB access: schema, promise wrapper, versioned migrations.
+// Every schema change from the first release goes through an ordered, idempotent
+// migration in MIGRATIONS. A snapshot is taken before a migration runs (see backup.js).
 
-// Ordered migrations: each receives (db, tx) during onupgradeneeded and is idempotent.
+export const DB_NAME = 'ptApp';
+export const DEMO_DB_NAME = 'ptDemo';
+export const BACKUP_DB_NAME = 'ptBackup';
+
+// Synced stores are the source of truth and are the only ones in backup files.
+export const SYNCED_STORES = [
+  'parties',
+  'openingBalances',
+  'items',
+  'documents',
+  'payments',
+  'accounts',
+  'transfers',
+  'expenses',
+  'recurringExpenseTemplates',
+  'allocationPolicies',
+  'auditLog',
+  'settings',
+];
+
+// Local-only stores. Derived data is rebuilt on each device and never synced.
+export const LOCAL_STORES = ['meta', 'outbox', 'syncState', 'stockMovements', 'aggregates'];
+
+export const ALL_STORES = [...SYNCED_STORES, ...LOCAL_STORES];
+
+export const SCHEMA_VERSION = 2;
+
+const STORE_DEFS = {
+  parties: { keyPath: 'id', indexes: [['byDivision', 'division'], ['byNormalized', 'nameNormalized']] },
+  openingBalances: { keyPath: 'id', indexes: [['byParty', 'partyId'], ['byDivision', 'division']] },
+  items: { keyPath: 'id', indexes: [['byDivision', 'division'], ['byNormalized', 'nameNormalized']] },
+  documents: {
+    keyPath: 'id',
+    indexes: [
+      ['byDivision', 'division'],
+      ['byParty', 'partyId'],
+      ['byDate', 'date'],
+      ['byNumber', 'number'],
+      ['bySource', 'sourceDocumentId'],
+    ],
+  },
+  payments: { keyPath: 'id', indexes: [['byDivision', 'division'], ['byParty', 'partyId'], ['byDate', 'date']] },
+  accounts: { keyPath: 'id', indexes: [['byDivision', 'division']] },
+  transfers: { keyPath: 'id', indexes: [['byDate', 'date']] },
+  expenses: { keyPath: 'id', indexes: [['byDivision', 'division'], ['byDate', 'date']] },
+  recurringExpenseTemplates: { keyPath: 'id', indexes: [['byScope', 'scope']] },
+  allocationPolicies: { keyPath: 'id', indexes: [['byScope', 'scope']] },
+  auditLog: { keyPath: 'id', indexes: [['byAt', 'at'], ['byEntity', 'entityId']] },
+  settings: { keyPath: 'id', indexes: [] },
+  meta: { keyPath: 'key', indexes: [] },
+  outbox: { keyPath: 'id', indexes: [['byStore', 'store']] },
+  syncState: { keyPath: 'id', indexes: [] },
+  stockMovements: { keyPath: 'id', indexes: [['byItem', 'itemId'], ['byDivision', 'division']] },
+  aggregates: { keyPath: 'id', indexes: [] },
+};
+
+export const STORE_SCHEMA = STORE_DEFS;
+
+/**
+ * Ordered migrations. Each entry upgrades data written by earlier versions.
+ * transform maps store -> (record, ctx) => record|null (null = leave untouched).
+ * Every transform must be idempotent: running it twice changes nothing.
+ */
 export const MIGRATIONS = [
   {
-    version: 1,
-    up(db) {
-      for (const name of ALL_STORES) {
-        if (!db.objectStoreNames.contains(name)) db.createObjectStore(name, { keyPath: 'id' });
-      }
+    version: 2,
+    name: 'add-division-to-openingBalances-and-accounts',
+    transform: {
+      // Resolution 3: openingBalances and accounts carry a division column so the
+      // server can scope a record without a join.
+      openingBalances: (record, ctx) => {
+        if (record.division) return null;
+        const division = ctx.partyDivision(record.partyId) || 'shared';
+        return { ...record, division };
+      },
+      accounts: (record) => {
+        if (record.division) return null;
+        const division = record.scope === 'shared' || !record.scope ? 'shared' : record.scope;
+        return { ...record, division };
+      },
     },
   },
-  // Future schema changes append here; never edit a shipped migration.
 ];
 
-export function openDb(name) {
+/** Applies every migration newer than fromVersion to one record. Pure; used by tests. */
+export function migrateRecord(store, record, fromVersion, ctx) {
+  let current = record;
+  for (const step of MIGRATIONS) {
+    if (step.version <= fromVersion) continue;
+    const fn = step.transform[store];
+    if (!fn) continue;
+    const next = fn(current, ctx);
+    if (next) current = next;
+  }
+  return current;
+}
+
+/** Pure migration over a plain snapshot {store: [records]}. Returns a new snapshot. */
+export function migrateSnapshot(snapshot, fromVersion) {
+  const partyDivision = (partyId) => {
+    const party = (snapshot.parties || []).find((row) => row.id === partyId);
+    return party ? party.division : null;
+  };
+  const ctx = { partyDivision };
+  const out = {};
+  for (const [store, rows] of Object.entries(snapshot)) {
+    out[store] = Array.isArray(rows)
+      ? rows.map((row) => migrateRecord(store, row, fromVersion, ctx))
+      : rows;
+  }
+  return out;
+}
+
+function requestPromise(request) {
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open(name, SCHEMA_VERSION);
-    req.onupgradeneeded = (ev) => {
-      const db = req.result;
-      for (const m of MIGRATIONS) {
-        if (m.version > ev.oldVersion && m.version <= SCHEMA_VERSION) m.up(db, req.transaction);
-      }
-    };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
-    req.onblocked = () => reject(new Error('db-blocked'));
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error || new Error('IndexedDB request failed'));
   });
 }
 
-function txPromise(db, storeNames, mode, fn) {
+function transactionDone(transaction) {
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(storeNames, mode);
-    let result;
-    let fnDone = false;
-    tx.oncomplete = () => { if (fnDone) resolve(result); };
-    tx.onerror = () => reject(tx.error);
-    tx.onabort = () => reject(tx.error || new Error('tx-aborted'));
-    Promise.resolve()
-      .then(() => fn(tx))
-      .then((v) => { result = v; fnDone = true; if (tx._finished) resolve(result); })
-      .catch((e) => { try { tx.abort(); } catch (_) {} reject(e); });
-    tx.addEventListener('complete', () => { tx._finished = true; });
+    transaction.oncomplete = () => resolve();
+    transaction.onerror = () => reject(transaction.error || new Error('IndexedDB transaction failed'));
+    transaction.onabort = () => reject(transaction.error || new Error('IndexedDB transaction aborted'));
   });
 }
-const reqPromise = (req) => new Promise((res, rej) => {
-  req.onsuccess = () => res(req.result);
-  req.onerror = () => rej(req.error);
-});
 
-export class Db {
-  constructor(raw, name) { this.raw = raw; this.name = name; }
-  static async open(name) { return new Db(await openDb(name), name); }
-  getAll(store) {
-    return txPromise(this.raw, [store], 'readonly', (tx) => reqPromise(tx.objectStore(store).getAll()));
+function ensureStores(db, transaction) {
+  for (const [name, def] of Object.entries(STORE_DEFS)) {
+    const store = db.objectStoreNames.contains(name)
+      ? transaction.objectStore(name)
+      : db.createObjectStore(name, { keyPath: def.keyPath });
+    for (const [indexName, keyPath] of def.indexes) {
+      if (!store.indexNames.contains(indexName)) store.createIndex(indexName, keyPath, { unique: false });
+    }
   }
-  get(store, id) {
-    return txPromise(this.raw, [store], 'readonly', (tx) => reqPromise(tx.objectStore(store).get(id)));
-  }
-  // Atomic multi-store write: writes = [{store, record} | {store, deleteId}]
-  async write(writes) {
-    const stores = [...new Set(writes.map((w) => w.store))];
-    await txPromise(this.raw, stores, 'readwrite', (tx) => {
-      for (const w of writes) {
-        const os = tx.objectStore(w.store);
-        if (w.deleteId) os.delete(w.deleteId);
-        else os.put(w.record);
-      }
-    });
-  }
-  async clearStores(stores) {
-    await txPromise(this.raw, stores, 'readwrite', (tx) => {
-      for (const s of stores) tx.objectStore(s).clear();
-    });
-  }
-  close() { this.raw.close(); }
 }
 
-// --- Snapshot database (ptBackup) ---
-export async function openBackupDb() {
-  const raw = await new Promise((resolve, reject) => {
-    const req = indexedDB.open('ptBackup', 1);
-    req.onupgradeneeded = () => {
-      if (!req.result.objectStoreNames.contains('snapshots')) {
-        req.result.createObjectStore('snapshots', { keyPath: 'id' });
+function runDataMigrations(db, transaction, oldVersion) {
+  const steps = MIGRATIONS.filter((step) => step.version > oldVersion);
+  if (steps.length === 0) return;
+  const partiesRequest = transaction.objectStore('parties').getAll();
+  partiesRequest.onsuccess = () => {
+    const parties = partiesRequest.result || [];
+    const byId = new Map(parties.map((party) => [party.id, party.division]));
+    const ctx = { partyDivision: (partyId) => byId.get(partyId) || null };
+    for (const step of steps) {
+      for (const [storeName, fn] of Object.entries(step.transform)) {
+        const request = transaction.objectStore(storeName).getAll();
+        request.onsuccess = () => {
+          const target = transaction.objectStore(storeName);
+          for (const record of request.result || []) {
+            const next = fn(record, ctx);
+            if (next) target.put(next);
+          }
+        };
       }
+    }
+  };
+}
+
+/** Opens (and upgrades) the database. Returns the raw IDBDatabase. */
+export function openDatabase(options = {}) {
+  const factory = options.factory || globalThis.indexedDB;
+  if (!factory) return Promise.reject(new Error('IndexedDB is not available in this browser'));
+  const name = options.name || DB_NAME;
+  const version = options.version || SCHEMA_VERSION;
+  return new Promise((resolve, reject) => {
+    let request;
+    try {
+      request = factory.open(name, version);
+    } catch (error) {
+      reject(error);
+      return;
+    }
+    request.onupgradeneeded = (event) => {
+      const db = request.result;
+      const transaction = request.transaction;
+      ensureStores(db, transaction);
+      runDataMigrations(db, transaction, event.oldVersion || 0);
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error || new Error('Could not open the database'));
+    request.onblocked = () => reject(new Error('Database is blocked by another open tab'));
   });
-  return new Db(raw, 'ptBackup');
 }
-export async function saveSnapshot(kind, payload) {
-  const db = await openBackupDb();
-  const snap = { id: kind + '-' + new Date().toISOString(), kind, at: new Date().toISOString(), payload };
-  await db.write([{ store: 'snapshots', record: snap }]);
-  // prune: keep last 7 daily + last 5 pre-risky
-  const all = (await db.getAll('snapshots')).sort((a, b) => (a.at < b.at ? 1 : -1));
-  const keep = new Set([
-    ...all.filter((s) => s.kind === 'daily').slice(0, 7),
-    ...all.filter((s) => s.kind !== 'daily').slice(0, 5),
-  ].map((s) => s.id));
-  const drop = all.filter((s) => !keep.has(s.id));
-  if (drop.length) await db.write(drop.map((s) => ({ store: 'snapshots', deleteId: s.id })));
-  db.close();
-  return snap.id;
+
+/** Current on-disk version without upgrading; null when the database does not exist yet. */
+export function currentVersion(options = {}) {
+  const factory = options.factory || globalThis.indexedDB;
+  const name = options.name || DB_NAME;
+  if (!factory) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    let request;
+    try {
+      request = factory.open(name);
+    } catch {
+      resolve(null);
+      return;
+    }
+    request.onsuccess = () => {
+      const version = request.result.version;
+      request.result.close();
+      resolve(version || null);
+    };
+    request.onerror = () => resolve(null);
+  });
 }
-export async function latestSnapshot() {
-  const db = await openBackupDb();
-  const all = (await db.getAll('snapshots')).sort((a, b) => (a.at < b.at ? 1 : -1));
-  db.close();
-  return all[0] || null;
-}
-export async function listSnapshots() {
-  const db = await openBackupDb();
-  const all = (await db.getAll('snapshots')).sort((a, b) => (a.at < b.at ? 1 : -1));
-  db.close();
-  return all.map(({ id, kind, at }) => ({ id, kind, at }));
+
+/** Promise wrapper around one database connection. */
+export function createDbAccess(db) {
+  function store(name, mode) {
+    const transaction = db.transaction(name, mode || 'readonly');
+    return { transaction, objectStore: transaction.objectStore(name) };
+  }
+
+  async function getAll(name, mode) {
+    const { transaction, objectStore } = store(name, mode);
+    const rows = await requestPromise(objectStore.getAll());
+    await transactionDone(transaction);
+    return rows || [];
+  }
+
+  async function get(name, key) {
+    const { transaction, objectStore } = store(name);
+    const row = await requestPromise(objectStore.get(key));
+    await transactionDone(transaction);
+    return row || null;
+  }
+
+  async function getAllByIndex(name, indexName, value) {
+    const { transaction, objectStore } = store(name);
+    const rows = await requestPromise(objectStore.index(indexName).getAll(value));
+    await transactionDone(transaction);
+    return rows || [];
+  }
+
+  async function put(name, record) {
+    const { transaction, objectStore } = store(name, 'readwrite');
+    await requestPromise(objectStore.put(record));
+    await transactionDone(transaction);
+    return record;
+  }
+
+  async function putMany(name, records) {
+    if (!records.length) return 0;
+    const { transaction, objectStore } = store(name, 'readwrite');
+    for (const record of records) objectStore.put(record);
+    await transactionDone(transaction);
+    return records.length;
+  }
+
+  async function remove(name, key) {
+    const { transaction, objectStore } = store(name, 'readwrite');
+    await requestPromise(objectStore.delete(key));
+    await transactionDone(transaction);
+  }
+
+  async function clear(name) {
+    const { transaction, objectStore } = store(name, 'readwrite');
+    await requestPromise(objectStore.clear());
+    await transactionDone(transaction);
+  }
+
+  async function count(name) {
+    const { transaction, objectStore } = store(name);
+    const value = await requestPromise(objectStore.count());
+    await transactionDone(transaction);
+    return value || 0;
+  }
+
+  /**
+   * Runs fn inside one readwrite transaction over the given stores.
+   * fn receives a helper with promise-based operations bound to that transaction.
+   */
+  async function tx(storeNames, mode, fn) {
+    const names = Array.from(new Set(storeNames));
+    const transaction = db.transaction(names, mode || 'readwrite');
+    const helper = {
+      transaction,
+      store(name) {
+        return transaction.objectStore(name);
+      },
+      get(name, key) {
+        return requestPromise(transaction.objectStore(name).get(key));
+      },
+      getAll(name) {
+        return requestPromise(transaction.objectStore(name).getAll());
+      },
+      put(name, record) {
+        return requestPromise(transaction.objectStore(name).put(record));
+      },
+      remove(name, key) {
+        return requestPromise(transaction.objectStore(name).delete(key));
+      },
+      clear(name) {
+        return requestPromise(transaction.objectStore(name).clear());
+      },
+      count(name) {
+        return requestPromise(transaction.objectStore(name).count());
+      },
+    };
+    const done = transactionDone(transaction);
+    const result = await fn(helper);
+    await done;
+    return result;
+  }
+
+  async function readSnapshot(storeNames) {
+    const snapshot = {};
+    for (const name of storeNames) snapshot[name] = await getAll(name);
+    return snapshot;
+  }
+
+  return {
+    db,
+    getAll,
+    get,
+    getAllByIndex,
+    put,
+    putMany,
+    remove,
+    clear,
+    count,
+    tx,
+    readSnapshot,
+    close() {
+      db.close();
+    },
+  };
 }

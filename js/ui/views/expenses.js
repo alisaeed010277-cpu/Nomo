@@ -1,280 +1,471 @@
-import { store, todayStr } from '../../store.js';
-import { ar } from '../../i18n/ar.js';
-import { esc, money, dateAr } from '../format.js';
-import { emptyState, divisionName } from '../components.js';
-import { openSheet, confirmSheet } from '../sheet.js';
+// Expenses: direct and shared, recurring templates, and the shared-expense allocation policy.
+
+import { DIVISION_IDS, SHARED } from '../../config/divisions.js';
+import { allocateSharedExpenses, ALLOCATION_METHODS, isPolicyValid, policyForCategory, resolvePolicy } from '../../domain/allocation.js';
+import { netSalesByMonth, computeProfit } from '../../domain/profit.js';
+import { t } from '../../i18n/ar.js';
+import { money, date as fmtDate, today, digits, monthLabel, startOfMonth, endOfMonth } from '../format.js';
+import {
+  el, frag, clear, pageHeader, card, button, field, textInput, numberInput, textArea,
+  searchSelect, emptyState, dataTable, segmented, sectionTitle, chip, checkbox, afterSave,
+  dateInput, monthInput,
+} from '../components.js';
+import { openSheet, closeTopSheet, confirmSheet } from '../sheet.js';
 import { toast } from '../toast.js';
-import { parseMoney, formatMoney } from '../../domain/money.js';
-import { normalizeDigits } from '../../domain/money.js';
-import { DIVISION_IDS } from '../../config/divisions.js';
 
-const live = (s) => store.live(s);
+export async function render(ctx) {
+  const { store, route, container } = ctx;
+  const division = route.division;
+  const dataset = await store.loadDataset();
+  const settings = await store.settings();
+  const state = { tab: 'list' };
+  // shared expenses and the allocation policy belong to المجمّع, not to a division
+  const isConsolidated = ctx.route && ctx.route.division === 'consolidated';
 
-export function renderExpenses(root, division) {
-  const draw = () => {
-    const expenses = live('expenses')
-      .filter((e) => division === 'all' ? true : (e.scope === division || e.scope === 'shared'))
-      .sort((a, b) => (a.date < b.date ? 1 : -1)).slice(0, 200);
-    const templates = live('recurringExpenseTemplates').filter((t) => t.active);
-    root.innerHTML = `
-      <div class="toolbar"><h1 style="margin:0">${esc(ar.expenses)}</h1><span class="spacer"></span>
-        <button class="btn" id="new-expense">${esc(ar.add)} ${esc(ar.expenses)}</button>
-        <button class="btn secondary" id="post-recurring">${esc(ar.postRecurring)}</button>
-        <button class="btn secondary" id="templates">${esc(ar.recurringTemplates)}</button>
-        ${division === 'all' ? `<button class="btn secondary" id="allocation">${esc(ar.allocation)}</button>` : ''}
-      </div>
-      ${expenses.length ? `<div class="table-wrap"><table><thead><tr>
-        <th>${esc(ar.date)}</th><th>${esc(ar.category)}</th><th>${esc(ar.scope)}</th><th>${esc(ar.amount)}</th><th></th></tr></thead>
-        <tbody>${expenses.map((e) => `<tr><td>${esc(dateAr(e.date))}</td><td>${esc(e.category)}</td>
-          <td>${e.scope === 'shared' ? `<span class="chip">${esc(ar.shared)}</span>` : esc(divisionName(e.scope))}</td>
-          <td class="num">${money(e.amount)}</td>
-          <td><button class="btn ghost" data-edit-exp="${e.id}">${esc(ar.edit)}</button>
-          <button class="btn ghost" data-del-exp="${e.id}">${esc(ar.delete)}</button></td></tr>`).join('')}
-        </tbody></table></div>` : emptyState()}
-      ${templates.length ? `<p class="muted small">${esc(ar.recurringTemplates)}: ${templates.length}</p>` : ''}`;
-    root.querySelector('#new-expense').addEventListener('click', () => openExpenseSheet(division, null, draw));
-    root.querySelector('#post-recurring').addEventListener('click', () => openPostRecurringSheet(draw));
-    root.querySelector('#templates').addEventListener('click', () => openTemplatesSheet(division, draw));
-    const alloc = root.querySelector('#allocation');
-    if (alloc) alloc.addEventListener('click', () => openAllocationSheet(draw));
-    root.querySelectorAll('[data-edit-exp]').forEach((b) => b.addEventListener('click', () => {
-      openExpenseSheet(division, store.byId('expenses', b.dataset.editExp), draw);
+  const tabsNode = el('div');
+  const bodyNode = el('div', { class: 'stack' });
+
+  const tabs = [
+    { value: 'list', label: t('expenses.tabList') },
+    { value: 'recurring', label: t('expenses.tabRecurring') },
+  ];
+  if (isConsolidated) tabs.push({ value: 'allocation', label: t('expenses.tabAllocation') });
+
+  function renderTabs() {
+    clear(tabsNode);
+    tabsNode.appendChild(segmented({ options: tabs, value: state.tab, onChange: (value) => { state.tab = value; renderTabs(); renderBody(); } }));
+  }
+
+  function renderBody() {
+    clear(bodyNode);
+    if (state.tab === 'list') renderList();
+    else if (state.tab === 'recurring') renderRecurring();
+    else renderAllocation();
+  }
+
+  function visibleExpenses() {
+    return dataset.expenses
+      // a division screen shows that division's direct expenses only; shared ones live in المجمّع
+      .filter((expense) => (division === 'consolidated' ? true : expense.scope === division))
+      .sort((a, b) => (a.date < b.date ? 1 : -1));
+  }
+
+  function renderList() {
+    const expenses = visibleExpenses();
+    bodyNode.appendChild(dataTable({
+      columns: [
+        { key: 'date', label: t('common.date') },
+        { key: 'category', label: t('reports.columns.category') },
+        { key: 'scope', label: t('reports.columns.scope') },
+        { key: 'amount', label: t('common.total'), align: 'end' },
+        { key: 'note', label: t('common.notes') },
+      ],
+      rows: expenses,
+      empty: emptyState({
+        title: t('expenses.emptyTitle'),
+        hint: t('expenses.emptyHint'),
+        actionLabel: t('expenses.new'),
+        onAction: () => openExpenseSheet(ctx, { division: division === 'consolidated' ? 'chicks' : division, settings }),
+      }),
+      renderCell: (expense, column) => {
+        if (column.key === 'date') return fmtDate(expense.date);
+        if (column.key === 'scope') return expense.scope === 'shared' ? chip(t('common.shared'), 'info') : t(`divisions.${expense.scope}`);
+        if (column.key === 'amount') return money(expense.amount);
+        if (column.key === 'note') return expense.note || '—';
+        return expense.category;
+      },
     }));
-    root.querySelectorAll('[data-del-exp]').forEach((b) => b.addEventListener('click', async () => {
-      const e = store.byId('expenses', b.dataset.delExp);
-      const ok = await confirmSheet({ title: ar.confirmDeleteTitle, message: ar.deleteWarning, confirmLabel: ar.delete, danger: true });
-      if (ok) { await store.softDelete('expenses', e.id, e.category); toast(ar.deleted); draw(); }
+    const total = expenses.reduce((sum, expense) => sum + Math.trunc(expense.amount || 0), 0);
+    bodyNode.appendChild(el('p', { class: 'muted' }, t('expenses.totalLine', { total: money(total), count: digits(expenses.length) })));
+  }
+
+  function renderRecurring() {
+    const templates = dataset.recurringExpenseTemplates.slice().sort((a, b) => a.dayOfMonth - b.dayOfMonth);
+    bodyNode.appendChild(card({
+      title: t('expenses.recurringTitle'),
+      subtitle: t('expenses.recurringHint'),
+      actions: frag(
+        button({ label: t('expenses.newTemplate'), tone: 'ghost', onClick: () => openTemplateSheet(ctx, { division, settings }) }),
+        button({ label: t('expenses.postMonth'), onClick: () => openPostMonthSheet(ctx, { templates, settings }) })),
+      children: templates.length
+        ? dataTable({
+          columns: [
+            { key: 'category', label: t('reports.columns.category') },
+            { key: 'scope', label: t('reports.columns.scope') },
+            { key: 'dayOfMonth', label: t('expenses.dayOfMonth'), align: 'end' },
+            { key: 'amount', label: t('common.total'), align: 'end' },
+          ],
+          rows: templates,
+          renderCell: (template, column) => {
+            if (column.key === 'scope') return template.scope === 'shared' ? t('common.shared') : t(`divisions.${template.scope}`);
+            if (column.key === 'dayOfMonth') return digits(template.dayOfMonth);
+            if (column.key === 'amount') return money(template.amount);
+            return template.category;
+          },
+        })
+        : emptyState({ title: t('expenses.noTemplates'), hint: t('expenses.noTemplatesHint') }),
     }));
-  };
-  draw();
-}
+  }
 
-function scopeOptions(current, division) {
-  const opts = [{ v: 'shared', label: ar.shared }, ...DIVISION_IDS.map((d) => ({ v: d, label: divisionName(d) }))];
-  return opts.map((o) => `<option value="${o.v}" ${current === o.v ? 'selected' : ''}>${esc(o.label)}</option>`).join('');
-}
-function categoryOptions(scope) {
-  const cats = scope === 'shared' ? store.settings.sharedCategories : store.settings.directCategories;
-  return cats.map((c) => `<option value="${esc(c)}">${esc(c)}</option>`).join('');
-}
+  function renderAllocation() {
+    const policies = dataset.allocationPolicies;
+    const month = today().slice(0, 7);
+    const monthExpenses = dataset.expenses.filter((expense) => expense.scope === 'shared' && expense.date.slice(0, 7) === month);
+    const allocation = allocateSharedExpenses({
+      expenses: monthExpenses,
+      policies,
+      salesByDivisionByMonth: netSalesByMonth(dataset.documents, { from: startOfMonth(today()), to: endOfMonth(today()) }),
+    });
+    const defaultPolicy = resolvePolicy(policies, 'default', month);
 
-export function openExpenseSheet(division, expense, onDone) {
-  const accounts = live('accounts').filter((a) => a.active);
-  const initialScope = expense ? expense.scope : (division === 'all' ? 'shared' : division);
-  openSheet({
-    title: expense ? ar.edit : ar.expenses,
-    bodyHtml: `
-      <div class="form-grid">
-        <div class="field"><label>${esc(ar.scope)}</label><select id="e-scope">${scopeOptions(initialScope, division)}</select></div>
-        <div class="field"><label>${esc(ar.category)}</label><select id="e-category"></select></div>
-        <div class="field"><label>${esc(ar.amount)} (${esc(ar.egp)}) *</label>
-          <input id="e-amount" inputmode="decimal" value="${expense ? esc(formatMoney(expense.amount)) : ''}"></div>
-        <div class="field"><label>${esc(ar.date)}</label>
-          <input id="e-date" type="date" value="${esc(expense ? expense.date : todayStr())}"></div>
-        <div class="field"><label>${esc(ar.account)}</label>
-          <select id="e-account">${accounts.map((a) => `<option value="${a.id}" ${expense && expense.accountId === a.id ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></div>
-      </div>
-      <div class="field"><label>${esc(ar.notes)}</label><input id="e-note" value="${esc(expense ? expense.note || '' : '')}"></div>
-      <div class="field error" id="e-error"></div>
-      <div class="sheet-actions"><button class="btn" id="e-save">${esc(ar.save)}</button>
-      <button class="btn secondary" id="e-cancel">${esc(ar.cancel)}</button></div>`,
-    onMount(s) {
-      const $ = (id) => s.body.querySelector(id);
-      const fillCats = () => {
-        $('#e-category').innerHTML = categoryOptions($('#e-scope').value);
-        if (expense) $('#e-category').value = expense.category;
+    bodyNode.appendChild(card({
+      title: t('allocation.defaultPolicy'),
+      subtitle: defaultPolicy
+        ? `${t(`allocation.methods.${defaultPolicy.method}`)} · ${t('allocation.from')} ${monthLabel(defaultPolicy.effectiveFrom)}`
+        : t('allocation.noPolicy'),
+      actions: button({ label: t('allocation.edit'), tone: 'ghost', onClick: () => openPolicySheet(ctx, { policies, scope: 'default', categories: settings.private.categories }) }),
+      children: el('p', { class: 'muted' }, t('allocation.defaultPolicyHint')),
+    }));
+
+    const sharedCategories = settings.private.categories.shared;
+    const categoryRows = sharedCategories.map((category) => {
+      const policy = policyForCategory(policies, category, month);
+      const own = policies.find((row) => row.scope === category);
+      return {
+        category,
+        policy,
+        own: Boolean(own),
+        method: policy ? t(`allocation.methods.${policy.method}`) : t('allocation.notSet'),
       };
-      fillCats();
-      $('#e-scope').addEventListener('change', fillCats);
-      $('#e-cancel').addEventListener('click', () => s.close());
-      $('#e-save').addEventListener('click', async () => {
-        const amount = parseMoney($('#e-amount').value) || 0;
-        if (amount <= 0) { $('#e-error').textContent = ar.requiredField; return; }
-        const date = $('#e-date').value || todayStr();
-        if (store.isMonthClosed(date)) { $('#e-error').textContent = ar.periodLocked; return; }
-        await store.save('expenses', {
-          ...(expense ? { id: expense.id } : {}),
-          scope: $('#e-scope').value, category: $('#e-category').value,
-          amount, date, accountId: $('#e-account').value,
-          note: $('#e-note').value.trim(),
-          recurringTemplateId: expense ? expense.recurringTemplateId || null : null,
-        }, { summary: $('#e-category').value });
-        toast(ar.saved); s.close(); if (onDone) onDone();
-      });
-    },
-  });
-}
-
-function openTemplatesSheet(division, onDone) {
-  const draw = (s) => {
-    const templates = live('recurringExpenseTemplates');
-    s.body.innerHTML = `
-      ${templates.length ? templates.map((t) => `<div class="list-row" style="margin-bottom:8px">
-        <span class="grow"><span class="title">${esc(t.category)}</span>
-        <div class="muted small">${t.scope === 'shared' ? esc(ar.shared) : esc(divisionName(t.scope))} • ${esc(ar.dayOfMonth)} ${t.dayOfMonth}</div></span>
-        <b class="num">${money(t.amount)}</b>
-        <button class="btn ghost" data-del-tpl="${t.id}">${esc(ar.delete)}</button></div>`).join('') : emptyState()}
-      <button class="btn" id="add-tpl">+ ${esc(ar.add)}</button>
-      <div class="sheet-actions"><button class="btn secondary" id="tpl-close">${esc(ar.close)}</button></div>`;
-    s.body.querySelector('#tpl-close').addEventListener('click', () => { s.close(); if (onDone) onDone(); });
-    s.body.querySelector('#add-tpl').addEventListener('click', () => openTemplateForm(division, () => draw(s)));
-    s.body.querySelectorAll('[data-del-tpl]').forEach((b) => b.addEventListener('click', async () => {
-      await store.softDelete('recurringExpenseTemplates', b.dataset.delTpl);
-      draw(s);
-    }));
-  };
-  openSheet({ title: ar.recurringTemplates, bodyHtml: '', onMount: draw });
-}
-
-function openTemplateForm(division, onDone) {
-  const accounts = live('accounts').filter((a) => a.active);
-  openSheet({
-    title: ar.recurringTemplates,
-    bodyHtml: `
-      <div class="form-grid">
-        <div class="field"><label>${esc(ar.scope)}</label><select id="tp-scope">${scopeOptions(division === 'all' ? 'shared' : division, division)}</select></div>
-        <div class="field"><label>${esc(ar.category)}</label><select id="tp-category"></select></div>
-        <div class="field"><label>${esc(ar.amount)} (${esc(ar.egp)})</label><input id="tp-amount" inputmode="decimal"></div>
-        <div class="field"><label>${esc(ar.dayOfMonth)}</label><input id="tp-day" inputmode="numeric" value="1"></div>
-        <div class="field"><label>${esc(ar.account)}</label>
-          <select id="tp-account">${accounts.map((a) => `<option value="${a.id}">${esc(a.name)}</option>`).join('')}</select></div>
-      </div>
-      <div class="sheet-actions"><button class="btn" id="tp-save">${esc(ar.save)}</button>
-      <button class="btn secondary" id="tp-cancel">${esc(ar.cancel)}</button></div>`,
-    onMount(s) {
-      const $ = (id) => s.body.querySelector(id);
-      const fill = () => { $('#tp-category').innerHTML = categoryOptions($('#tp-scope').value); };
-      fill();
-      $('#tp-scope').addEventListener('change', fill);
-      $('#tp-cancel').addEventListener('click', () => s.close());
-      $('#tp-save').addEventListener('click', async () => {
-        const amount = parseMoney($('#tp-amount').value) || 0;
-        if (amount <= 0) return;
-        await store.save('recurringExpenseTemplates', {
-          scope: $('#tp-scope').value, category: $('#tp-category').value, amount,
-          dayOfMonth: Math.min(28, Math.max(1, parseInt(normalizeDigits($('#tp-day').value), 10) || 1)),
-          accountId: $('#tp-account').value, active: true,
-        }, { summary: $('#tp-category').value });
-        toast(ar.saved); s.close(); if (onDone) onDone();
-      });
-    },
-  });
-}
-
-function openPostRecurringSheet(onDone) {
-  const month = todayStr().slice(0, 7);
-  const templates = live('recurringExpenseTemplates').filter((t) => t.active);
-  const alreadyPosted = new Set(live('expenses')
-    .filter((e) => e.recurringTemplateId && e.date.startsWith(month))
-    .map((e) => e.recurringTemplateId));
-  openSheet({
-    title: ar.postRecurring,
-    bodyHtml: `
-      ${templates.length ? templates.map((t) => `
-        <div class="line-editor" data-tpl="${t.id}">
-          <label style="display:flex;gap:8px;align-items:center">
-            <input type="checkbox" data-use ${alreadyPosted.has(t.id) ? '' : 'checked'}>
-            <b style="flex:1">${esc(t.category)}</b>
-            <span class="muted small">${t.scope === 'shared' ? esc(ar.shared) : esc(divisionName(t.scope))}</span>
-          </label>
-          <div class="field" style="margin-top:8px"><label>${esc(ar.amount)} (${esc(ar.egp)})</label>
-            <input data-amount inputmode="decimal" value="${esc(formatMoney(t.amount))}"></div>
-        </div>`).join('') : emptyState()}
-      <div class="sheet-actions">
-        <button class="btn" id="pr-save">${esc(ar.save)}</button>
-        <button class="btn secondary" id="pr-cancel">${esc(ar.cancel)}</button>
-      </div>`,
-    onMount(s) {
-      s.body.querySelector('#pr-cancel').addEventListener('click', () => s.close());
-      s.body.querySelector('#pr-save').addEventListener('click', async () => {
-        for (const el of s.body.querySelectorAll('[data-tpl]')) {
-          if (!el.querySelector('[data-use]').checked) continue;
-          const t = store.byId('recurringExpenseTemplates', el.dataset.tpl);
-          const amount = parseMoney(el.querySelector('[data-amount]').value) || 0;
-          if (amount <= 0) continue;
-          const day = String(Math.min(28, t.dayOfMonth || 1)).padStart(2, '0');
-          await store.save('expenses', {
-            scope: t.scope, category: t.category, amount,
-            date: `${month}-${day}`, accountId: t.accountId, note: '',
-            recurringTemplateId: t.id,
-          }, { summary: t.category });
-        }
-        toast(ar.saved); s.close(); if (onDone) onDone();
-      });
-    },
-  });
-}
-
-export function openAllocationSheet(onDone) {
-  const policies = live('allocationPolicies')
-    .sort((a, b) => (a.effectiveFrom < b.effectiveFrom ? 1 : -1));
-  openSheet({
-    title: ar.allocation,
-    bodyHtml: `
-      <p class="muted">${esc(ar.allocationNotSetHint)}</p>
-      ${policies.length ? `<div class="table-wrap" style="margin-bottom:14px"><table>
-        <thead><tr><th>${esc(ar.scope)}</th><th>${esc(ar.allocationMethod)}</th><th>${esc(ar.effectiveFrom)}</th><th></th></tr></thead>
-        <tbody>${policies.map((p) => `<tr><td>${esc(p.scope === 'default' ? ar.allDivisions : p.scope)}</td>
-          <td>${esc({ fixedPercent: ar.methodFixed, salesShare: ar.methodSales, equal: ar.methodEqual, none: ar.methodNone }[p.method] || p.method)}
-          ${p.method === 'fixedPercent' && p.basisPoints ? `<span class="num muted">(${DIVISION_IDS.map((d) => (p.basisPoints[d] || 0) / 100 + '%').join(' / ')})</span>` : ''}</td>
-          <td class="num">${esc(p.effectiveFrom)}</td>
-          <td><button class="btn ghost" data-del-pol="${p.id}">${esc(ar.delete)}</button></td></tr>`).join('')}
-        </tbody></table></div>` : ''}
-      <div class="form-grid">
-        <div class="field"><label>${esc(ar.scope)}</label>
-          <select id="al-scope"><option value="default">${esc(ar.allDivisions)}</option>
-          ${store.settings.sharedCategories.map((c) => `<option value="${esc(c)}">${esc(c)}</option>`).join('')}</select></div>
-        <div class="field"><label>${esc(ar.allocationMethod)}</label>
-          <select id="al-method">
-            <option value="salesShare">${esc(ar.methodSales)}</option>
-            <option value="fixedPercent">${esc(ar.methodFixed)}</option>
-            <option value="equal">${esc(ar.methodEqual)}</option>
-            <option value="none">${esc(ar.methodNone)}</option>
-          </select></div>
-        <div class="field"><label>${esc(ar.effectiveFrom)}</label>
-          <input id="al-from" type="month" value="${esc(todayStr().slice(0, 7))}"></div>
-      </div>
-      <div id="al-percents" style="display:none">
-        <div class="form-grid">
-          ${DIVISION_IDS.map((d) => `<div class="field"><label>${esc(divisionName(d))} %</label>
-            <input id="al-p-${d}" inputmode="decimal" placeholder="0"></div>`).join('')}
-        </div>
-        <div class="field error" id="al-error"></div>
-      </div>
-      <div class="sheet-actions">
-        <button class="btn" id="al-save">${esc(ar.save)}</button>
-        <button class="btn secondary" id="al-cancel">${esc(ar.cancel)}</button>
-      </div>`,
-    onMount(s) {
-      const $ = (id) => s.body.querySelector(id);
-      const togglePercents = () => {
-        $('#al-percents').style.display = $('#al-method').value === 'fixedPercent' ? 'block' : 'none';
-      };
-      $('#al-method').addEventListener('change', togglePercents);
-      togglePercents();
-      s.body.querySelectorAll('[data-del-pol]').forEach((b) => b.addEventListener('click', async () => {
-        await store.softDelete('allocationPolicies', b.dataset.delPol);
-        toast(ar.deleted); s.close(); if (onDone) onDone();
-      }));
-      $('#al-cancel').addEventListener('click', () => s.close());
-      $('#al-save').addEventListener('click', async () => {
-        const method = $('#al-method').value;
-        let basisPoints = null;
-        if (method === 'fixedPercent') {
-          basisPoints = {};
-          let sum = 0;
-          for (const d of DIVISION_IDS) {
-            const v = Math.round((parseFloat(normalizeDigits($(`#al-p-${d}`).value)) || 0) * 100);
-            basisPoints[d] = v; sum += v;
+    });
+    bodyNode.appendChild(card({
+      title: t('allocation.categoryOverrides'),
+      subtitle: t('allocation.categoryOverridesHint'),
+      children: dataTable({
+        columns: [
+          { key: 'category', label: t('reports.columns.category') },
+          { key: 'method', label: t('allocation.method') },
+          { key: 'action', label: '' },
+        ],
+        rows: categoryRows,
+        renderCell: (row, column) => {
+          if (column.key === 'method') return row.own ? chip(row.method, 'info') : el('span', { class: 'muted' }, `${row.method} (${t('allocation.inherited')})`);
+          if (column.key === 'action') {
+            return button({
+              label: t('allocation.edit'),
+              tone: 'ghost',
+              size: 'sm',
+              onClick: () => openPolicySheet(ctx, { policies, scope: row.category, categories: settings.private.categories }),
+            });
           }
-          if (sum !== 10000) { $('#al-error').textContent = ar.percentSumError; return; }
-        }
-        await store.save('allocationPolicies', {
-          scope: $('#al-scope').value, method, basisPoints,
-          effectiveFrom: $('#al-from').value || todayStr().slice(0, 7),
-        }, { summary: ar.allocation });
-        toast(ar.saved); s.close(); if (onDone) onDone();
-      });
-    },
+          return row.category;
+        },
+      }),
+    }));
+
+    bodyNode.appendChild(card({
+      title: t('allocation.preview', { month: monthLabel(month) }),
+      children: frag(
+        !allocation.policyConfigured
+          ? el('p', { class: 'banner banner--warning' }, t('allocation.notConfiguredBanner'))
+          : null,
+        dataTable({
+          columns: [
+            { key: 'category', label: t('reports.columns.category') },
+            { key: 'total', label: t('common.total'), align: 'end' },
+            { key: 'chicks', label: t('divisions.chicks'), align: 'end' },
+            { key: 'feed', label: t('divisions.feed'), align: 'end' },
+            { key: 'meds', label: t('divisions.meds'), align: 'end' },
+          ],
+          rows: allocation.byCategory,
+          renderCell: (row, column) => {
+            if (column.key === 'category') return `${row.category}${row.allocated ? '' : ` · ${t('allocation.notAllocated')}`}`;
+            if (column.key === 'total') return money(row.total);
+            if (row.shares) return money(row.shares[column.key]);
+            return '—';
+          },
+        }),
+        el('div', { class: 'totals-summary' },
+          el('div', { class: 'summary-row' }, el('span', {}, t('allocation.sharedTotal')), el('strong', {}, money(allocation.sharedTotal))),
+          el('div', { class: 'summary-row' }, el('span', {}, t('allocation.allocatedTotal')), el('strong', {}, money(allocation.allocatedTotal))),
+          el('div', { class: 'summary-row summary-row--strong' }, el('span', {}, t('allocation.unallocated')), el('strong', {}, money(allocation.unallocated))))),
+    }));
+  }
+
+  container.appendChild(pageHeader({
+    title: t('nav.expenses'),
+    subtitle: t('expenses.subtitle'),
+    actions: button({ label: t('expenses.new'), onClick: () => openExpenseSheet(ctx, { division: division === 'consolidated' ? 'chicks' : division, settings }) }),
+  }));
+  container.appendChild(tabsNode);
+  container.appendChild(bodyNode);
+  renderTabs();
+  renderBody();
+
+  if (route.id === 'new') openExpenseSheet(ctx, { division: division === 'consolidated' ? 'chicks' : division, settings });
+}
+
+export async function openExpenseSheet(ctx, { division, settings }) {
+  const { store } = ctx;
+  const dataset = await store.loadDataset();
+  const draft = {
+    scope: division,
+    category: '',
+    amount: null,
+    date: today(),
+    accountId: null,
+    note: '',
+    recurringTemplateId: null,
+  };
+  const body = el('div', { class: 'stack' });
+  const categoryNode = el('div');
+  const renderCategory = () => {
+    clear(categoryNode);
+    const list = draft.scope === 'shared' ? settings.private.categories.shared : settings.private.categories.direct[draft.scope] || [];
+    draft.category = list[0] || '';
+    categoryNode.appendChild(searchSelect({
+      items: list.map((category) => ({ value: category, label: category })),
+      value: draft.category,
+      placeholder: t('expenses.chooseCategory'),
+      onSelect: (value) => { draft.category = value; },
+    }).node);
+  };
+  // the scope is fixed inside a division: shared costs are entered in المجمّع only
+  if (division === 'consolidated') {
+    body.appendChild(field({ label: t('expenses.scope'), control: segmented({
+      options: [{ value: 'shared', label: t('common.shared') }, ...DIVISION_IDS.map((id) => ({ value: id, label: t(`divisions.${id}`) }))],
+      value: draft.scope,
+      onChange: (value) => {
+        draft.scope = value;
+        renderCategory();
+      },
+    }) }));
+  }
+  body.appendChild(field({ label: t('reports.columns.category'), control: categoryNode }));
+  body.appendChild(el('div', { class: 'grid-2' },
+    field({ label: t('common.amount'), control: numberInput({ value: draft.amount, scale: 2, onChange: (value) => { draft.amount = value || 0; } }) }),
+    field({ label: t('common.date'), control: dateInput({ value: draft.date, onChange: (value) => { draft.date = value || ''; } }) })));
+  body.appendChild(field({
+    label: t('accounts.name'),
+    control: searchSelect({
+      items: dataset.accounts.map((account) => ({ value: account.id, label: account.name, sub: account.kind === 'cash' ? t('accounts.cash') : t('accounts.bank') })),
+      value: null,
+      placeholder: t('documents.chooseAccount'),
+      onSelect: (value) => { draft.accountId = value; },
+    }).node,
+  }));
+  body.appendChild(field({ label: t('common.notes'), control: textArea({ value: draft.note, onInput: (value) => { draft.note = value; } }) }));
+  renderCategory();
+
+  openSheet({
+    title: t('expenses.new'),
+    content: body,
+    actions: [
+      { label: t('common.cancel'), onClick: () => {} },
+      {
+        label: t('common.save'),
+        primary: true,
+        closeOnClick: false,
+        onClick: async () => {
+          try {
+            await store.create('expenses', draft);
+            toast(t('expenses.created'), { tone: 'success' });
+            afterSave(ctx, 'expenses');
+          } catch (error) {
+            const message = error && error.code ? t(error.code) : String(error && error.message ? error.message : error);
+            body.insertBefore(el('p', { class: 'inline-error' }, message), body.firstChild);
+          }
+        },
+      },
+    ],
+  });
+}
+
+function openTemplateSheet(ctx, { division, settings }) {
+  const { store } = ctx;
+  const draft = { scope: division === 'consolidated' ? 'shared' : division, category: '', amount: 0, dayOfMonth: 1, accountId: null, active: true };
+  const body = el('div', { class: 'stack' });
+  body.appendChild(field({ label: t('expenses.scope'), control: segmented({
+    options: [{ value: 'shared', label: t('common.shared') }, ...DIVISION_IDS.map((id) => ({ value: id, label: t(`divisions.${id}`) }))],
+    value: draft.scope,
+    onChange: (value) => { draft.scope = value; },
+  }) }));
+  const categories = draft.scope === 'shared' ? settings.private.categories.shared : settings.private.categories.direct[draft.scope] || [];
+  draft.category = categories[0] || '';
+  body.appendChild(field({
+    label: t('reports.columns.category'),
+    control: searchSelect({
+      items: categories.map((category) => ({ value: category, label: category })),
+      value: draft.category,
+      onSelect: (value) => { draft.category = value; },
+    }).node,
+  }));
+  body.appendChild(el('div', { class: 'grid-2' },
+    field({ label: t('common.amount'), control: numberInput({ value: draft.amount, scale: 2, onChange: (value) => { draft.amount = value || 0; } }) }),
+    field({ label: t('expenses.dayOfMonth'), control: numberInput({ value: draft.dayOfMonth, scale: 0, onChange: (value) => { draft.dayOfMonth = value || 1; } }) })));
+  openSheet({
+    title: t('expenses.newTemplate'),
+    content: body,
+    actions: [
+      { label: t('common.cancel'), onClick: () => {} },
+      {
+        label: t('common.save'),
+        primary: true,
+        closeOnClick: false,
+        onClick: async () => {
+          try {
+            await store.create('recurringExpenseTemplates', draft);
+            toast(t('expenses.templateSaved'), { tone: 'success' });
+            closeTopSheet();
+            ctx.rerender();
+          } catch (error) {
+            const message = error && error.code ? t(error.code) : String(error && error.message ? error.message : error);
+            body.insertBefore(el('p', { class: 'inline-error' }, message), body.firstChild);
+          }
+        },
+      },
+    ],
+  });
+}
+
+/** Month posting: lists the templates due this month, lets the user untick or edit, then creates expenses. */
+async function openPostMonthSheet(ctx, { templates, settings }) {
+  const { store } = ctx;
+  const month = today().slice(0, 7);
+  const dataset = await store.loadDataset();
+  const alreadyPosted = new Set(
+    dataset.expenses
+      .filter((expense) => expense.recurringTemplateId && expense.date.slice(0, 7) === month)
+      .map((expense) => expense.recurringTemplateId),
+  );
+  const due = templates.filter((template) => template.active !== false && !alreadyPosted.has(template.id));
+  const body = el('div', { class: 'stack' });
+  if (due.length === 0) {
+    body.appendChild(el('p', { class: 'muted' }, t('expenses.nothingDue')));
+  }
+  const selections = due.map((template) => ({ template, include: true, amount: template.amount }));
+  for (const selection of selections) {
+    const row = el('div', { class: 'alloc-row' },
+      el('span', { class: 'alloc-row__label' }, `${selection.template.category} · ${selection.template.scope === 'shared' ? t('common.shared') : t(`divisions.${selection.template.scope}`)}`),
+      numberInput({
+        value: selection.amount,
+        scale: 2,
+        onChange: (value) => { selection.amount = value || 0; },
+      }),
+      el('label', { class: 'checkbox' },
+        el('input', {
+          type: 'checkbox',
+          checked: true,
+          onChange: (event) => { selection.include = event.target.checked; },
+        }),
+        el('span', { class: 'checkbox__label' }, t('expenses.include'))));
+    body.appendChild(row);
+  }
+  openSheet({
+    title: t('expenses.postMonth'),
+    subtitle: monthLabel(month),
+    content: body,
+    actions: [
+      { label: t('common.cancel'), onClick: () => {} },
+      {
+        label: t('expenses.postNow'),
+        primary: true,
+        closeOnClick: false,
+        onClick: async () => {
+          const chosen = selections.filter((selection) => selection.include && selection.amount > 0);
+          for (const selection of chosen) {
+            await store.create('expenses', {
+              scope: selection.template.scope,
+              category: selection.template.category,
+              amount: selection.amount,
+              date: `${month}-${String(Math.min(28, selection.template.dayOfMonth || 1)).padStart(2, '0')}`,
+              accountId: selection.template.accountId,
+              note: t('expenses.fromTemplate'),
+              recurringTemplateId: selection.template.id,
+            });
+          }
+          toast(t('expenses.posted', { count: digits(chosen.length) }), { tone: 'success' });
+          closeTopSheet();
+          ctx.rerender();
+        },
+      },
+    ],
+  });
+}
+
+function openPolicySheet(ctx, { policies, scope, categories }) {
+  const { store } = ctx;
+  const month = today().slice(0, 7);
+  const existing = policies.find((policy) => policy.scope === scope && String(policy.effectiveFrom).slice(0, 7) === month);
+  const draft = {
+    scope,
+    method: existing ? existing.method : 'fixedPercent',
+    basisPoints: existing ? { ...existing.basisPoints } : { chicks: 3334, feed: 3333, meds: 3333 },
+    effectiveFrom: month,
+  };
+  const body = el('div', { class: 'stack' });
+  const basisNode = el('div', { class: 'stack' });
+  const renderBasis = () => {
+    clear(basisNode);
+    if (draft.method !== 'fixedPercent') return;
+    for (const division of DIVISION_IDS) {
+      basisNode.appendChild(field({
+        label: `${t(`divisions.${division}`)} %`,
+        control: numberInput({
+          value: draft.basisPoints[division],
+          scale: 0,
+          onChange: (value) => { draft.basisPoints[division] = value || 0; },
+        }),
+      }));
+    }
+    const sum = DIVISION_IDS.reduce((acc, division) => acc + Math.trunc(draft.basisPoints[division] || 0), 0);
+    basisNode.appendChild(el('p', { class: sum === 10000 ? 'muted' : 'inline-error' }, t('allocation.basisSum', { sum: digits(sum / 100) })));
+  };
+  body.appendChild(el('p', { class: 'muted' }, scope === 'default' ? t('allocation.defaultPolicyHint') : t('allocation.categoryHint')));
+  body.appendChild(field({
+    label: t('allocation.method'),
+    control: segmented({
+      options: ALLOCATION_METHODS.map((method) => ({ value: method, label: t(`allocation.methods.${method}`) })),
+      value: draft.method,
+      onChange: (value) => { draft.method = value; renderBasis(); },
+    }),
+  }));
+  body.appendChild(basisNode);
+  body.appendChild(field({
+    label: t('allocation.effectiveFrom'),
+    control: monthInput({ value: draft.effectiveFrom, onChange: (value) => { draft.effectiveFrom = value || ''; } }),
+    hint: t('allocation.effectiveFromHint'),
+  }));
+  renderBasis();
+
+  openSheet({
+    title: t('allocation.edit'),
+    content: body,
+    actions: [
+      { label: t('common.cancel'), onClick: () => {} },
+      {
+        label: t('common.save'),
+        primary: true,
+        closeOnClick: false,
+        onClick: async () => {
+          const payload = {
+            scope: draft.scope,
+            method: draft.method,
+            basisPoints: draft.method === 'fixedPercent' ? draft.basisPoints : null,
+            effectiveFrom: `${draft.effectiveFrom}-01`,
+          };
+          try {
+            if (existing) await store.update('allocationPolicies', existing.id, payload);
+            else await store.create('allocationPolicies', payload);
+            toast(t('allocation.saved'), { tone: 'success' });
+            closeTopSheet();
+            ctx.rerender();
+          } catch (error) {
+            const message = error && error.code ? t(error.code) : String(error && error.message ? error.message : error);
+            body.insertBefore(el('p', { class: 'inline-error' }, message), body.firstChild);
+          }
+        },
+      },
+    ],
   });
 }

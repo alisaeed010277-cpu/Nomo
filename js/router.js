@@ -1,11 +1,135 @@
-// Hash router. Route shape: #/<division|all>/<screen>[/<id>[/<role>]]
-export function parseRoute() {
-  const hash = location.hash.replace(/^#\/?/, '');
-  const parts = hash.split('/').filter(Boolean);
-  const division = ['all', 'chicks', 'feed', 'meds'].includes(parts[0]) ? parts[0] : 'all';
-  const screen = parts[1] || 'home';
-  return { division, screen, id: parts[2] || null, extra: parts[3] || null };
+// Hash router. The selected division is part of the route: #/chicks/sales
+
+import { DIVISION_IDS } from './config/divisions.js';
+import { can } from './auth/permissions.js';
+import { clear, skeletonList, emptyState } from './ui/components.js';
+import { t } from './i18n/ar.js';
+
+import * as dashboardView from './ui/views/dashboard.js';
+import * as partiesView from './ui/views/parties.js';
+import * as itemsView from './ui/views/items.js';
+import * as documentsView from './ui/views/documents.js';
+import * as paymentsView from './ui/views/payments.js';
+import * as accountsView from './ui/views/accounts.js';
+import * as expensesView from './ui/views/expenses.js';
+import * as reportsView from './ui/views/reports.js';
+import * as settingsView from './ui/views/settings.js';
+import * as backupView from './ui/views/backup-view.js';
+import * as usersView from './ui/views/users.js';
+import * as conflictsView from './ui/views/conflicts.js';
+import * as launcherView from './ui/views/launcher.js';
+
+export const VALID_DIVISIONS = ['consolidated', ...DIVISION_IDS];
+
+const ROUTES = {
+  home: (ctx) => launcherView.render(ctx),
+  dashboard: (ctx) => dashboardView.render(ctx),
+  sales: (ctx) => documentsView.renderList(ctx, { types: ['sale'], titleKey: 'nav.sales' }),
+  purchases: (ctx) => documentsView.renderList(ctx, { types: ['purchase'], titleKey: 'nav.purchases' }),
+  returns: (ctx) => documentsView.renderList(ctx, { types: ['saleReturn', 'purchaseReturn'], titleKey: 'nav.returns' }),
+  compensations: (ctx) => documentsView.renderList(ctx, { types: ['compensation', 'purchaseCredit'], titleKey: 'nav.compensations' }),
+  documents: (ctx) => documentsView.renderDetail(ctx),
+  customers: (ctx) => partiesView.renderList(ctx, { role: 'customer' }),
+  suppliers: (ctx) => partiesView.renderList(ctx, { role: 'supplier' }),
+  parties: (ctx) => partiesView.renderDetail(ctx),
+  items: (ctx) => itemsView.renderList(ctx),
+  item: (ctx) => itemsView.renderDetail(ctx),
+  payments: (ctx) => paymentsView.render(ctx),
+  accounts: (ctx) => accountsView.render(ctx),
+  expenses: (ctx) => expensesView.render(ctx),
+  reports: (ctx) => reportsView.render(ctx),
+  settings: (ctx) => settingsView.render(ctx),
+  backup: (ctx) => backupView.render(ctx),
+  users: (ctx) => usersView.render(ctx),
+  conflicts: (ctx) => conflictsView.render(ctx),
+};
+
+export function parseRoute(hash) {
+  const clean = String(hash || '').replace(/^#\/?/, '');
+  const parts = clean.split('/').filter(Boolean);
+  // an empty hash is the launcher
+  if (parts.length === 0) return { division: 'launcher', view: 'home', id: null, hash: '#/' };
+  let division = parts[0];
+  let view = parts[1] || 'dashboard';
+  let id = parts[2] || null;
+  if (division === 'launcher') return { division: 'launcher', view: 'home', id: null, hash: '#/' };
+  if (!VALID_DIVISIONS.includes(division)) {
+    if (ROUTES[division]) {
+      id = view && view !== 'dashboard' ? view : null;
+      view = division;
+    }
+    division = 'consolidated';
+  }
+  if (!ROUTES[view]) view = 'dashboard';
+  return { division, view, id, hash: `#/${division}/${view}${id ? `/${id}` : ''}` };
 }
-export function navigate(division, screen) {
-  location.hash = `#/${division}/${screen}`;
+
+export function routeFor(division, view, id) {
+  if (division === 'launcher') return '#/';
+  return `#/${division}/${view}${id ? `/${id}` : ''}`;
+}
+
+export function navigate(division, view, id) {
+  const next = routeFor(division, view, id);
+  if (location.hash === next) {
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+    return;
+  }
+  location.hash = next;
+}
+
+export function createRouter({ container, baseContext, onRouteChange }) {
+  let token = 0;
+
+  async function renderRoute() {
+    const route = parseRoute(location.hash);
+    const current = ++token;
+    if (onRouteChange) onRouteChange(route);
+    clear(container);
+    container.appendChild(skeletonList(3));
+    const allowedDivision = route.division === 'launcher'
+      ? true
+      : route.division === 'consolidated'
+        ? can('viewConsolidated')
+        : can('view', route.division);
+    if (!allowedDivision) {
+      clear(container);
+      container.appendChild(emptyState({
+        title: t('errors.noAccessTitle'),
+        hint: t('errors.noAccessHint'),
+      }));
+      return;
+    }
+    const renderer = ROUTES[route.view];
+    const ctx = {
+      ...baseContext,
+      route,
+      container,
+      navigate: (view, id) => navigate(route.division, view, id),
+      rerender: () => renderRoute(),
+      isStale: () => current !== token,
+    };
+    try {
+      clear(container);
+      await renderer(ctx);
+    } catch (error) {
+      clear(container);
+      container.appendChild(emptyState({
+        title: t('errors.viewFailed'),
+        hint: String(error && error.message ? error.message : error),
+      }));
+      console.error(error);
+    }
+  }
+
+  return {
+    start() {
+      // a fresh open with no hash lands on the launcher, and keeps a hash so that
+      // Back from a division returns here instead of leaving the app
+      if (!location.hash) location.replace('#/');
+      window.addEventListener('hashchange', renderRoute);
+      return renderRoute();
+    },
+    refresh: renderRoute,
+  };
 }

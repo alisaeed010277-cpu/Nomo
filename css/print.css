@@ -1,16 +1,105 @@
-@media print{
-  body{background:#fff;color:#000}
-  .sidebar,.bottom-nav,.topbar,.fab,#toasts,.no-print{display:none!important}
-  .content{padding:0;max-width:none}
-  .card,.table-wrap{border:none;box-shadow:none}
-  table{min-width:0}
-  thead{display:table-header-group}
-  tr{page-break-inside:avoid}
-  @page{size:A4;margin:14mm}
+/* Print: A4, business header, RTL tables with repeating headers, no app chrome. */
+
+@page {
+  size: A4;
+  margin: 14mm;
 }
-.print-head{display:none}
-@media print{
-  .print-head{display:block;text-align:center;margin-bottom:14px;border-bottom:2px solid #000;padding-bottom:10px}
-  .print-head img{height:56px}
-  .print-head .biz{font-size:1.3rem;font-weight:800}
+
+#print-area {
+  display: none;
+}
+
+@media print {
+  :root,
+  :root[data-theme='dark'] {
+    --color-text: #000000;
+    --color-muted: #333333;
+    --color-border: #999999;
+    --color-surface: #ffffff;
+    --color-surface-2: #f2f2f2;
+  }
+
+  html,
+  body {
+    background: #ffffff !important;
+    color: #000000 !important;
+    font-size: 11pt;
+  }
+
+  body.printing > *:not(#print-area) {
+    display: none !important;
+  }
+
+  #print-area {
+    display: block !important;
+  }
+
+  .print-sheet {
+    width: 100%;
+  }
+
+  .print-sheet__title {
+    font-size: 16pt;
+    margin-block-end: 4mm;
+    border-block-end: 1px solid #999999;
+    padding-block-end: 2mm;
+  }
+
+  .print-sheet p {
+    margin-block-end: 2mm;
+  }
+
+  .print-table {
+    width: 100%;
+    border-collapse: collapse;
+    margin-block: 4mm;
+    font-size: 10pt;
+  }
+
+  .print-table thead {
+    display: table-header-group;
+  }
+
+  .print-table th,
+  .print-table td {
+    border: 1px solid #999999;
+    padding: 2mm;
+    text-align: start;
+  }
+
+  .print-table th {
+    background: #eeeeee;
+  }
+
+  .print-total {
+    font-weight: 700;
+    font-size: 12pt;
+    margin-block-start: 4mm;
+  }
+
+  .print-only-title {
+    display: none;
+  }
+
+  tr {
+    break-inside: avoid;
+  }
+
+  .table {
+    font-size: 9pt;
+  }
+
+  .table thead {
+    display: table-header-group;
+  }
+
+  .card,
+  .kpi {
+    box-shadow: none !important;
+    border: 1px solid #cccccc !important;
+  }
+
+  .chart {
+    max-height: 70mm;
+  }
 }

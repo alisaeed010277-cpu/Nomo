@@ -1,5 +1,32 @@
-# Backend (M2)
+# الخادم السحابي — Cloudflare Worker + D1
 
-Not built in Milestone M1. The Cloudflare Worker + D1 backend, setup steps
-(doable from a phone browser), free-plan limit check and recovery runbook
-are delivered in Milestone M2.
+**هذا الملف يخص المرحلة الثانية (M2) ولم يُبنَ بعد.**
+
+المرحلة الأولى (M1) — وهي المسلَّمة الآن — تطبيق محلي كامل يعمل بدون أي سيرفر. لا يوجد في الكود أي اتصال شبكي، و`js/config/backend.js` يحمل `API_BASE = ''` عن قصد.
+
+## ما سيوضع في هذا المجلد في M2
+
+| الملف | الوصف |
+| --- | --- |
+| `worker.js` | ملف Worker واحد بلا أي تبعيات، يُلصق في محرر كود Cloudflare من متصفح الموبايل. يشمل: `/health`, `/setup`, `/auth/login`, `/me`, `/sync/pull`, `/sync/push`, ومسارات المالك `/admin/*`. |
+| `schema.sql` | تعريف جداول D1 (users, devices, records, changes, conflicts, login_attempts, push_batches, meta) وفهارسها، يُلصق في وحدة تحكم D1. |
+| `wrangler.toml` | مرجع اختياري فقط — لا يلزم لـ M2. |
+| `smoke-test.md` | أوامر curl جاهزة لتجربة النشر الحقيقي (setup, login, push, pull, admin). |
+
+## المتفق عليه في الطلب (لا يتغير في M2)
+
+- الربط والضبط من لوحة Cloudflare: ربط D1 باسم `DB`، أسرار `SETUP_KEY` و`TOKEN_SECRET`، ومتغير `ALLOWED_ORIGIN` (أصل GitHub Pages فقط، بدون `*`).
+- كلمات المرور: PBKDF2-SHA256 عبر WebCrypto بملح لكل مستخدم وأعلى عدد تكرارات يسمح به وقت التنفيذ (يُتحقق منه فعلياً، والشائع حد ١٠٠٠٠٠).
+- الرموز: HMAC بـ`TOKEN_SECRET`، صلاحية ٢٤ ساعة، ولا تمنع العمل بدون إنترنت عند انتهائها.
+- الصلاحيات تُقرأ من D1 في كل طلب، ولا يُوثق بأي صلاحية داخل الرمز.
+- `pull` بحد ٥٠٠ تغيير مع `nextSeq` و`hasMore`، و`push` بدفعات ٢٠٠ تغيير كحد أقصى و١ ميجابايت، و`batchId` يجعل إعادة الإرسال بلا أثر.
+- التعارضات: الأحدث يفوز بـ`(updatedAt, deviceId)`، والنسخة الخاسرة تُحفظ في `conflicts`. الغياب ليس حذفاً أبداً.
+- الحماية من المسح: جهاز سبق أن زامن لا يدفع فراغاً؛ يعيد السحب أولاً.
+- حدود الخطة المجانية: تُراجع وتُكتب في هذا الملف بتاريخ الفحص، مع تقدير الطلبات اليومية لخمسة مستخدمين.
+
+## ما يجب ألا تنساه عند العودة للمرحلة الثانية
+
+1. `js/config/backend.js` → ضع أصل الـWorker في `API_BASE`.
+2. `js/sync/engine.js` → نفّذ `createSyncEngine()` و`syncNow()` و`initialPull()`.
+3. `js/ui/views/login.js` → شاشة الدخول وربط الجهاز، ثم `js/auth/session.js`.
+4. `sw.js` → أضف `js/sync/*` وملفات M2 الجديدة إلى قائمة `APP_SHELL` وارفع إصدار الكاش.

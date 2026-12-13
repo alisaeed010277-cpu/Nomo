@@ -1,8 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  <rect width="512" height="512" rx="96" fill="#0f2e23"/>
-  <circle cx="256" cy="216" r="118" fill="#f7c948"/>
-  <circle cx="212" cy="196" r="16" fill="#16202c"/>
-  <path d="M330 216 L404 244 L330 272 Z" fill="#ea7a1f"/>
-  <path d="M150 392 Q256 330 362 392 L362 440 L150 440 Z" fill="#1d9e6c"/>
-  <path d="M196 128 Q226 84 256 118 Q286 84 316 128" fill="none" stroke="#ea7a1f" stroke-width="22" stroke-linecap="round"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="نمو">
+  <rect width="64" height="64" rx="14" fill="#082820"/>
+  <text x="32" y="44" text-anchor="middle" font-family="Cairo, Tahoma, sans-serif"
+        font-size="34" font-weight="700" fill="#ffffff">ن</text>
 </svg>

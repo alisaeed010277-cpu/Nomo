@@ -1,24 +1,39 @@
-// M1: local quick-unlock screen only. Server login arrives in M2 (extension point).
-import { ar } from '../../i18n/ar.js';
-import { esc } from '../format.js';
-import { verifyPin } from '../../auth/session.js';
+// Login screen (username + PIN).
+// MILESTONE 2 fills this in: backend login, device registration, the initial pull and
+// the local quick-unlock PIN. M1 runs as the local owner on this device, so this module
+// only declares its interface.
 
-export function renderLock(root, storedPin, onUnlock) {
-  root.innerHTML = `
-    <div class="lock-screen"><div class="card lock-card">
-      <div style="font-size:2.6rem">🔒</div>
-      <h1>${esc(ar.appName)}</h1>
-      <div class="field"><label>${esc(ar.enterPin)}</label>
-        <input id="lock-pin" class="pin-input" inputmode="numeric" type="password" autocomplete="current-password"></div>
-      <div class="field error" id="lock-error"></div>
-      <button class="btn" id="lock-btn" style="width:100%">${esc(ar.unlock)}</button>
-    </div></div>`;
-  const input = root.querySelector('#lock-pin');
-  const tryUnlock = async () => {
-    if (await verifyPin(input.value.trim(), storedPin)) onUnlock();
-    else root.querySelector('#lock-error').textContent = ar.wrongPin;
-  };
-  root.querySelector('#lock-btn').addEventListener('click', tryUnlock);
-  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') tryUnlock(); });
-  input.focus();
+import { el } from '../components.js';
+
+export const MILESTONE = 2;
+
+export class LoginNotAvailableError extends Error {
+  constructor(what) {
+    super(`${what} is delivered in milestone 2`);
+    this.name = 'LoginNotAvailableError';
+  }
+}
+
+/** True when the app must show the login screen. Always false in M1. */
+export function needsLogin() {
+  return false;
+}
+
+/** Renders the login screen into a container. M2. */
+export function renderLogin() {
+  throw new LoginNotAvailableError('login screen');
+}
+
+/** Submits username + PIN. M2. */
+export async function submitLogin() {
+  throw new LoginNotAvailableError('login');
+}
+
+/** Local quick-unlock PIN check. M2. */
+export async function verifyQuickUnlock() {
+  throw new LoginNotAvailableError('quick unlock');
+}
+
+export function buildLoginPlaceholder() {
+  return el('div', { class: 'stack' });
 }

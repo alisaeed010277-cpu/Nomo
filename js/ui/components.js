@@ -1,112 +1,573 @@
-// Shared UI components: searchable picker, numeric inputs, empty states, period bar.
-import { ar } from '../i18n/ar.js';
-import { esc, dateAr } from './format.js';
-import { matchesQuery } from '../domain/search.js';
-import { normalizeDigits } from '../domain/money.js';
+// Small DOM building blocks shared by every view. No framework, no remote assets.
 
-export function emptyState(message, actionHtml = '') {
-  return `<div class="empty"><div class="big">🌱</div><p>${esc(message || ar.emptyHere)}</p>${actionHtml}</div>`;
-}
+import { t } from '../i18n/ar.js';
+import { parseScaled, toWesternDigits, divRoundHalfUp } from '../domain/money.js';
+import { digits as formatDigits, dateTextFromIso, parseDateText, groupDateDigits } from './format.js';
+import { openSheet, closeTopSheet, closeSheetSilently } from './sheet.js';
 
-export function periodBar(current) {
-  const opts = [['today', ar.today], ['week', ar.week], ['month', ar.month], ['custom', ar.custom]];
-  return `<div class="toolbar" role="tablist" aria-label="${esc(ar.from)}">
-    ${opts.map(([v, label]) => `<button class="chip ${current === v ? 'active' : ''}" data-period="${v}" role="tab" aria-selected="${current === v}">${esc(label)}</button>`).join('')}
-    <span class="spacer"></span>
-    <span data-custom-range style="display:${current === 'custom' ? 'flex' : 'none'};gap:8px;align-items:center">
-      <input type="date" data-from aria-label="${esc(ar.from)}" style="padding:9px;border:1px solid var(--border);border-radius:10px;background:var(--surface)">
-      <input type="date" data-to aria-label="${esc(ar.to)}" style="padding:9px;border:1px solid var(--border);border-radius:10px;background:var(--surface)">
-    </span>
-  </div>`;
-}
-export function bindPeriodBar(root, state, rerender) {
-  root.querySelectorAll('[data-period]').forEach((b) => b.addEventListener('click', () => {
-    state.period = b.dataset.period;
-    rerender();
-  }));
-  const from = root.querySelector('[data-from]');
-  const to = root.querySelector('[data-to]');
-  if (from) { from.value = state.customFrom || ''; from.addEventListener('change', () => { state.customFrom = from.value; rerender(); }); }
-  if (to) { to.value = state.customTo || ''; to.addEventListener('change', () => { state.customTo = to.value; rerender(); }); }
+export function el(tag, attrs, ...children) {
+  const node = document.createElement(tag);
+  const options = attrs || {};
+  for (const [key, value] of Object.entries(options)) {
+    if (value === undefined || value === null || value === false) continue;
+    if (key === 'class' || key === 'className') node.className = value;
+    else if (key === 'dataset') Object.assign(node.dataset, value);
+    else if (key === 'style' && typeof value === 'object') Object.assign(node.style, value);
+    else if (key.startsWith('on') && typeof value === 'function') node.addEventListener(key.slice(2).toLowerCase(), value);
+    else if (key === 'html') node.innerHTML = value;
+    else if (key === 'text') node.textContent = value;
+    else if (key === 'value') node.value = value;
+    else if (key === 'checked' || key === 'disabled' || key === 'selected') node[key] = Boolean(value);
+    else node.setAttribute(key, value === true ? '' : String(value));
+  }
+  for (const child of children.flat(Infinity)) {
+    if (child === null || child === undefined || child === false) continue;
+    node.appendChild(typeof child === 'string' || typeof child === 'number' ? document.createTextNode(String(child)) : child);
+  }
+  return node;
 }
 
-// Numeric input: starts blank, inputmode decimal, select-all on focus, thousands separators.
-export function numericInput(id, value, placeholder = '') {
-  const v = value == null || value === '' ? '' : value;
-  return `<input id="${id}" class="num" inputmode="decimal" autocomplete="off"
-    value="${esc(v)}" placeholder="${esc(placeholder)}">`;
+export function frag(...children) {
+  const node = document.createDocumentFragment();
+  for (const child of children.flat(Infinity)) {
+    if (child === null || child === undefined || child === false) continue;
+    node.appendChild(typeof child === 'string' ? document.createTextNode(child) : child);
+  }
+  return node;
 }
-export function bindNumericInputs(root) {
-  root.querySelectorAll('input[inputmode="decimal"]').forEach((input) => {
-    input.addEventListener('focus', () => input.select());
-    input.addEventListener('input', () => {
-      const raw = normalizeDigits(input.value);
-      const m = raw.match(/^(-?)(\d*)(\.?)(\d*)$/);
-      if (!m) return;
-      const intPart = m[2] ? Number(m[2]).toLocaleString('en-US') : '';
-      const formatted = m[1] + intPart + (m[3] ? '.' + m[4] : '');
-      if (formatted !== input.value) {
-        const pos = input.selectionStart;
-        input.value = formatted;
-        try { input.setSelectionRange(pos, pos); } catch { /* ignore */ }
+
+export function clear(node) {
+  while (node.firstChild) node.removeChild(node.firstChild);
+}
+
+export function card({ title, subtitle, actions, children, className, id }) {
+  const header = title || actions
+    ? el('div', { class: 'card__header' },
+      el('div', { class: 'card__heading' },
+        title ? el('h3', { class: 'card__title' }, title) : null,
+        subtitle ? el('p', { class: 'card__subtitle' }, subtitle) : null),
+      actions ? el('div', { class: 'card__actions' }, actions) : null)
+    : null;
+  return el('section', { class: `card${className ? ` ${className}` : ''}`, id }, header, el('div', { class: 'card__body' }, children));
+}
+
+export function kpiCard({ label, value, hint, tone, delta, onClick }) {
+  return el('div', {
+    class: `kpi${tone ? ` kpi--${tone}` : ''}${onClick ? ' kpi--clickable' : ''}`,
+    role: onClick ? 'button' : null,
+    tabindex: onClick ? '0' : null,
+    onClick,
+  },
+  el('span', { class: 'kpi__label' }, label),
+  el('strong', { class: 'kpi__value' }, value),
+  hint ? el('span', { class: 'kpi__hint' }, hint) : null,
+  delta !== undefined && delta !== null
+    ? el('span', { class: `kpi__delta kpi__delta--${deltaDirection(delta)}` }, deltaText(delta))
+    : null);
+}
+
+// A delta is either a plain string (kept for older callers) or { text, dir }.
+function deltaText(delta) {
+  return typeof delta === 'object' ? delta.text : delta;
+}
+
+function deltaDirection(delta) {
+  if (typeof delta === 'object') return delta.dir;
+  const numeric = Number.parseFloat(String(delta).replace(/[^0-9.+-]/g, ''));
+  return Number.isFinite(numeric) && numeric < 0 ? 'down' : 'up';
+}
+
+export function chip(label, tone) {
+  return el('span', { class: `chip${tone ? ` chip--${tone}` : ''}` }, label);
+}
+
+export function button({ label, tone, size, onClick, disabled, type, title, className }) {
+  return el('button', {
+    type: type || 'button',
+    class: `button${tone ? ` button--${tone}` : ' button--primary'}${size ? ` button--${size}` : ''}${className ? ` ${className}` : ''}`,
+    onClick,
+    disabled,
+    title,
+  }, label);
+}
+
+export function iconButton(label, glyph, onClick, extraClass) {
+  return el('button', {
+    type: 'button',
+    class: `icon-button${extraClass ? ` ${extraClass}` : ''}`,
+    'aria-label': label,
+    title: label,
+    onClick,
+  }, glyph);
+}
+
+export function field({ label, control, hint, error, id }) {
+  const input = el('label', { class: `field${error ? ' field--error' : ''}`, for: id });
+  if (label) input.appendChild(el('span', { class: 'field__label' }, label));
+  input.appendChild(control);
+  if (hint) input.appendChild(el('span', { class: 'field__hint' }, hint));
+  if (error) input.appendChild(el('span', { class: 'field__error' }, error));
+  return input;
+}
+
+function groupInteger(text) {
+  return String(text).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+}
+
+function displayFromScaled(value, scale) {
+  // Blank by default: a new numeric field must never start at 0.
+  if (value === null || value === undefined || value === '') return '';
+  const negative = value < 0;
+  const abs = Math.abs(Math.trunc(value));
+  const factor = scale === 3 ? 1000 : 100;
+  const whole = Math.floor(abs / factor);
+  const fraction = String(abs % factor).padStart(scale, '0').replace(/0+$/, '');
+  const body = fraction ? `${groupInteger(whole)}.${fraction}` : groupInteger(whole);
+  return negative ? `-${body}` : body;
+}
+
+/**
+ * Numeric input: blank by default, decimal keypad, thousands separators while typing,
+ * select all on focus. onChange receives an integer in the given scale (piasters or qty3).
+ */
+export function numberInput({ value, onChange, scale = 2, placeholder, id, onEnter, autofocus }) {
+  const input = el('input', {
+    class: 'input input--number',
+    type: 'text',
+    inputmode: scale === 3 ? 'decimal' : 'decimal',
+    autocomplete: 'off',
+    dir: 'ltr',
+    id,
+    placeholder: placeholder || '',
+    value: displayFromScaled(value, scale),
+  });
+  const emit = (raw) => {
+    const parsed = parseScaled(raw, scale);
+    if (onChange) onChange(parsed);
+    return parsed;
+  };
+  input.addEventListener('focus', () => input.select());
+  input.addEventListener('input', () => {
+    const raw = input.value;
+    const caret = input.selectionStart || raw.length;
+    const digitsBefore = toWesternDigits(raw.slice(0, caret)).replace(/[^0-9.]/g, '').length;
+    const parsed = emit(raw);
+    const next = displayFromScaled(parsed, scale);
+    if (next !== raw) {
+      input.value = next;
+      let seen = 0;
+      let position = next.length;
+      for (let index = 0; index < next.length; index += 1) {
+        if (/[0-9.]/.test(next[index])) seen += 1;
+        if (seen >= digitsBefore) {
+          position = index + 1;
+          break;
+        }
+      }
+      input.setSelectionRange(position, position);
+    }
+  });
+  input.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && onEnter) {
+      event.preventDefault();
+      onEnter();
+    }
+  });
+  if (autofocus) setTimeout(() => input.focus(), 30);
+  input.setScaledValue = (next) => {
+    input.value = displayFromScaled(next, scale);
+  };
+  return input;
+}
+
+export function textInput({ value, placeholder, onInput, id, type, maxLength, dir, onEnter }) {
+  const input = el('input', {
+    class: 'input',
+    type: type || 'text',
+    value: value === undefined || value === null ? '' : value,
+    placeholder: placeholder || '',
+    id,
+    maxlength: maxLength,
+    dir: dir || null,
+    lang: type === 'date' || type === 'month' ? 'ar-EG' : null,
+    autocomplete: 'off',
+  });
+  if (onInput) input.addEventListener('input', () => onInput(input.value, input));
+  if (onEnter) {
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        onEnter();
       }
     });
+  }
+  return input;
+}
+
+export function textArea({ value, placeholder, onInput, rows }) {
+  const node = el('textarea', { class: 'input input--area', rows: rows || 3, placeholder: placeholder || '' });
+  node.value = value || '';
+  if (onInput) node.addEventListener('input', () => onInput(node.value));
+  return node;
+}
+
+export function selectInput({ options, value, onChange, id }) {
+  const node = el('select', { class: 'input', id });
+  for (const option of options) {
+    const item = el('option', { value: option.value, selected: option.value === value }, option.label);
+    node.appendChild(item);
+  }
+  node.addEventListener('change', () => onChange(node.value));
+  return node;
+}
+
+export function checkbox({ label, checked, onChange, id }) {
+  const input = el('input', { type: 'checkbox', class: 'checkbox__input', id, checked });
+  input.addEventListener('change', () => onChange(input.checked));
+  return el('label', { class: 'checkbox', for: id }, input, el('span', { class: 'checkbox__label' }, label));
+}
+
+export function searchInput({ placeholder, onInput, value }) {
+  const input = el('input', {
+    class: 'input input--search',
+    type: 'search',
+    placeholder: placeholder || t('common.search'),
+    value: value || '',
+    autocomplete: 'off',
   });
+  input.addEventListener('input', () => onInput(input.value));
+  return input;
 }
 
-// Searchable picker rendered inside a container. items: [{id, label, sub}]
-export function pickerHtml(id, placeholder) {
-  return `<div class="field"><input id="${id}-search" placeholder="${esc(placeholder)}" autocomplete="off">
-    <div class="picker-list" id="${id}-list" role="listbox"></div></div>`;
-}
-export function bindPicker(root, id, items, onPick, extraHtml = '') {
-  const search = root.querySelector(`#${id}-search`);
-  const list = root.querySelector(`#${id}-list`);
-  const render = () => {
-    const q = search.value;
-    const filtered = items.filter((it) => matchesQuery(it.label + ' ' + (it.sub || ''), q)).slice(0, 60);
-    list.innerHTML = (filtered.length
-      ? filtered.map((it) => `<button type="button" data-pick="${esc(it.id)}" role="option">
-          <span style="flex:1">${esc(it.label)}</span>
-          ${it.sub ? `<span class="muted small">${esc(it.sub)}</span>` : ''}</button>`).join('')
-      : `<div class="empty">${esc(ar.emptyHere)}</div>`) + extraHtml;
-    list.querySelectorAll('[data-pick]').forEach((b) => b.addEventListener('click', () => {
-      const it = items.find((x) => x.id === b.dataset.pick);
-      onPick(it);
-    }));
+/**
+ * Searchable picker: a button that opens a searchable list in a sheet.
+ * items: [{ value, label, sub, meta }]
+ */
+export function searchSelect({ items, value, placeholder, onSelect, title, allowClear }) {
+  const labelNode = el('span', { class: 'picker__value' });
+  const button = el('button', { type: 'button', class: 'input picker' }, labelNode, el('span', { class: 'picker__caret' }, '▾'));
+  let selected = value || null;
+  const refresh = () => {
+    const found = items.find((item) => item.value === selected);
+    labelNode.textContent = found ? found.label : placeholder || t('common.choose');
+    labelNode.classList.toggle('picker__value--placeholder', !found);
   };
-  search.addEventListener('input', render);
-  render();
-  return render;
+  refresh();
+  button.addEventListener('click', () => {
+    const listNode = el('div', { class: 'picker-list' });
+    const search = searchInput({
+      placeholder: t('common.search'),
+      onInput: (text) => renderList(text),
+    });
+    const renderList = (text) => {
+      clear(listNode);
+      const needle = String(text || '').trim().toLowerCase();
+      const filtered = needle
+        ? items.filter((item) => `${item.label} ${item.sub || ''} ${item.meta || ''}`.toLowerCase().includes(needle))
+        : items;
+      if (allowClear) {
+        listNode.appendChild(listRow({
+          title: t('common.none'),
+          onClick: () => {
+            selected = null;
+            refresh();
+            onSelect(null);
+            sheet.close();
+          },
+        }));
+      }
+      if (filtered.length === 0) {
+        listNode.appendChild(emptyState({ title: t('common.noResults'), hint: t('common.noResultsHint') }));
+      }
+      for (const item of filtered) {
+        listNode.appendChild(listRow({
+          title: item.label,
+          subtitle: item.sub,
+          trailing: item.meta,
+          onClick: () => {
+            selected = item.value;
+            refresh();
+            onSelect(item.value, item);
+            sheet.close();
+          },
+        }));
+      }
+    };
+    renderList('');
+    const sheet = openSheet({ title: title || t('common.choose'), content: frag(search, listNode), size: 'full' });
+    setTimeout(() => search.focus(), 60);
+  });
+  return { node: button, setValue: (next) => { selected = next; refresh(); }, getValue: () => selected };
 }
 
-export function printHeader(businessName, logo) {
-  return `<div class="print-head">
-    ${logo ? `<img src="${esc(logo)}" alt="">` : ''}
-    <div class="biz">${esc(businessName || ar.appName)}</div>
-    <div>${esc(dateAr(new Date().toISOString().slice(0, 10)))}</div>
-  </div>`;
-}
-export function shareText(title, text) {
-  if (navigator.share) return navigator.share({ title, text }).catch(() => {});
-  return Promise.resolve();
+export function listRow({ title, subtitle, trailing, onClick, tone, badge }) {
+  return el('button', {
+    type: 'button',
+    class: `list-row${tone ? ` list-row--${tone}` : ''}`,
+    onClick,
+    disabled: !onClick,
+  },
+  el('span', { class: 'list-row__main' },
+    el('span', { class: 'list-row__title' }, title),
+    subtitle ? el('span', { class: 'list-row__subtitle' }, subtitle) : null),
+  badge ? el('span', { class: 'list-row__badge' }, badge) : null,
+  trailing ? el('span', { class: 'list-row__trailing' }, trailing) : null);
 }
 
-import { DIVISION_CONFIG } from '../config/divisions.js';
-import { store } from '../store.js';
-// In mixed-division screens show 'name (division)'; inside a division, plain name.
-export function partyDisplayName(party, currentDivision) {
-  if (!party) return '—';
-  if (currentDivision && currentDivision !== 'all' && party.division === currentDivision) return party.name;
-  const divName = (store.settings && store.settings.divisionNames && store.settings.divisionNames[party.division])
-    || DIVISION_CONFIG[party.division].nameAr;
-  return `${party.name} (${divName})`;
+export function dataTable({ columns, rows, renderCell, onRowClick, empty, compact }) {
+  if (!rows || rows.length === 0) return empty || emptyState({ title: t('common.noData'), hint: t('common.noDataHint') });
+  const table = el('table', { class: `table${compact ? ' table--compact' : ''}` });
+  const head = el('thead');
+  const headRow = el('tr');
+  for (const column of columns) {
+    headRow.appendChild(el('th', { class: column.align ? `align-${column.align}` : null, scope: 'col' }, column.label));
+  }
+  head.appendChild(headRow);
+  table.appendChild(head);
+  const body = el('tbody');
+  for (const row of rows) {
+    const tr = el('tr', { onClick: onRowClick ? () => onRowClick(row) : null, class: onRowClick ? 'table__row--clickable' : null });
+    for (const column of columns) {
+      const content = renderCell ? renderCell(row, column) : row[column.key];
+      tr.appendChild(el('td', { class: column.align ? `align-${column.align}` : null, 'data-label': column.label }, content === null || content === undefined ? '' : content));
+    }
+    body.appendChild(tr);
+  }
+  table.appendChild(body);
+  return el('div', { class: 'table-wrap' }, table);
 }
-export function divisionName(id) {
-  return (store.settings && store.settings.divisionNames && store.settings.divisionNames[id])
-    || DIVISION_CONFIG[id].nameAr;
+
+export function emptyState({ title, hint, actionLabel, onAction, icon }) {
+  return el('div', { class: 'empty-state' },
+    el('span', { class: 'empty-state__icon', 'aria-hidden': 'true' }, icon || '•'),
+    el('p', { class: 'empty-state__title' }, title),
+    hint ? el('p', { class: 'empty-state__hint' }, hint) : null,
+    actionLabel ? button({ label: actionLabel, onClick: onAction, size: 'sm' }) : null);
 }
-export function allocationBannerHtml() {
-  return `<div class="banner" role="status"><span>⚠️ <b>${esc(ar.allocationNotSet)}</b> — ${esc(ar.allocationNotSetHint)}</span>
-    <a class="btn secondary" href="#/all/expenses">${esc(ar.setAllocation)}</a></div>`;
+
+export function skeletonList(count = 4) {
+  const wrapper = el('div', { class: 'skeleton-list' });
+  for (let index = 0; index < count; index += 1) {
+    wrapper.appendChild(el('div', { class: 'skeleton skeleton--row' }));
+  }
+  return wrapper;
+}
+
+export function sectionTitle(text, actionNode) {
+  return el('div', { class: 'section-title' },
+    el('h2', { class: 'section-title__text' }, text),
+    actionNode || null);
+}
+
+export function segmented({ options, value, onChange }) {
+  const wrapper = el('div', { class: 'segmented', role: 'tablist' });
+  for (const option of options) {
+    const active = option.value === value;
+    wrapper.appendChild(el('button', {
+      type: 'button',
+      role: 'tab',
+      'aria-selected': active ? 'true' : 'false',
+      class: `segmented__item${active ? ' segmented__item--active' : ''}`,
+      onClick: () => onChange(option.value),
+    }, option.label));
+  }
+  return wrapper;
+}
+
+export function tabs({ items, active, onChange }) {
+  const wrapper = el('div', { class: 'tabs', role: 'tablist' });
+  for (const item of items) {
+    const isActive = item.value === active;
+    wrapper.appendChild(el('button', {
+      type: 'button',
+      role: 'tab',
+      'aria-selected': isActive ? 'true' : 'false',
+      class: `tabs__item${isActive ? ' tabs__item--active' : ''}`,
+      onClick: () => onChange(item.value),
+    }, item.label, item.count === undefined ? null : el('span', { class: 'tabs__count' }, String(item.count))));
+  }
+  return wrapper;
+}
+
+export function accordion({ items, openId, onToggle }) {
+  const wrapper = el('div', { class: 'accordion' });
+  for (const item of items) {
+    const isOpen = item.id === openId;
+    const header = el('button', {
+      type: 'button',
+      class: `accordion__header${isOpen ? ' accordion__header--open' : ''}`,
+      'aria-expanded': isOpen ? 'true' : 'false',
+      onClick: () => onToggle(isOpen ? null : item.id),
+    }, el('span', { class: 'accordion__title' }, item.title), el('span', { class: 'accordion__caret' }, isOpen ? '−' : '+'));
+    wrapper.appendChild(el('section', { class: 'accordion__item' }, header, isOpen ? el('div', { class: 'accordion__body' }, item.content) : null));
+  }
+  return wrapper;
+}
+
+export function progressBar(value, max) {
+  const ratio = max ? Math.min(1, Math.max(0, value / max)) : 0;
+  return el('div', { class: 'progress', role: 'progressbar', 'aria-valuenow': String(Math.round(ratio * 100)), 'aria-valuemin': '0', 'aria-valuemax': '100' },
+    el('div', { class: 'progress__bar', style: { width: `${ratio * 100}%` } }));
+}
+
+export function inlineError(message) {
+  return el('p', { class: 'inline-error', role: 'alert' }, message);
+}
+
+/** After a successful save from a #/<division>/<view>/new route, leave that route. */
+export function afterSave(ctx, view) {
+  if (ctx.route && ctx.route.id === 'new') {
+    // Replace the sheet's history entry with the list route and close without history.back(),
+    // so the two never race and the editor cannot reopen itself.
+    history.replaceState(null, '', `#/${ctx.route.division}/${view}`);
+    closeSheetSilently();
+    ctx.rerender();
+    return;
+  }
+  closeTopSheet();
+  ctx.rerender();
+}
+
+/**
+ * Controlled date field: always shown and typed as dd/mm/yyyy (the browser's native
+ * picker would follow the device locale), accepts Arabic-Indic digits, validates the
+ * calendar date and hands back an ISO date or null.
+ */
+export function dateInput({ value, onChange, id, placeholder, onEnter, disabled, allowClear }) {
+  const input = el('input', {
+    class: 'input input--date',
+    type: 'text',
+    inputmode: 'numeric',
+    autocomplete: 'off',
+    dir: 'ltr',
+    id,
+    placeholder: placeholder || t('common.datePlaceholder'),
+    value: value ? dateTextFromIso(value) : '',
+    disabled,
+  });
+  let lastIso = value || '';
+  const emit = (text) => {
+    const clean = digitsOnly(text, 8);
+    const iso = parseDateText(groupDateDigits(clean));
+    if (iso !== lastIso) {
+      lastIso = iso || '';
+      if (onChange) onChange(iso);
+    }
+    return iso;
+  };
+  input.addEventListener('focus', () => input.select());
+  input.addEventListener('input', () => {
+    const clean = digitsOnly(input.value, 8);
+    const formatted = groupDateDigits(clean);
+    input.value = formatDigits(formatted);
+    input.classList.remove('input--error');
+    emit(input.value);
+  });
+  input.addEventListener('blur', () => {
+    if (input.value.trim() === '') {
+      input.classList.remove('input--error');
+      if (allowClear) emit('');
+      return;
+    }
+    input.classList.toggle('input--error', !parseDateText(input.value));
+  });
+  input.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && onEnter) {
+      event.preventDefault();
+      onEnter();
+    }
+  });
+  input.setIsoValue = (next) => {
+    lastIso = next || '';
+    input.value = next ? dateTextFromIso(next) : '';
+  };
+  return input;
+}
+
+/** Month field shown as mm/yyyy and stored as 'YYYY-MM'. */
+export function monthInput({ value, onChange, id, placeholder }) {
+  const iso = String(value || '');
+  const initial = /^\d{4}-\d{2}$/.test(iso) ? `${iso.slice(5, 7)}/${iso.slice(0, 4)}` : '';
+  const input = el('input', {
+    class: 'input input--date',
+    type: 'text',
+    inputmode: 'numeric',
+    autocomplete: 'off',
+    dir: 'ltr',
+    id,
+    placeholder: placeholder || t('common.monthPlaceholder'),
+    value: initial ? formatDigits(initial) : '',
+  });
+  input.addEventListener('input', () => {
+    const clean = digitsOnly(input.value, 6);
+    const formatted = clean.length <= 2 ? clean : `${clean.slice(0, 2)}/${clean.slice(2)}`;
+    input.value = formatDigits(formatted);
+    const month = Number(clean.slice(0, 2));
+    const year = Number(clean.slice(2, 6));
+    const valid = clean.length === 6 && month >= 1 && month <= 12 && year >= 1900 && year <= 2200;
+    input.classList.toggle('input--error', clean.length === 6 && !valid);
+    onChange(valid ? `${year}-${String(month).padStart(2, '0')}` : null);
+  });
+  return input;
+}
+
+export function pageHeader({ title, subtitle, actions }) {
+  return el('div', { class: 'page-header' },
+    el('div', { class: 'page-header__text' },
+      el('h1', { class: 'page-header__title' }, title),
+      subtitle ? el('p', { class: 'page-header__subtitle' }, subtitle) : null),
+    actions ? el('div', { class: 'page-header__actions' }, actions) : null);
+}
+
+/** Sends a printable block to the browser print dialog. print.css owns the layout. */
+export function printBlock(content, title) {
+  let host = document.getElementById('print-area');
+  if (!host) {
+    host = document.createElement('div');
+    host.id = 'print-area';
+    document.body.appendChild(host);
+  }
+  clear(host);
+  if (title) {
+    const heading = document.createElement('h1');
+    heading.className = 'print-only-title';
+    heading.textContent = title;
+    host.appendChild(heading);
+  }
+  host.appendChild(content);
+  document.body.classList.add('printing');
+  const done = () => {
+    document.body.classList.remove('printing');
+    window.removeEventListener('afterprint', done);
+  };
+  window.addEventListener('afterprint', done);
+  setTimeout(() => window.print(), 60);
+}
+
+export function periodRange(kind, from, to) {
+  const now = new Date();
+  const iso = (value) => {
+    const local = new Date(value.getTime() - value.getTimezoneOffset() * 60000);
+    return local.toISOString().slice(0, 10);
+  };
+  if (kind === 'today') {
+    const value = iso(now);
+    return { from: value, to: value };
+  }
+  if (kind === 'week') {
+    const start = new Date(now.getTime() - 6 * 86400000);
+    return { from: iso(start), to: iso(now) };
+  }
+  if (kind === 'month') {
+    const start = new Date(now.getFullYear(), now.getMonth(), 1);
+    const end = new Date(now.getFullYear(), now.getMonth() + 1, 0);
+    return { from: iso(start), to: iso(end) };
+  }
+  return { from: from || iso(now), to: to || iso(now) };
+}
+
+export function formatDelta(current, previous) {
+  if (!previous) return null;
+  const change = divRoundHalfUp((current - previous) * 10000, Math.abs(previous));
+  return change;
 }

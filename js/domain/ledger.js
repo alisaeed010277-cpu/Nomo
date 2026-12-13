@@ -1,135 +1,356 @@
-// Party balances, aging (FIFO), treasury. Pure functions over source records.
-import { documentTotals } from './stock.js';
+// Document totals, party balances, aging, account balances and statements.
+// Everything here is pure: it takes source records and returns derived numbers.
+// documents.totals is never stored (resolution 2); it is recomputed from lines.
 
-const live = (arr) => arr.filter((r) => !r.deletedAt);
+import { applyBasisPoints, distributeProportionally, lineTotal, divRoundHalfUp } from './money.js';
 
-// Balance for one party+role. Positive customer = owed TO us; positive supplier = owed BY us.
-export function partyBalance(partyId, role, data) {
-  let bal = 0;
-  for (const ob of live(data.openingBalances)) {
-    if (ob.partyId === partyId && ob.role === role) bal += ob.amount;
-  }
-  for (const doc of live(data.documents)) {
-    if (doc.partyId !== partyId) continue;
-    const t = documentTotals(doc);
-    if (role === 'customer') {
-      if (doc.type === 'sale') bal += t.total - t.paidNow;
-      else if (doc.type === 'saleReturn' || doc.type === 'compensation') bal -= t.total - t.paidNow;
-    } else {
-      if (doc.type === 'purchase') bal += t.total - t.paidNow;
-      else if (doc.type === 'purchaseReturn' || doc.type === 'purchaseCredit') bal -= t.total - t.paidNow;
-    }
-  }
-  for (const p of live(data.payments)) {
-    if (p.partyId !== partyId || p.role !== role) continue;
-    // amount + discount settle the balance; direction must match role normally,
-    // opposite direction (cash refund) increases it back.
-    const settle = (p.amount || 0) + (p.discount || 0);
-    const normal = (role === 'customer' && p.direction === 'in') || (role === 'supplier' && p.direction === 'out');
-    bal += normal ? -settle : settle;
-  }
-  return bal;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function clamp(value, min, max) {
+  return Math.min(Math.max(value, min), max);
 }
 
-export function allPartyBalances(data) {
-  const map = new Map(); // partyId -> {customer, supplier}
-  for (const party of live(data.parties)) {
-    map.set(party.id, {
-      customer: party.isCustomer ? partyBalance(party.id, 'customer', data) : 0,
-      supplier: party.isSupplier ? partyBalance(party.id, 'supplier', data) : 0,
+/** Line and document totals in piasters. Invoice discount is also spread over the lines. */
+export function computeDocumentTotals(document) {
+  const sourceLines = Array.isArray(document && document.lines) ? document.lines : [];
+  const lines = sourceLines.map((line, index) => {
+    const gross = lineTotal(line.qty3 || 0, line.unitPrice || 0);
+    let discountAmount = 0;
+    if (line.discountType === 'percent') discountAmount = applyBasisPoints(gross, line.discountValue || 0);
+    else if (line.discountType === 'amount') discountAmount = Math.trunc(line.discountValue || 0);
+    discountAmount = clamp(discountAmount, 0, gross);
+    return { ...line, index, gross, discountAmount, net: gross - discountAmount };
+  });
+  const subtotal = lines.reduce((sum, line) => sum + line.net, 0);
+  const lineDiscountTotal = lines.reduce((sum, line) => sum + line.discountAmount, 0);
+  const discount = document && document.invoiceDiscount ? document.invoiceDiscount : null;
+  let invoiceDiscountAmount = 0;
+  if (discount && discount.type === 'percent') invoiceDiscountAmount = applyBasisPoints(subtotal, discount.value || 0);
+  else if (discount && discount.type === 'amount') invoiceDiscountAmount = Math.trunc(discount.value || 0);
+  invoiceDiscountAmount = clamp(invoiceDiscountAmount, 0, subtotal);
+  const weights = {};
+  lines.forEach((line) => {
+    weights[String(line.index)] = line.net;
+  });
+  const shares = distributeProportionally(invoiceDiscountAmount, weights);
+  const pricedLines = lines.map((line) => {
+    const allocatedInvoiceDiscount = shares[String(line.index)] || 0;
+    return { ...line, allocatedInvoiceDiscount, netAfterInvoiceDiscount: line.net - allocatedInvoiceDiscount };
+  });
+  return {
+    lines: pricedLines,
+    subtotal,
+    lineDiscountTotal,
+    invoiceDiscountAmount,
+    discountTotal: lineDiscountTotal + invoiceDiscountAmount,
+    total: subtotal - invoiceDiscountAmount,
+    qty3Total: lines.reduce((sum, line) => sum + Math.trunc(line.qty3 || 0), 0),
+  };
+}
+
+/** Which balance side a document moves, and its sign. */
+export function balanceEffect(document) {
+  const totals = computeDocumentTotals(document);
+  switch (document.type) {
+    case 'sale':
+      return { side: 'customer', amount: totals.total - Math.trunc(document.paidNow || 0) };
+    case 'saleReturn':
+      return { side: 'customer', amount: -totals.total + Math.trunc(document.paidNow || 0) };
+    case 'compensation':
+      return { side: 'customer', amount: -totals.total };
+    case 'purchase':
+      return { side: 'supplier', amount: totals.total - Math.trunc(document.paidNow || 0) };
+    case 'purchaseReturn':
+      return { side: 'supplier', amount: -totals.total + Math.trunc(document.paidNow || 0) };
+    case 'purchaseCredit':
+      return { side: 'supplier', amount: -totals.total };
+    default:
+      return { side: 'none', amount: 0 };
+  }
+}
+
+export function isOpenInvoiceType(type) {
+  return type === 'sale' || type === 'purchase';
+}
+
+/**
+ * Party balances per role.
+ * Customer = opening + sales - sale returns - compensations - paidNow(sales) + refunds - collections - discount.
+ * Supplier = opening + purchases - purchase returns - purchase credits - paidNow(purchases) + refunds - payments - discount.
+ * The two sides are never netted.
+ */
+export function computePartyBalances({ parties, openingBalances, documents, payments }) {
+  const result = new Map();
+  const ensure = (partyId) => {
+    if (!result.has(partyId)) {
+      result.set(partyId, {
+        partyId,
+        customer: 0,
+        supplier: 0,
+        lastActivity: null,
+        documentCount: 0,
+        paymentCount: 0,
+      });
+    }
+    return result.get(partyId);
+  };
+  for (const party of parties || []) ensure(party.id);
+  for (const opening of openingBalances || []) {
+    const entry = ensure(opening.partyId);
+    if (opening.role === 'supplier') entry.supplier += Math.trunc(opening.amount || 0);
+    else entry.customer += Math.trunc(opening.amount || 0);
+  }
+  for (const document of documents || []) {
+    const entry = ensure(document.partyId);
+    const effect = balanceEffect(document);
+    if (effect.side === 'customer') entry.customer += effect.amount;
+    if (effect.side === 'supplier') entry.supplier += effect.amount;
+    entry.documentCount += 1;
+    if (!entry.lastActivity || document.date > entry.lastActivity) entry.lastActivity = document.date;
+  }
+  for (const payment of payments || []) {
+    const entry = ensure(payment.partyId);
+    const amount = Math.trunc(payment.amount || 0);
+    const discount = Math.trunc(payment.discount || 0);
+    if (payment.role === 'customer') {
+      entry.customer += payment.direction === 'out' ? amount : -(amount + discount);
+    } else if (payment.role === 'supplier') {
+      entry.supplier += payment.direction === 'in' ? amount : -(amount + discount);
+    }
+    entry.paymentCount += 1;
+    if (!entry.lastActivity || payment.date > entry.lastActivity) entry.lastActivity = payment.date;
+  }
+  return result;
+}
+
+function bucketFor(daysOverdue) {
+  if (daysOverdue <= 0) return 'notDue';
+  if (daysOverdue <= 30) return 'd1_30';
+  if (daysOverdue <= 60) return 'd31_60';
+  if (daysOverdue <= 90) return 'd61_90';
+  return 'd90plus';
+}
+
+/**
+ * Aging for one party and role. Unallocated credit is applied to the oldest open
+ * invoices first (FIFO). The opening balance is treated as the oldest open item.
+ */
+export function computeAging({ partyId, role, documents, payments, openingBalances, asOf }) {
+  const asOfTime = new Date(`${asOf || new Date().toISOString().slice(0, 10)}T00:00:00Z`).getTime();
+  const type = role === 'supplier' ? 'purchase' : 'sale';
+  const items = [];
+  const opening = (openingBalances || []).find((row) => row.partyId === partyId && row.role === role);
+  if (opening && Math.trunc(opening.amount || 0) > 0) {
+    items.push({
+      kind: 'opening',
+      documentId: opening.id,
+      number: null,
+      date: '1970-01-01',
+      dueDate: '1970-01-01',
+      total: Math.trunc(opening.amount),
+      paid: 0,
+      remaining: Math.trunc(opening.amount),
     });
   }
-  return map;
-}
-
-// Open documents for a party+role with remaining amounts after allocations + FIFO credits.
-export function openDocuments(partyId, role, data) {
-  const debitTypes = role === 'customer' ? ['sale'] : ['purchase'];
-  const creditTypes = role === 'customer' ? ['saleReturn', 'compensation'] : ['purchaseReturn', 'purchaseCredit'];
-  const docs = live(data.documents)
-    .filter((d) => d.partyId === partyId && debitTypes.includes(d.type))
-    .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.createdAt < b.createdAt ? -1 : 1))
-    .map((d) => {
-      const t = documentTotals(d);
-      return { doc: d, total: t.total, remaining: t.total - t.paidNow, dueDate: d.dueDate || d.date };
-    })
-    .filter((x) => x.remaining > 0);
-  // credits: opening negative, return docs unpaid part, payments settle (allocated first)
+  for (const document of documents || []) {
+    if (document.partyId !== partyId || document.type !== type) continue;
+    const totals = computeDocumentTotals(document);
+    const paid = Math.trunc(document.paidNow || 0);
+    items.push({
+      kind: 'document',
+      documentId: document.id,
+      number: document.number,
+      date: document.date,
+      dueDate: document.dueDate || document.date,
+      total: totals.total,
+      paid,
+      remaining: totals.total - paid,
+    });
+  }
+  items.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
   let credit = 0;
-  for (const ob of live(data.openingBalances)) {
-    if (ob.partyId === partyId && ob.role === role && ob.amount < 0) credit += -ob.amount;
-    if (ob.partyId === partyId && ob.role === role && ob.amount > 0) {
-      docs.unshift({ doc: null, total: ob.amount, remaining: ob.amount, dueDate: ob.date || '0000-01-01', opening: true });
-    }
+  for (const payment of payments || []) {
+    if (payment.partyId !== partyId || payment.role !== role) continue;
+    const amount = Math.trunc(payment.amount || 0) + Math.trunc(payment.discount || 0);
+    const isCredit = role === 'customer' ? payment.direction === 'in' : payment.direction === 'out';
+    credit += isCredit ? amount : -amount;
   }
-  for (const doc of live(data.documents)) {
-    if (doc.partyId !== partyId || !creditTypes.includes(doc.type)) continue;
-    const t = documentTotals(doc);
-    credit += t.total - t.paidNow;
-  }
-  const allocated = new Map();
-  for (const p of live(data.payments)) {
-    if (p.partyId !== partyId || p.role !== role) continue;
-    const normal = (role === 'customer' && p.direction === 'in') || (role === 'supplier' && p.direction === 'out');
-    const settle = (p.amount || 0) + (p.discount || 0);
-    if (!normal) { credit -= settle; continue; }
-    let left = settle;
-    for (const a of p.allocations || []) {
-      const use = Math.min(left, a.amount || 0);
-      allocated.set(a.documentId, (allocated.get(a.documentId) || 0) + use);
-      left -= use;
-    }
-    credit += left;
-  }
-  for (const x of docs) {
-    if (x.doc && allocated.has(x.doc.id)) x.remaining -= allocated.get(x.doc.id);
-  }
-  // FIFO: apply remaining credit to oldest first
-  for (const x of docs) {
+  for (const item of items) {
     if (credit <= 0) break;
-    const use = Math.min(credit, Math.max(0, x.remaining));
-    x.remaining -= use;
-    credit -= use;
+    const applied = Math.min(credit, Math.max(0, item.remaining));
+    item.remaining -= applied;
+    credit -= applied;
   }
-  return docs.filter((x) => x.remaining > 0);
+  const buckets = { notDue: 0, d1_30: 0, d31_60: 0, d61_90: 0, d90plus: 0 };
+  let total = 0;
+  const detail = [];
+  for (const item of items) {
+    if (item.remaining <= 0) continue;
+    const dueTime = new Date(`${item.dueDate}T00:00:00Z`).getTime();
+    const daysOverdue = Math.floor((asOfTime - dueTime) / DAY_MS);
+    const bucket = bucketFor(daysOverdue);
+    buckets[bucket] += item.remaining;
+    total += item.remaining;
+    detail.push({ ...item, daysOverdue, bucket });
+  }
+  return { buckets, total, creditRemaining: Math.max(0, credit), items: detail };
 }
 
-export function agingBuckets(partyId, role, data, today) {
-  const buckets = { notDue: 0, d1_30: 0, d31_60: 0, d61_90: 0, d90plus: 0, total: 0 };
-  const todayMs = Date.parse(today + 'T00:00:00Z');
-  for (const x of openDocuments(partyId, role, data)) {
-    const dueMs = Date.parse((x.dueDate || today) + 'T00:00:00Z');
-    const overdue = Math.floor((todayMs - dueMs) / 86400000);
-    if (overdue <= 0) buckets.notDue += x.remaining;
-    else if (overdue <= 30) buckets.d1_30 += x.remaining;
-    else if (overdue <= 60) buckets.d31_60 += x.remaining;
-    else if (overdue <= 90) buckets.d61_90 += x.remaining;
-    else buckets.d90plus += x.remaining;
-    buckets.total += x.remaining;
+/**
+ * Account balances and movements (cash basis).
+ * balance = opening + inflows - outflows, and transfers never change the grand total.
+ */
+export function computeAccountBalances({ accounts, documents, payments, transfers, expenses }) {
+  const movements = new Map();
+  const ensure = (accountId) => {
+    if (!movements.has(accountId)) movements.set(accountId, []);
+    return movements.get(accountId);
+  };
+  for (const payment of payments || []) {
+    if (!payment.accountId) continue;
+    const amount = Math.trunc(payment.amount || 0);
+    const signed = payment.direction === 'in' ? amount : -amount;
+    ensure(payment.accountId).push({
+      date: payment.date,
+      kind: payment.direction === 'in' ? 'collection' : 'payment',
+      refId: payment.id,
+      partyId: payment.partyId,
+      division: payment.division,
+      amount: signed,
+    });
   }
-  return buckets;
+  for (const document of documents || []) {
+    const paidNow = Math.trunc(document.paidNow || 0);
+    if (!paidNow || !document.paidAccountId) continue;
+    let signed = 0;
+    if (document.type === 'sale') signed = paidNow;
+    else if (document.type === 'purchase') signed = -paidNow;
+    else if (document.type === 'saleReturn') signed = -paidNow;
+    else if (document.type === 'purchaseReturn') signed = paidNow;
+    if (!signed) continue;
+    ensure(document.paidAccountId).push({
+      date: document.date,
+      kind: 'documentPaid',
+      refId: document.id,
+      partyId: document.partyId,
+      division: document.division,
+      number: document.number,
+      documentType: document.type,
+      amount: signed,
+    });
+  }
+  for (const expense of expenses || []) {
+    if (!expense.accountId) continue;
+    ensure(expense.accountId).push({
+      date: expense.date,
+      kind: 'expense',
+      refId: expense.id,
+      division: expense.scope,
+      amount: -Math.trunc(expense.amount || 0),
+    });
+  }
+  for (const transfer of transfers || []) {
+    const amount = Math.trunc(transfer.amount || 0);
+    ensure(transfer.fromAccountId).push({ date: transfer.date, kind: 'transferOut', refId: transfer.id, amount: -amount });
+    ensure(transfer.toAccountId).push({ date: transfer.date, kind: 'transferIn', refId: transfer.id, amount });
+  }
+  const result = new Map();
+  let treasuryTotal = 0;
+  for (const account of accounts || []) {
+    const rows = (movements.get(account.id) || []).slice().sort((a, b) => {
+      if (a.date !== b.date) return a.date < b.date ? -1 : 1;
+      return String(a.refId) < String(b.refId) ? -1 : 1;
+    });
+    let balance = Math.trunc(account.openingBalance || 0);
+    const running = rows.map((row) => {
+      balance += row.amount;
+      return { ...row, balanceAfter: balance };
+    });
+    result.set(account.id, {
+      accountId: account.id,
+      opening: Math.trunc(account.openingBalance || 0),
+      balance,
+      inflows: rows.filter((row) => row.amount > 0).reduce((sum, row) => sum + row.amount, 0),
+      outflows: rows.filter((row) => row.amount < 0).reduce((sum, row) => sum + row.amount, 0),
+      movements: running,
+    });
+    treasuryTotal += balance;
+  }
+  return { accounts: result, treasuryTotal };
 }
 
-// Treasury: balance per account. Returns Map accountId -> piasters.
-export function accountBalances(data) {
-  const map = new Map();
-  for (const a of live(data.accounts)) map.set(a.id, a.openingBalance || 0);
-  const add = (id, amt) => { if (id && map.has(id)) map.set(id, map.get(id) + amt); };
-  for (const doc of live(data.documents)) {
-    const paid = doc.paidNow || 0;
-    if (!paid || !doc.paidAccountId) continue;
-    if (doc.type === 'sale') add(doc.paidAccountId, paid);
-    else if (doc.type === 'purchase') add(doc.paidAccountId, -paid);
-    else if (doc.type === 'saleReturn' || doc.type === 'compensation') add(doc.paidAccountId, -paid);
-    else if (doc.type === 'purchaseReturn' || doc.type === 'purchaseCredit') add(doc.paidAccountId, paid);
+/** Statement rows for one party and role, oldest first, with a running balance. */
+export function buildStatement({ partyId, role, documents, payments, openingBalances }) {
+  const rows = [];
+  const opening = (openingBalances || []).find((row) => row.partyId === partyId && row.role === role);
+  if (opening && Math.trunc(opening.amount || 0) !== 0) {
+    rows.push({
+      date: opening.createdAt ? String(opening.createdAt).slice(0, 10) : '1970-01-01',
+      kind: 'opening',
+      refId: opening.id,
+      label: 'openingBalance',
+      debit: Math.trunc(opening.amount),
+      credit: 0,
+    });
   }
-  for (const p of live(data.payments)) {
-    add(p.accountId, p.direction === 'in' ? (p.amount || 0) : -(p.amount || 0));
+  const wanted = role === 'supplier'
+    ? ['purchase', 'purchaseReturn', 'purchaseCredit']
+    : ['sale', 'saleReturn', 'compensation'];
+  for (const document of documents || []) {
+    if (document.partyId !== partyId || !wanted.includes(document.type)) continue;
+    const totals = computeDocumentTotals(document);
+    const paidNow = Math.trunc(document.paidNow || 0);
+    if (role === 'customer') {
+      if (document.type === 'sale') {
+        rows.push({ date: document.date, kind: 'document', refId: document.id, number: document.number, documentType: document.type, label: 'sale', debit: totals.total, credit: 0 });
+        if (paidNow) rows.push({ date: document.date, kind: 'paidNow', refId: document.id, number: document.number, label: 'paidNow', debit: 0, credit: paidNow });
+      } else {
+        rows.push({ date: document.date, kind: 'document', refId: document.id, number: document.number, documentType: document.type, label: document.type, debit: 0, credit: totals.total });
+        if (paidNow) rows.push({ date: document.date, kind: 'paidNow', refId: document.id, number: document.number, label: 'refundPaid', debit: paidNow, credit: 0 });
+      }
+    } else if (document.type === 'purchase') {
+      rows.push({ date: document.date, kind: 'document', refId: document.id, number: document.number, documentType: document.type, label: 'purchase', debit: 0, credit: totals.total });
+      if (paidNow) rows.push({ date: document.date, kind: 'paidNow', refId: document.id, number: document.number, label: 'paidNow', debit: paidNow, credit: 0 });
+    } else {
+      rows.push({ date: document.date, kind: 'document', refId: document.id, number: document.number, documentType: document.type, label: document.type, debit: totals.total, credit: 0 });
+      if (paidNow) rows.push({ date: document.date, kind: 'paidNow', refId: document.id, number: document.number, label: 'refundReceived', debit: 0, credit: paidNow });
+    }
   }
-  for (const e of live(data.expenses)) add(e.accountId, -(e.amount || 0));
-  for (const tr of live(data.transfers)) {
-    add(tr.fromAccountId, -(tr.amount || 0));
-    add(tr.toAccountId, tr.amount || 0);
+  for (const payment of payments || []) {
+    if (payment.partyId !== partyId || payment.role !== role) continue;
+    const amount = Math.trunc(payment.amount || 0);
+    const discount = Math.trunc(payment.discount || 0);
+    const isCredit = role === 'customer' ? payment.direction === 'in' : payment.direction === 'out';
+    if (isCredit) {
+      rows.push({ date: payment.date, kind: 'payment', refId: payment.id, label: payment.direction === 'in' ? 'collection' : 'payment', debit: 0, credit: amount + discount });
+    } else {
+      rows.push({ date: payment.date, kind: 'payment', refId: payment.id, label: 'refund', debit: amount, credit: 0 });
+    }
   }
-  return map;
+  rows.sort((a, b) => {
+    if (a.date !== b.date) return a.date < b.date ? -1 : 1;
+    return String(a.refId) < String(b.refId) ? -1 : 1;
+  });
+  let balance = 0;
+  return rows.map((row) => {
+    balance += row.debit - row.credit;
+    return { ...row, balanceAfter: balance };
+  });
+}
+
+/** Total balance of every account on one division plus shared ones, for one division's treasury. */
+export function sumAccountBalances(accountBalances, accounts, division) {
+  let total = 0;
+  for (const account of accounts || []) {
+    if (account.division !== 'shared' && account.division !== division) continue;
+    const entry = accountBalances.get(account.id);
+    if (entry) total += entry.balance;
+  }
+  return total;
+}
+
+/** Rounds a share of a document to piasters, used by item-profitability reporting. */
+export function shareOf(amount, part, whole) {
+  if (!whole) return 0;
+  return divRoundHalfUp(Math.trunc(amount) * Math.trunc(part), Math.trunc(whole));
 }

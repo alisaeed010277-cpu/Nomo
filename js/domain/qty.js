@@ -1,24 +1,55 @@
-// Quantity: integer thousandths (qty3 = qty * 1000).
-import { normalizeDigits, roundHalfUp } from './money.js';
-export function parseQty(input) {
-  const s = normalizeDigits(input).trim();
-  if (s === '' || s === '-' || s === '.') return null;
-  if (!/^-?\d*(\.\d{0,3})?$/.test(s)) return null;
-  const neg = s.startsWith('-');
-  const [intPart, decPart = ''] = s.replace('-', '').split('.');
-  const v = parseInt(intPart || '0', 10) * 1000 + parseInt((decPart + '000').slice(0, 3) || '0', 10);
-  return neg ? -v : v;
+// Quantities are integer thousandths (qty3 = qty * 1000) of the line's chosen unit.
+// Conversion to the base unit happens only when a stock movement is written.
+
+import { parseScaled, divRoundHalfUp, groupThousands, toArabicDigits } from './money.js';
+import { itemAltUnits } from '../config/divisions.js';
+
+export function parseQty3(input) {
+  return parseScaled(input, 3);
 }
-export function formatQty(qty3) {
-  const neg = qty3 < 0;
-  const abs = Math.abs(qty3);
+
+/** Factor of a unit name inside an item: 1 for the base unit, the alt factor otherwise. */
+export function unitFactor(item, unitName) {
+  if (!item) return 1;
+  if (!unitName || unitName === item.baseUnit) return 1;
+  const units = Array.isArray(item.altUnits) && item.altUnits.length
+    ? item.altUnits
+    : itemAltUnits(item.division, item.attrs);
+  const found = units.find((unit) => unit.name === unitName);
+  return found && Number(found.factor) > 0 ? Number(found.factor) : 1;
+}
+
+/** Line quantity converted to base units, in thousandths. */
+export function toBaseQty3(item, qty3, unitName) {
+  return Math.trunc(qty3) * Math.trunc(unitFactor(item, unitName));
+}
+
+/** Base quantity back to a display unit. */
+export function fromBaseQty3(item, baseQty3, unitName) {
+  return divRoundHalfUp(Math.trunc(baseQty3), Math.trunc(unitFactor(item, unitName)));
+}
+
+/** qty3 -> plain string with up to three decimals, trailing zeros trimmed. */
+export function qty3ToPlain(qty3) {
+  const value = Math.trunc(Number(qty3) || 0);
+  const sign = value < 0 ? '-' : '';
+  const abs = Math.abs(value);
   const whole = Math.floor(abs / 1000);
-  const frac = abs % 1000;
-  let body = whole.toLocaleString('en-US');
-  if (frac) body += '.' + String(frac).padStart(3, '0').replace(/0+$/, '');
-  return (neg ? '-' : '') + body;
+  const fraction = String(abs % 1000).padStart(3, '0').replace(/0+$/, '');
+  return fraction ? `${sign}${whole}.${fraction}` : `${sign}${whole}`;
 }
-// Convert qty expressed in an alt unit to base-unit qty3. factor = base units per alt unit.
-export function altToBaseQty3(qty3InAlt, factor) {
-  return roundHalfUp(qty3InAlt * factor);
+
+export function formatQty(qty3, options = {}) {
+  const plain = groupThousands(qty3ToPlain(qty3));
+  const text = options.digits === 'arabic' ? toArabicDigits(plain) : plain;
+  const signed = qty3 < 0 ? `\u2066${text}\u2069` : text;
+  return options.unit ? `${signed} ${options.unit}` : signed;
+}
+
+export function unitsForItem(item) {
+  if (!item) return [];
+  const extra = Array.isArray(item.altUnits) && item.altUnits.length
+    ? item.altUnits
+    : itemAltUnits(item.division, item.attrs);
+  return [{ name: item.baseUnit, factor: 1 }, ...extra.filter((unit) => unit.name !== item.baseUnit)];
 }

@@ -1,270 +1,565 @@
-// Central store: in-memory cache of source stores + atomic writes with audit & outbox.
-// Derived data (stock replay, balances, aggregates) is rebuilt locally, never synced/backed up.
-import { Db, SOURCE_STORES, SCHEMA_VERSION, saveSnapshot, latestSnapshot } from './db.js';
+// The business store: every write goes through here so that base fields, the outbox,
+// the audit trail and document numbering are always consistent.
+
+import { SYNCED_STORES, SCHEMA_VERSION } from './db.js';
+import { normalizeArabic } from './domain/search.js';
+import { computeDocumentTotals } from './domain/ledger.js';
+import { computePartyBalances, computeAccountBalances } from './domain/ledger.js';
 import { replayStock } from './domain/stock.js';
-import { auditRecord } from './audit.js';
-import { outboxRecord } from './sync/outbox.js';
-import { getCurrentUser } from './auth/permissions.js';
-import { DIVISION_CONFIG, DOC_TYPE_PREFIX } from './config/divisions.js';
-import { SHARED_CATEGORIES_DEFAULT, DIRECT_CATEGORIES_DEFAULT } from './i18n/ar.js';
+import { DOCUMENT_TYPE_CODE, DIVISION_IDS, DIVISIONS, SHARED } from './config/divisions.js';
+import { makeAuditRow } from './audit.js';
+import { unitsForItem } from './domain/qty.js';
 
-export const DEMO_FLAG_KEY = 'pt-demo-mode';
-export function isDemoMode() {
-  try { return localStorage.getItem(DEMO_FLAG_KEY) === '1'; } catch { return false; }
+export class StoreError extends Error {
+  constructor(code, details) {
+    super(code);
+    this.name = 'StoreError';
+    this.code = code;
+    this.details = details || null;
+  }
 }
 
-function uuid() {
-  if (crypto.randomUUID) return crypto.randomUUID();
-  const b = crypto.getRandomValues(new Uint8Array(16));
-  b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80;
-  const h = [...b].map((x) => x.toString(16).padStart(2, '0')).join('');
-  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+export function newId() {
+  if (globalThis.crypto && typeof globalThis.crypto.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID();
+  }
+  return `id-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
-export const newId = uuid;
-export const nowIso = () => new Date().toISOString();
-export const todayStr = () => {
-  const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+
+export const DEFAULT_SETTINGS = {
+  public: {
+    businessName: 'تجارة مستلزمات الدواجن',
+    logoDataUrl: '',
+    phone: '',
+    address: '',
+  },
+  private: {
+    digits: 'western',
+    theme: 'auto',
+    negativeStockAllowed: true,
+    chicksDefaultTracksStock: true,
+    nearExpiryThresholds: [30, 60, 90],
+    categories: {
+      shared: ['إيجار', 'رواتب', 'كهرباء ومياه', 'اتصالات وإنترنت', 'صيانة', 'مواصلات', 'أخرى'],
+      direct: {
+        chicks: ['نقل', 'تحميل وتفريغ', 'عمولات', 'تالف وفاقد', 'أخرى'],
+        feed: ['نقل', 'تحميل وتفريغ', 'عمولات', 'تالف وفاقد', 'أخرى'],
+        meds: ['نقل', 'تحميل وتفريغ', 'عمولات', 'تالف وفاقد', 'أخرى'],
+      },
+    },
+    quickUnlock: { enabled: false, salt: '', hash: '', iterations: 0 },
+    divisionNames: { chicks: 'الكتاكيت', feed: 'العلف', meds: 'الأدوية' },
+  },
 };
 
-class Store {
-  constructor() {
-    this.data = {};
-    for (const s of SOURCE_STORES) this.data[s] = [];
-    this.meta = null;
-    this.settings = null;
-    this.stock = null;
-    this.listeners = new Set();
-    this.demo = false;
-    this.recovered = false;
-  }
-  onChange(fn) { this.listeners.add(fn); return () => this.listeners.delete(fn); }
-  emit() { for (const fn of this.listeners) fn(); }
+const STORE_VALIDATORS = {
+  parties(data) {
+    if (!data.name || !String(data.name).trim()) throw new StoreError('validation.partyNameRequired');
+    if (!DIVISION_IDS.includes(data.division)) throw new StoreError('validation.divisionRequired');
+    if (!data.isCustomer && !data.isSupplier) throw new StoreError('validation.partyRoleRequired');
+  },
+  items(data) {
+    if (!data.name || !String(data.name).trim()) throw new StoreError('validation.itemNameRequired');
+    if (!DIVISION_IDS.includes(data.division)) throw new StoreError('validation.divisionRequired');
+    if (!data.baseUnit) throw new StoreError('validation.baseUnitRequired');
+  },
+  accounts(data) {
+    if (!data.name || !String(data.name).trim()) throw new StoreError('validation.accountNameRequired');
+    if (!['cash', 'bank'].includes(data.kind)) throw new StoreError('validation.accountKindRequired');
+  },
+  expenses(data) {
+    if (!Number.isInteger(data.amount) || data.amount <= 0) throw new StoreError('validation.amountRequired');
+    if (!data.date) throw new StoreError('validation.dateRequired');
+    if (!data.accountId) throw new StoreError('validation.accountRequired');
+  },
+  transfers(data) {
+    if (!Number.isInteger(data.amount) || data.amount <= 0) throw new StoreError('validation.amountRequired');
+    if (!data.fromAccountId || !data.toAccountId) throw new StoreError('validation.accountRequired');
+    if (data.fromAccountId === data.toAccountId) throw new StoreError('validation.transferSameAccount');
+  },
+  payments(data) {
+    if (!Number.isInteger(data.amount) || data.amount <= 0) throw new StoreError('validation.amountRequired');
+    if (!data.partyId) throw new StoreError('validation.partyRequired');
+    if (!data.accountId) throw new StoreError('validation.accountRequired');
+    if (!['in', 'out'].includes(data.direction)) throw new StoreError('validation.directionRequired');
+  },
+  openingBalances(data) {
+    if (!data.partyId) throw new StoreError('validation.partyRequired');
+    if (!Number.isInteger(data.amount)) throw new StoreError('validation.amountRequired');
+  },
+};
 
-  async init() {
-    this.demo = isDemoMode();
-    this.db = await Db.open(this.demo ? 'ptDemo' : 'ptApp');
-    await this.loadAll();
-    if (!this.meta) {
-      // Completely empty DB: silent auto-recovery from snapshot (real mode only).
-      if (!this.demo) {
-        const snap = await latestSnapshot().catch(() => null);
-        if (snap && snap.payload && snap.payload.stores) {
-          await this.replaceAll(snap.payload.stores, { skipGuard: true });
-          await this.loadAll();
-          this.recovered = true;
-        }
+/**
+ * Validates a document against its division rules.
+ * Returns { ok, errors: [{ code, field, index }], warnings: [{ code, field, index }] }.
+ */
+export function validateDocument(input, context = {}) {
+  const errors = [];
+  const warnings = [];
+  const items = context.items || [];
+  const parties = context.parties || [];
+  const options = context.options || {};
+  const push = (list, code, field, index) => list.push({ code, field, index: index === undefined ? null : index });
+  if (!DIVISION_IDS.includes(input.division)) push(errors, 'validation.divisionRequired', 'division');
+  if (!DOCUMENT_TYPE_CODE[input.type]) push(errors, 'validation.typeRequired', 'type');
+  if (!input.date) push(errors, 'validation.dateRequired', 'date');
+  const party = parties.find((row) => row.id === input.partyId);
+  if (!party) push(errors, 'validation.partyRequired', 'partyId');
+  else if (party.division !== input.division) push(errors, 'validation.partyWrongDivision', 'partyId');
+  else if (input.type === 'sale' || input.type === 'saleReturn' || input.type === 'compensation') {
+    if (!party.isCustomer) push(errors, 'validation.partyNotCustomer', 'partyId');
+  } else if (input.type === 'purchase' || input.type === 'purchaseReturn' || input.type === 'purchaseCredit') {
+    if (!party.isSupplier) push(errors, 'validation.partyNotSupplier', 'partyId');
+  }
+  const lines = Array.isArray(input.lines) ? input.lines : [];
+  if (lines.length === 0 && input.type !== 'purchaseCredit') push(errors, 'validation.linesRequired', 'lines');
+  const divisionConfig = DIVISIONS[input.division];
+  lines.forEach((line, index) => {
+    const item = items.find((row) => row.id === line.itemId);
+    if (!item) {
+      push(errors, 'validation.itemRequired', 'lines', index);
+      return;
+    }
+    if (item.division !== input.division) push(errors, 'validation.itemWrongDivision', 'lines', index);
+    if (!Number.isInteger(line.qty3) || line.qty3 <= 0) push(errors, 'validation.qtyRequired', 'lines', index);
+    if (!Number.isInteger(line.unitPrice) || line.unitPrice < 0) push(errors, 'validation.priceRequired', 'lines', index);
+    const unitNames = unitsForItem(item).map((unit) => unit.name);
+    if (line.unit && !unitNames.includes(line.unit)) push(errors, 'validation.unitUnknown', 'lines', index);
+    if (divisionConfig && divisionConfig.lotRequiredOnPurchase && input.type === 'purchase') {
+      const missingLot = !line.lotNo || !line.expiry;
+      if (missingLot) {
+        if (options.allowMissingLot) push(warnings, 'validation.lotMissingLegacy', 'lines', index);
+        else push(errors, 'validation.lotRequired', 'lines', index);
       }
     }
-    if (!this.meta) await this.bootstrap();
-    this.rebuildDerived();
-    return this;
+    if (divisionConfig && divisionConfig.lotRequiredOnPurchase && input.type === 'purchaseReturn' && !line.lotNo) {
+      push(warnings, 'validation.lotMissingLegacy', 'lines', index);
+    }
+  });
+  if (input.paidNow && !input.paidAccountId) push(errors, 'validation.paidAccountRequired', 'paidAccountId');
+  if (input.paidNow && (!Number.isInteger(input.paidNow) || input.paidNow < 0)) push(errors, 'validation.amountRequired', 'paidNow');
+  return { ok: errors.length === 0, errors, warnings };
+}
+
+export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
+  const now = clock || (() => new Date().toISOString());
+  const localDeviceCode = deviceCode || 'A';
+  let cache = null;
+  let derivedCache = null;
+
+  function invalidate() {
+    cache = null;
+    derivedCache = null;
   }
 
-  async loadAll() {
-    for (const s of SOURCE_STORES) this.data[s] = await this.db.getAll(s);
-    const metas = await this.db.getAll('meta');
-    this.meta = metas.find((m) => m.id === 'meta') || null;
-    this.settings = this.data.settings.find((s) => s.id === 'settings' && !s.deletedAt) || null;
-  }
-
-  async bootstrap() {
-    const deviceId = uuid();
-    this.meta = {
-      id: 'meta', schemaVersion: SCHEMA_VERSION, deviceId, deviceCode: 'A',
-      installedAt: nowIso(), lastBackupAt: null, lastSyncSeq: 0, hasSyncedBefore: false,
-      quickUnlock: null,
-    };
-    const settings = this.baseFields({
-      id: 'settings', businessName: '', logo: null,
-      sharedCategories: [...SHARED_CATEGORIES_DEFAULT],
-      directCategories: [...DIRECT_CATEGORIES_DEFAULT],
-      allowNegativeStock: true, nearExpiryDays: [30, 60, 90],
-      closedMonths: [], divisionNames: {}, divisionColours: {},
-    });
-    const cash = this.baseFields({
-      name: 'الخزينة الرئيسية', kind: 'cash', scope: 'shared', openingBalance: 0, active: true,
-    });
-    await this.db.write([
-      { store: 'meta', record: this.meta },
-      { store: 'settings', record: settings },
-      { store: 'accounts', record: cash },
-    ]);
-    await this.loadAll();
-  }
-
-  baseFields(fields) {
-    const user = getCurrentUser();
+  function stampCreate(data) {
+    const timestamp = now();
     return {
-      id: uuid(), createdAt: nowIso(), updatedAt: nowIso(),
-      createdBy: user.id, updatedBy: user.id,
-      deviceId: this.meta ? this.meta.deviceId : 'unknown',
-      deletedAt: null, rev: 1, ...fields,
+      ...data,
+      id: data.id || newId(),
+      createdAt: timestamp,
+      updatedAt: timestamp,
+      createdBy: userId,
+      updatedBy: userId,
+      deviceId,
+      deletedAt: null,
+      rev: 1,
     };
   }
 
-  rebuildDerived() {
-    const items = new Map(this.data.items.filter((i) => !i.deletedAt).map((i) => [i.id, i]));
-    this.stock = replayStock(this.data.documents, items);
+  function stampUpdate(existing, patch) {
+    const timestamp = now();
+    const merged = { ...existing, ...patch };
+    merged.id = existing.id;
+    merged.createdAt = existing.createdAt;
+    merged.createdBy = existing.createdBy;
+    merged.updatedAt = timestamp;
+    merged.updatedBy = userId;
+    merged.deviceId = deviceId;
+    merged.rev = (existing.rev || 1) + 1;
+    merged.deletedAt = patch.deletedAt !== undefined ? patch.deletedAt : (existing.deletedAt || null);
+    return merged;
   }
 
-  live(store) { return this.data[store].filter((r) => !r.deletedAt); }
-  byId(store, id) { return this.data[store].find((r) => r.id === id) || null; }
-
-  isMonthClosed(date) {
-    const month = (date || '').slice(0, 7);
-    return !!(this.settings && (this.settings.closedMonths || []).includes(month));
+  function outboxRow(storeName, record, op) {
+    return {
+      id: newId(),
+      store: storeName,
+      recordId: record.id,
+      rev: record.rev,
+      op: op || (record.deletedAt ? 'delete' : 'put'),
+      at: record.updatedAt,
+      body: record,
+    };
   }
 
-  // Create or update a record atomically with audit + outbox.
-  async save(store, fields, opts = {}) {
-    const existing = fields.id ? this.byId(store, fields.id) : null;
-    const user = getCurrentUser();
-    let record;
-    if (existing) {
-      record = {
-        ...existing, ...fields,
-        updatedAt: nowIso(), updatedBy: user.id, rev: (existing.rev || 1) + 1,
-        // immutable fields
-        createdAt: existing.createdAt, createdBy: existing.createdBy,
-      };
-      if (store === 'documents') {
-        record.division = existing.division; record.type = existing.type; record.number = existing.number;
-      }
-    } else {
-      record = this.baseFields(fields);
-    }
-    const writes = [{ store, record }];
-    if (!opts.skipAudit) {
-      const audit = auditRecord({
-        userId: user.id, deviceId: this.meta.deviceId,
-        action: existing ? 'update' : 'create', entity: store, entityId: record.id,
-        division: record.division || record.scope || null,
-        summary: opts.summary || record.name || record.number || '',
-        before: existing ? stripForAudit(existing) : null,
-      });
-      writes.push({ store: 'auditLog', record: audit });
-    }
-    if (store !== 'auditLog') writes.push({ store: 'outbox', record: outboxRecord(store, record) });
-    await this.db.write(writes);
-    this.upsertCache(store, record);
-    if (writes.some((w) => w.store === 'auditLog')) {
-      const a = writes.find((w) => w.store === 'auditLog').record;
-      this.upsertCache('auditLog', a);
-    }
-    if (store === 'settings') this.settings = record;
-    this.rebuildDerived();
-    this.emit();
-    this.maybePersist();
-    return record;
-  }
-
-  async softDelete(store, id, summary) {
-    const existing = this.byId(store, id);
-    if (!existing) return;
-    const user = getCurrentUser();
-    const record = { ...existing, deletedAt: nowIso(), updatedAt: nowIso(), updatedBy: user.id, rev: (existing.rev || 1) + 1 };
-    const audit = auditRecord({
-      userId: user.id, deviceId: this.meta.deviceId, action: 'delete',
-      entity: store, entityId: id, division: record.division || record.scope || null,
-      summary: summary || record.name || record.number || '', before: stripForAudit(existing),
+  async function auditInside(tx, { action, entity, entityId, division, summary, before }) {
+    const at = now();
+    const row = makeAuditRow({
+      id: newId(),
+      at,
+      userId,
+      deviceId,
+      action,
+      entity,
+      entityId,
+      division,
+      summary,
+      before,
     });
-    await this.db.write([
-      { store, record },
-      { store: 'auditLog', record: audit },
-      { store: 'outbox', record: outboxRecord(store, record) },
-    ]);
-    this.upsertCache(store, record);
-    this.upsertCache('auditLog', audit);
-    this.rebuildDerived();
-    this.emit();
+    await tx.put('auditLog', row);
+    return row;
+  }
+
+  async function list(storeName, options = {}) {
+    const rows = await db.getAll(storeName);
+    const filtered = options.includeDeleted ? rows : rows.filter((row) => !row.deletedAt);
+    if (options.division) return filtered.filter((row) => row.division === options.division);
+    return filtered;
+  }
+
+  async function get(storeName, id) {
+    const row = await db.get(storeName, id);
+    if (!row || row.deletedAt) return null;
+    return row;
+  }
+
+  async function create(storeName, data) {
+    const validator = STORE_VALIDATORS[storeName];
+    if (validator) validator(data);
+    const record = stampCreate(data);
+    await db.tx([storeName, 'outbox', 'auditLog'], 'readwrite', async (tx) => {
+      await tx.put(storeName, record);
+      await tx.put('outbox', outboxRow(storeName, record, 'put'));
+      await auditInside(tx, {
+        action: 'create',
+        entity: storeName,
+        entityId: record.id,
+        division: record.division || record.scope || null,
+        summary: `${storeName}: ${record.name || record.number || record.id}`,
+      });
+    });
+    invalidate();
     return record;
   }
 
-  upsertCache(store, record) {
-    const arr = this.data[store];
-    const i = arr.findIndex((r) => r.id === record.id);
-    if (i >= 0) arr[i] = record; else arr.push(record);
-  }
-
-  // Document numbering inside one IDB transaction: prefix+type+deviceCode+sequence.
-  async nextDocumentNumber(division, type) {
-    const cfg = DIVISION_CONFIG[division];
-    const key = `${division}|${type}`;
-    const counter = this.data.counters.find((c) => c.id === key);
-    const seq = (counter ? counter.seq : 0) + 1;
-    const record = counter
-      ? { ...counter, seq, rev: (counter.rev || 1) + 1, updatedAt: nowIso() }
-      : this.baseFields({ id: key, seq });
-    await this.db.write([{ store: 'counters', record }]);
-    this.upsertCache('counters', record);
-    return `${cfg.prefix}-${DOC_TYPE_PREFIX[type]}-${this.meta.deviceCode}-${String(seq).padStart(4, '0')}`;
-  }
-
-  async saveMeta(patch) {
-    this.meta = { ...this.meta, ...patch };
-    await this.db.write([{ store: 'meta', record: this.meta }]);
-  }
-
-  // Replace all source stores (import/restore). Empty-write guard unless skipGuard.
-  async replaceAll(stores, opts = {}) {
-    const currentCount = SOURCE_STORES.reduce((a, s) => a + this.live(s).length, 0);
-    const incomingCount = SOURCE_STORES.reduce((a, s) => a + ((stores[s] || []).filter((r) => !r.deletedAt).length), 0);
-    if (!opts.skipGuard && currentCount > 0 && incomingCount === 0) {
-      throw new Error('empty-write-guard');
-    }
-    if (!this.demo && !opts.skipSnapshot) {
-      await saveSnapshot('pre-risky', this.snapshotPayload()).catch(() => {});
-    }
-    await this.db.clearStores(SOURCE_STORES);
-    const writes = [];
-    for (const s of SOURCE_STORES) {
-      for (const record of stores[s] || []) writes.push({ store: s, record });
-    }
-    // write in chunks to keep transactions manageable
-    for (let i = 0; i < writes.length; i += 500) {
-      await this.db.write(writes.slice(i, i + 500));
-    }
-    await this.loadAll();
-    if (!this.settings) {
-      const settings = this.baseFields({
-        id: 'settings', businessName: '', logo: null,
-        sharedCategories: [...SHARED_CATEGORIES_DEFAULT],
-        directCategories: [...DIRECT_CATEGORIES_DEFAULT],
-        allowNegativeStock: true, nearExpiryDays: [30, 60, 90], closedMonths: [],
-        divisionNames: {}, divisionColours: {},
+  async function update(storeName, id, patch, options = {}) {
+    const existing = await get(storeName, id);
+    if (!existing) throw new StoreError('validation.recordNotFound');
+    const merged = stampUpdate(existing, patch);
+    const validator = STORE_VALIDATORS[storeName];
+    if (validator) validator(merged);
+    await db.tx([storeName, 'outbox', 'auditLog'], 'readwrite', async (tx) => {
+      await tx.put(storeName, merged);
+      await tx.put('outbox', outboxRow(storeName, merged, 'put'));
+      await auditInside(tx, {
+        action: 'update',
+        entity: storeName,
+        entityId: merged.id,
+        division: merged.division || merged.scope || null,
+        summary: options.summary || `${storeName}: ${merged.name || merged.number || merged.id}`,
+        before: existing,
       });
-      await this.db.write([{ store: 'settings', record: settings }]);
-      await this.loadAll();
+    });
+    invalidate();
+    return merged;
+  }
+
+  async function remove(storeName, id, options = {}) {
+    const existing = await get(storeName, id);
+    if (!existing) throw new StoreError('validation.recordNotFound');
+    if (options.confirmText !== undefined && String(options.confirmText).trim() !== String(options.expected || existing.name || existing.number || '').trim()) {
+      throw new StoreError('validation.confirmMismatch');
     }
-    this.rebuildDerived();
-    this.emit();
+    const tombstone = stampUpdate(existing, { deletedAt: now() });
+    await db.tx([storeName, 'outbox', 'auditLog'], 'readwrite', async (tx) => {
+      await tx.put(storeName, tombstone);
+      await tx.put('outbox', outboxRow(storeName, tombstone, 'delete'));
+      await auditInside(tx, {
+        action: 'delete',
+        entity: storeName,
+        entityId: tombstone.id,
+        division: tombstone.division || tombstone.scope || null,
+        summary: options.summary || `delete ${storeName}: ${tombstone.name || tombstone.number || tombstone.id}`,
+        before: existing,
+      });
+    });
+    invalidate();
+    return tombstone;
   }
 
-  snapshotPayload() {
-    const stores = {};
-    for (const s of SOURCE_STORES) stores[s] = this.data[s];
-    return { schemaVersion: SCHEMA_VERSION, exportedAt: nowIso(), stores };
+  async function nextNumberInTx(tx, division, type) {
+    const prefix = DIVISIONS[division] ? DIVISIONS[division].prefix : 'XX';
+    const code = DOCUMENT_TYPE_CODE[type];
+    const metaKey = `seq:${division}:${type}`;
+    const row = await tx.get('meta', metaKey);
+    const next = (row && Number(row.value) ? Number(row.value) : 0) + 1;
+    await tx.put('meta', { key: metaKey, value: next });
+    return `${prefix}-${code}-${localDeviceCode}-${String(next).padStart(4, '0')}`;
   }
 
-  async maybePersist() {
-    if (this._persistAsked) return;
-    this._persistAsked = true;
-    try {
-      if (navigator.storage && navigator.storage.persist) await navigator.storage.persist();
-    } catch { /* ignore */ }
+  async function createDocument(input) {
+    const context = { items: await list('items'), parties: await list('parties'), options: input.__options || {} };
+    const payload = { ...input };
+    delete payload.__options;
+    const validation = validateDocument(payload, context);
+    if (!validation.ok) throw new StoreError('validation.documentInvalid', validation);
+    const record = await db.tx(['documents', 'outbox', 'auditLog', 'meta'], 'readwrite', async (tx) => {
+      const number = await nextNumberInTx(tx, payload.division, payload.type);
+      const created = stampCreate({
+        ...payload,
+        number,
+        status: 'posted',
+        lines: payload.lines.map((line, index) => ({ ...line, index })),
+      });
+      await tx.put('documents', created);
+      await tx.put('outbox', outboxRow('documents', created, 'put'));
+      await auditInside(tx, {
+        action: 'create',
+        entity: 'documents',
+        entityId: created.id,
+        division: created.division,
+        summary: `${created.type} ${created.number}`,
+      });
+      return created;
+    });
+    invalidate();
+    return { record, warnings: validation.warnings };
   }
-  async storagePersisted() {
-    try {
-      if (navigator.storage && navigator.storage.persisted) return await navigator.storage.persisted();
-    } catch { /* ignore */ }
-    return false;
+
+  async function updateDocument(id, patch, options = {}) {
+    const existing = await get('documents', id);
+    if (!existing) throw new StoreError('validation.recordNotFound');
+    const clean = { ...patch };
+    delete clean.id;
+    delete clean.division;
+    delete clean.type;
+    delete clean.number;
+    delete clean.createdAt;
+    delete clean.createdBy;
+    delete clean.status;
+    const merged = { ...existing, ...clean };
+    const validation = validateDocument(merged, {
+      items: await list('items'),
+      parties: await list('parties'),
+      options: { allowMissingLot: true, ...(options.validation || {}) },
+    });
+    if (!validation.ok) throw new StoreError('validation.documentInvalid', validation);
+    const record = await db.tx(['documents', 'outbox', 'auditLog'], 'readwrite', async (tx) => {
+      const updated = stampUpdate(existing, clean);
+      await tx.put('documents', updated);
+      await tx.put('outbox', outboxRow('documents', updated, 'put'));
+      await auditInside(tx, {
+        action: 'update',
+        entity: 'documents',
+        entityId: updated.id,
+        division: updated.division,
+        summary: `${updated.type} ${updated.number}`,
+        before: existing,
+      });
+      return updated;
+    });
+    invalidate();
+    return { record, warnings: validation.warnings };
   }
+
+  async function deleteDocument(id, confirmNumber) {
+    const existing = await get('documents', id);
+    if (!existing) throw new StoreError('validation.recordNotFound');
+    if (String(confirmNumber || '').trim() !== existing.number) throw new StoreError('validation.confirmMismatch');
+    const tombstone = stampUpdate(existing, { deletedAt: now() });
+    await db.tx(['documents', 'outbox', 'auditLog'], 'readwrite', async (tx) => {
+      await tx.put('documents', tombstone);
+      await tx.put('outbox', outboxRow('documents', tombstone, 'delete'));
+      await auditInside(tx, {
+        action: 'delete',
+        entity: 'documents',
+        entityId: tombstone.id,
+        division: tombstone.division,
+        summary: `${existing.type} ${existing.number}`,
+        before: existing,
+      });
+    });
+    invalidate();
+    return tombstone;
+  }
+
+  async function getMeta(key, fallback = null) {
+    const row = await db.get('meta', key);
+    return row ? row.value : fallback;
+  }
+
+  async function setMeta(key, value) {
+    await db.put('meta', { key, value });
+    return value;
+  }
+
+  async function ensureMeta() {
+    const schema = await getMeta('schemaVersion', null);
+    if (schema !== SCHEMA_VERSION) await setMeta('schemaVersion', SCHEMA_VERSION);
+    if (!(await getMeta('deviceId', null))) await setMeta('deviceId', deviceId);
+    if (!(await getMeta('deviceCode', null))) await setMeta('deviceCode', localDeviceCode);
+    if (!(await getMeta('installedAt', null))) await setMeta('installedAt', now());
+    if ((await getMeta('hasSyncedBefore', null)) === null) await setMeta('hasSyncedBefore', false);
+    const publicSettings = await db.get('settings', 'public');
+    if (!publicSettings) {
+      await db.put('settings', stampCreate({ ...DEFAULT_SETTINGS.public, id: 'public' }));
+    }
+    const privateSettings = await db.get('settings', 'private');
+    if (!privateSettings) {
+      await db.put('settings', stampCreate({ ...DEFAULT_SETTINGS.private, id: 'private' }));
+    }
+  }
+
+  async function settings() {
+    const publicRow = await db.get('settings', 'public');
+    const privateRow = await db.get('settings', 'private');
+    return {
+      public: { ...DEFAULT_SETTINGS.public, ...(publicRow || {}) },
+      private: {
+        ...DEFAULT_SETTINGS.private,
+        ...(privateRow || {}),
+        categories: {
+          shared: (privateRow && privateRow.categories && privateRow.categories.shared) || DEFAULT_SETTINGS.private.categories.shared,
+          direct: {
+            chicks: (privateRow && privateRow.categories && privateRow.categories.direct && privateRow.categories.direct.chicks) || DEFAULT_SETTINGS.private.categories.direct.chicks,
+            feed: (privateRow && privateRow.categories && privateRow.categories.direct && privateRow.categories.direct.feed) || DEFAULT_SETTINGS.private.categories.direct.feed,
+            meds: (privateRow && privateRow.categories && privateRow.categories.direct && privateRow.categories.direct.meds) || DEFAULT_SETTINGS.private.categories.direct.meds,
+          },
+        },
+        quickUnlock: { ...DEFAULT_SETTINGS.private.quickUnlock, ...((privateRow && privateRow.quickUnlock) || {}) },
+        divisionNames: { ...DEFAULT_SETTINGS.private.divisionNames, ...((privateRow && privateRow.divisionNames) || {}) },
+      },
+      rows: { public: publicRow, private: privateRow },
+    };
+  }
+
+  async function saveSettings(part, patch) {
+    const existing = await db.get('settings', part);
+    const base = existing || stampCreate({ ...DEFAULT_SETTINGS[part], id: part });
+    const merged = existing
+      ? stampUpdate(existing, { ...patch })
+      : { ...base, ...patch };
+    await db.tx(['settings', 'outbox', 'auditLog'], 'readwrite', async (tx) => {
+      await tx.put('settings', merged);
+      await tx.put('outbox', outboxRow('settings', merged, 'put'));
+      await auditInside(tx, {
+        action: 'settings',
+        entity: 'settings',
+        entityId: part,
+        division: null,
+        summary: `settings:${part}`,
+        before: existing,
+      });
+    });
+    invalidate();
+    return merged;
+  }
+
+  async function loadDataset() {
+    if (cache) return cache;
+    const dataset = {};
+    for (const storeName of SYNCED_STORES) {
+      dataset[storeName] = (await db.getAll(storeName)).filter((row) => !row.deletedAt);
+    }
+    dataset.settingsPublic = dataset.settings.find((row) => row.id === 'public') || null;
+    dataset.settingsPrivate = dataset.settings.find((row) => row.id === 'private') || null;
+    cache = dataset;
+    return dataset;
+  }
+
+  function computeDerived(dataset) {
+    const stock = replayStock({ documents: dataset.documents, items: dataset.items });
+    const partyBalances = computePartyBalances(dataset);
+    const accountBalances = computeAccountBalances(dataset);
+    return { stock, partyBalances, accountBalances, builtAt: now() };
+  }
+
+  async function derived() {
+    if (derivedCache) return derivedCache;
+    const dataset = await loadDataset();
+    derivedCache = computeDerived(dataset);
+    return derivedCache;
+  }
+
+  /** Rebuilds the local-only derived stores (cache only, never synced, never backed up). */
+  async function refreshDerivedStores() {
+    const dataset = await loadDataset();
+    const computed = computeDerived(dataset);
+    derivedCache = computed;
+    const movements = computed.stock.movements.map((movement) => ({ ...movement, id: movement.id }));
+    await db.clear('stockMovements');
+    if (movements.length) await db.putMany('stockMovements', movements);
+    await db.put('aggregates', {
+      id: 'derived',
+      builtAt: computed.builtAt,
+      movementCount: movements.length,
+      documentCount: dataset.documents.length,
+      schemaVersion: SCHEMA_VERSION,
+    });
+    return computed;
+  }
+
+  async function pendingChangeCount() {
+    return db.count('outbox');
+  }
+
+  const BUSINESS_STORES = SYNCED_STORES.filter((name) => name !== 'settings' && name !== 'auditLog');
+
+  /** True when no business record exists (settings and audit rows do not count). */
+  async function isEmpty() {
+    for (const storeName of BUSINESS_STORES) {
+      const rows = await db.getAll(storeName);
+      if (rows.some((row) => !row.deletedAt)) return false;
+    }
+    return true;
+  }
+
+  async function counts() {
+    const out = {};
+    for (const storeName of SYNCED_STORES) {
+      out[storeName] = (await db.getAll(storeName)).filter((row) => !row.deletedAt).length;
+    }
+    return out;
+  }
+
+  async function documentTotals(document) {
+    return computeDocumentTotals(document);
+  }
+
+  return {
+    db,
+    deviceId,
+    userId,
+    now,
+    invalidate,
+    ensureMeta,
+    getMeta,
+    setMeta,
+    settings,
+    saveSettings,
+    list,
+    get,
+    create,
+    update,
+    remove,
+    createDocument,
+    updateDocument,
+    deleteDocument,
+    loadDataset,
+    derived,
+    computeDerived,
+    refreshDerivedStores,
+    pendingChangeCount,
+    counts,
+    isEmpty,
+    documentTotals,
+    auditInside,
+    outboxRow,
+    stampCreate,
+    stampUpdate,
+    newId,
+    nextNumberInTx,
+    SHARED,
+  };
 }
-
-function stripForAudit(record) {
-  const { lines, ...rest } = record;
-  return lines ? { ...rest, lines: lines.length } : rest;
-}
-
-export const store = new Store();

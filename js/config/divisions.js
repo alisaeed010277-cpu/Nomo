@@ -1,57 +1,136 @@
-// Division configuration — differences are configuration, never forked code.
-export const DIVISION_CONFIG = {
+// Division configuration. Division differences are DATA here, never forked code.
+// Every business record carries a division: 'chicks' | 'feed' | 'meds' | 'shared'.
+
+export const SHARED = 'shared';
+
+export const DIVISION_IDS = ['chicks', 'feed', 'meds'];
+
+export const DOCUMENT_TYPES = ['sale', 'purchase', 'saleReturn', 'purchaseReturn', 'compensation', 'purchaseCredit'];
+
+// Type code used inside document numbers: CH-S-A-0001
+export const DOCUMENT_TYPE_CODE = {
+  sale: 'S',
+  purchase: 'P',
+  saleReturn: 'SR',
+  purchaseReturn: 'PR',
+  compensation: 'C',
+  purchaseCredit: 'PC',
+};
+
+export const DOCUMENT_TYPE_ROLE = {
+  sale: 'customer',
+  purchase: 'supplier',
+  saleReturn: 'customer',
+  purchaseReturn: 'supplier',
+  compensation: 'customer',
+  purchaseCredit: 'supplier',
+};
+
+export const PURCHASE_TYPES = ['purchase', 'purchaseReturn', 'purchaseCredit'];
+
+export const DIVISIONS = {
   chicks: {
-    id: 'chicks', nameAr: 'الكتاكيت', prefix: 'CH', icon: '🐣',
-    colour: '#ea7a1f', colourDark: '#f59e0b',
-    baseUnit: 'كتكوت', altUnits: [{ name: 'ألف', factor: 1000 }],
-    tracksStockDefault: true, expiryRequired: false, lotRequired: false,
+    id: 'chicks',
+    nameAr: 'الكتاكيت',
+    labelAr: 'كتاكيت',
+    shortAr: 'كتاكيت',
+    prefix: 'CH',
+    baseUnitAr: 'كتكوت',
+    altUnits: [{ name: 'ألف', factor: 1000 }],
+    defaultTracksStock: true,
+    lotRequiredOnPurchase: false,
+    expiryRequiredOnPurchase: false,
+    lotOptional: true,
+    expiryAlerts: [],
+    fefo: false,
+    priceChangeHint: false,
     attrs: [
-      { key: 'strain', labelAr: 'السلالة' },
-      { key: 'hatchery', labelAr: 'المعمل' },
+      { key: 'strain', labelAr: 'السلالة', type: 'text' },
+      { key: 'hatchery', labelAr: 'المفرخة', type: 'text' },
     ],
-    flags: { priceChangeHint: false, fefo: false, nearExpiry: false },
-    // Later-phase hooks: bookings, mortality-compensation workflow, delivery schedule.
+    features: { bookings: false, mortality: false, deliverySchedule: false },
   },
   feed: {
-    id: 'feed', nameAr: 'العلف', prefix: 'FD', icon: '🌾',
-    colour: '#1d9e6c', colourDark: '#34d399',
-    baseUnit: 'كيلو', altUnits: [{ name: 'شيكارة', factorFromAttr: 'packWeightKg' }, { name: 'طن', factor: 1000 }],
-    tracksStockDefault: true, expiryRequired: false, lotRequired: false,
+    id: 'feed',
+    nameAr: 'العلف',
+    labelAr: 'علف',
+    shortAr: 'علف',
+    prefix: 'FD',
+    baseUnitAr: 'كيلو',
+    // 'شيكارة' factor is per item: item.attrs.packWeightKg (kg per sack).
+    altUnits: [{ name: 'شيكارة', factorFrom: 'packWeightKg' }, { name: 'طن', factor: 1000 }],
+    defaultTracksStock: true,
+    lotRequiredOnPurchase: false,
+    expiryRequiredOnPurchase: false,
+    lotOptional: true,
+    expiryAlerts: [],
+    fefo: false,
+    priceChangeHint: true,
     attrs: [
-      { key: 'stage', labelAr: 'المرحلة' },
-      { key: 'packWeightKg', labelAr: 'وزن الشيكارة (كجم)', numeric: true },
+      { key: 'stage', labelAr: 'المرحلة', type: 'text' },
+      { key: 'packWeightKg', labelAr: 'وزن الشيكارة (كجم)', type: 'number' },
     ],
-    flags: { priceChangeHint: true, fefo: false, nearExpiry: false },
+    features: { bookings: false, mortality: false, deliverySchedule: false },
   },
   meds: {
-    id: 'meds', nameAr: 'الأدوية', prefix: 'MD', icon: '💊',
-    colour: '#2563eb', colourDark: '#60a5fa',
-    baseUnit: 'عبوة', altUnits: [{ name: 'كرتونة', factor: null }],
-    tracksStockDefault: true, expiryRequired: true, lotRequired: true,
+    id: 'meds',
+    nameAr: 'الأدوية',
+    labelAr: 'أدوية',
+    shortAr: 'أدوية',
+    prefix: 'MD',
+    baseUnitAr: 'عبوة',
+    altUnits: [{ name: 'كرتونة', factor: 1 }],
+    defaultTracksStock: true,
+    lotRequiredOnPurchase: true,
+    expiryRequiredOnPurchase: true,
+    lotOptional: false,
+    expiryAlerts: [30, 60, 90],
+    fefo: true,
+    priceChangeHint: false,
     attrs: [
-      { key: 'activeIngredient', labelAr: 'المادة الفعالة' },
-      { key: 'manufacturer', labelAr: 'الشركة المنتجة' },
-      { key: 'form', labelAr: 'الشكل' },
+      { key: 'activeIngredient', labelAr: 'المادة الفعالة', type: 'text' },
+      { key: 'manufacturer', labelAr: 'الشركة المنتجة', type: 'text' },
+      { key: 'form', labelAr: 'الشكل', type: 'text' },
     ],
-    flags: { priceChangeHint: false, fefo: true, nearExpiry: true },
+    features: { bookings: false, mortality: false, deliverySchedule: false },
   },
 };
-export const DIVISION_IDS = Object.keys(DIVISION_CONFIG);
-export const DOC_TYPE_PREFIX = {
-  sale: 'S', purchase: 'P', saleReturn: 'SR', purchaseReturn: 'PR', compensation: 'C', purchaseCredit: 'PC',
-};
-export function itemUnits(item) {
-  const cfg = DIVISION_CONFIG[item.division];
-  const units = [{ name: item.baseUnit || cfg.baseUnit, factor: 1 }];
-  for (const u of item.altUnits || []) {
-    if (u.factor) units.push({ name: u.name, factor: u.factor });
-  }
-  return units;
+
+export function isDivision(id) {
+  return DIVISION_IDS.includes(id);
 }
-export function defaultAltUnits(division, attrs = {}) {
-  const cfg = DIVISION_CONFIG[division];
-  return cfg.altUnits.map((u) => ({
-    name: u.name,
-    factor: u.factorFromAttr ? Number(attrs[u.factorFromAttr]) || null : u.factor,
-  })).filter((u) => u.factor);
+
+export function divisionConfig(id) {
+  return DIVISIONS[id] || null;
+}
+
+// Label used inside mixed-division screens: 'أحمد علي (علف)'
+export function divisionSuffix(id) {
+  const cfg = DIVISIONS[id];
+  return cfg ? ` (${cfg.labelAr})` : '';
+}
+
+export function divisionNameAr(id) {
+  if (id === SHARED) return 'مشترك';
+  if (id === 'consolidated') return 'المجمّع';
+  const cfg = DIVISIONS[id];
+  return cfg ? cfg.nameAr : String(id);
+}
+
+// Alt units for one item: static factors plus per-item factors (feed sacks).
+export function itemAltUnits(divisionId, attrs) {
+  const cfg = DIVISIONS[divisionId];
+  if (!cfg) return [];
+  const out = [];
+  for (const unit of cfg.altUnits) {
+    let factor = unit.factor;
+    if (unit.factorFrom) {
+      const raw = attrs ? attrs[unit.factorFrom] : null;
+      factor = Number(raw);
+      if (!Number.isFinite(factor) || factor <= 0) continue;
+    }
+    if (!Number.isFinite(factor) || factor <= 0) continue;
+    out.push({ name: unit.name, factor });
+  }
+  return out;
 }

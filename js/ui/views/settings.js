@@ -1,191 +1,367 @@
-import { store, todayStr, DEMO_FLAG_KEY } from '../../store.js';
-import { ar } from '../../i18n/ar.js';
-import { esc, dateAr } from '../format.js';
-import { divisionName } from '../components.js';
-import { openSheet, confirmSheet } from '../sheet.js';
-import { toast } from '../toast.js';
-import { hashPin } from '../../auth/session.js';
-import { openAllocationSheet } from './expenses.js';
-import { seedDemoData } from '../../backup.js';
-import { DIVISION_IDS } from '../../config/divisions.js';
+// Settings: business identity, appearance, divisions, categories, behaviour, security, data.
 
-export function getTheme() {
-  try { return localStorage.getItem('pt-theme') || 'auto'; } catch { return 'auto'; }
-}
-export function applyTheme() {
-  const theme = getTheme();
-  const dark = theme === 'dark' || (theme === 'auto' && matchMedia('(prefers-color-scheme: dark)').matches);
-  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
-}
+import { DIVISION_IDS, DIVISIONS } from '../../config/divisions.js';
+import { SCHEMA_VERSION, SYNCED_STORES } from '../../db.js';
+import { storageStatus, requestPersistentStorage } from '../../backup.js';
+import { isBackendConfigured, apiBase } from '../../config/backend.js';
+import { t } from '../../i18n/ar.js';
+import { digits, money, today } from '../format.js';
+import {
+  el, frag, clear, pageHeader, card, button, field, textInput, numberInput, segmented,
+  chip, iconButton, emptyState, sectionTitle,
+} from '../components.js';
+import { openSheet, confirmSheet, closeTopSheet } from '../sheet.js';
+import { toast, showBanner } from '../toast.js';
 
-export function renderSettings(root, division) {
-  const draw = async () => {
-    const s = store.settings;
-    const persisted = await store.storagePersisted();
-    const digitStyle = (() => { try { return localStorage.getItem('pt-digits') || 'western'; } catch { return 'western'; } })();
-    root.innerHTML = `
-      <h1>${esc(ar.settings)}</h1>
-      <div class="card" style="margin-bottom:16px">
-        <div class="form-grid">
-          <div class="field"><label>${esc(ar.businessName)}</label>
-            <input id="s-name" value="${esc(s.businessName || '')}"></div>
-          <div class="field"><label>${esc(ar.logo)}</label>
-            <input id="s-logo" type="file" accept="image/*"></div>
-          <div class="field"><label>${esc(ar.theme)}</label>
-            <select id="s-theme">
-              <option value="auto" ${getTheme() === 'auto' ? 'selected' : ''}>${esc(ar.themeAuto)}</option>
-              <option value="light" ${getTheme() === 'light' ? 'selected' : ''}>${esc(ar.themeLight)}</option>
-              <option value="dark" ${getTheme() === 'dark' ? 'selected' : ''}>${esc(ar.themeDark)}</option>
-            </select></div>
-          <div class="field"><label>${esc(ar.digitStyle)}</label>
-            <select id="s-digits">
-              <option value="western" ${digitStyle === 'western' ? 'selected' : ''}>${esc(ar.digitsWestern)}</option>
-              <option value="arabic" ${digitStyle === 'arabic' ? 'selected' : ''}>${esc(ar.digitsArabic)}</option>
-            </select></div>
-          ${DIVISION_IDS.map((d) => `<div class="field"><label>${esc(divisionName(d))}</label>
-            <input id="s-div-${d}" value="${esc((s.divisionNames || {})[d] || '')}" placeholder="${esc(divisionName(d))}"></div>`).join('')}
-        </div>
-        <div class="field"><label><input type="checkbox" id="s-negstock" ${s.allowNegativeStock ? 'checked' : ''}> ${esc(ar.negativeStockSetting)}</label></div>
-        <button class="btn" id="s-save">${esc(ar.save)}</button>
-      </div>
+const THEME_KEY = 'pt-theme';
 
-      <div class="card" style="margin-bottom:16px">
-        <h3>${esc(ar.allocation)}</h3>
-        <button class="btn secondary" id="s-allocation">${esc(ar.setAllocation)}</button>
-        <h3 style="margin-top:18px">${esc(ar.categoriesShared)}</h3>
-        <div id="shared-cats">${(s.sharedCategories || []).map((c) => `<span class="chip">${esc(c)}</span>`).join(' ')}</div>
-        <div style="display:flex;gap:8px;margin-top:10px"><input id="new-shared-cat" placeholder="${esc(ar.addCategory)}" style="flex:1;padding:10px;border:1px solid var(--border);border-radius:10px;background:var(--surface)">
-          <button class="btn secondary" id="add-shared-cat">${esc(ar.add)}</button></div>
-        <h3 style="margin-top:18px">${esc(ar.categoriesDirect)}</h3>
-        <div>${(s.directCategories || []).map((c) => `<span class="chip">${esc(c)}</span>`).join(' ')}</div>
-        <div style="display:flex;gap:8px;margin-top:10px"><input id="new-direct-cat" placeholder="${esc(ar.addCategory)}" style="flex:1;padding:10px;border:1px solid var(--border);border-radius:10px;background:var(--surface)">
-          <button class="btn secondary" id="add-direct-cat">${esc(ar.add)}</button></div>
-      </div>
+export async function render(ctx) {
+  const { store, container } = ctx;
+  const settings = await store.settings();
+  const meta = {
+    quickUnlock: (await store.getMeta('quickUnlock', null)) || { enabled: false, salt: '', hash: '', iterations: 0 },
+    schemaVersion: await store.getMeta('schemaVersion', SCHEMA_VERSION),
+    lastBackupAt: await store.getMeta('lastBackupAt', null),
+  };
+  const storage = await storageStatus();
+  const counts = await store.counts();
+  const body = el('div', { class: 'stack' });
 
-      <div class="card" style="margin-bottom:16px">
-        <h3>${esc(ar.closedMonths)}</h3>
-        <div>${(s.closedMonths || []).map((m) => `<span class="chip">${esc(m)}
-          <button class="btn ghost" data-reopen="${esc(m)}">${esc(ar.reopenMonth)}</button></span>`).join(' ') || `<span class="muted">${esc(ar.emptyHere)}</span>`}</div>
-        <div style="display:flex;gap:8px;margin-top:10px;align-items:center">
-          <input type="month" id="close-month" value="${esc(todayStr().slice(0, 7))}" style="padding:10px;border:1px solid var(--border);border-radius:10px;background:var(--surface)">
-          <button class="btn secondary" id="do-close">${esc(ar.closeMonth)}</button></div>
-      </div>
-
-      <div class="card" style="margin-bottom:16px">
-        <h3>${esc(ar.quickUnlockPin)}</h3>
-        ${store.meta.quickUnlock
-          ? `<button class="btn secondary" id="pin-remove">${esc(ar.removePin)}</button>`
-          : `<button class="btn secondary" id="pin-set">${esc(ar.setPin)}</button>`}
-        <h3 style="margin-top:18px">${esc(ar.storageProtection)}</h3>
-        <p class="muted">${esc(persisted ? ar.storagePersisted : ar.storageNotPersisted)}</p>
-        <p class="muted small">${esc(ar.schemaVersion)}: ${store.meta.schemaVersion} • ${esc(ar.syncInfo)}: ${esc(ar.syncLater)}</p>
-        <a class="btn secondary" href="#/all/backup">${esc(ar.backupCentre)}</a>
-      </div>
-
-      <div class="card">
-        <h3>${esc(ar.demoMode)}</h3>
-        ${store.demo
-          ? `<button class="btn" id="exit-demo">${esc(ar.exitDemo)}</button>`
-          : `<button class="btn secondary" id="enter-demo">${esc(ar.createDemo)}</button>`}
-      </div>`;
-    const $ = (id) => root.querySelector(id);
-    $('#s-theme').addEventListener('change', (e) => {
-      try { localStorage.setItem('pt-theme', e.target.value); } catch { /* ignore */ }
-      applyTheme();
-    });
-    $('#s-digits').addEventListener('change', (e) => {
-      try { localStorage.setItem('pt-digits', e.target.value); } catch { /* ignore */ }
-      location.reload();
-    });
-    $('#s-save').addEventListener('click', async () => {
-      const divisionNames = {};
-      for (const d of DIVISION_IDS) {
-        const v = $(`#s-div-${d}`).value.trim();
-        if (v) divisionNames[d] = v;
-      }
-      let logo = s.logo;
-      const file = $('#s-logo').files[0];
-      if (file) {
-        logo = await new Promise((res) => {
-          const reader = new FileReader();
-          reader.onload = () => res(reader.result);
-          reader.readAsDataURL(file);
-        });
-      }
-      await store.save('settings', {
-        ...s, businessName: $('#s-name').value.trim(), logo,
-        allowNegativeStock: $('#s-negstock').checked, divisionNames,
-      }, { summary: ar.settings });
-      toast(ar.saved);
-      draw();
-    });
-    $('#s-allocation').addEventListener('click', () => openAllocationSheet(draw));
-    const addCat = async (inputId, key) => {
-      const v = $(inputId).value.trim();
-      if (!v) return;
-      const cats = [...(store.settings[key] || [])];
-      if (!cats.includes(v)) cats.push(v);
-      await store.save('settings', { ...store.settings, [key]: cats }, { summary: ar.settings });
-      draw();
-    };
-    $('#add-shared-cat').addEventListener('click', () => addCat('#new-shared-cat', 'sharedCategories'));
-    $('#add-direct-cat').addEventListener('click', () => addCat('#new-direct-cat', 'directCategories'));
-    $('#do-close').addEventListener('click', async () => {
-      const month = $('#close-month').value;
-      if (!month) return;
-      const closed = [...(store.settings.closedMonths || [])];
-      if (!closed.includes(month)) closed.push(month);
-      await store.save('settings', { ...store.settings, closedMonths: closed }, { summary: ar.closeMonth });
-      toast(ar.saved); draw();
-    });
-    root.querySelectorAll('[data-reopen]').forEach((b) => b.addEventListener('click', async () => {
-      const closed = (store.settings.closedMonths || []).filter((m) => m !== b.dataset.reopen);
-      await store.save('settings', { ...store.settings, closedMonths: closed }, { summary: ar.reopenMonth });
-      draw();
-    }));
-    const pinSet = $('#pin-set');
-    if (pinSet) pinSet.addEventListener('click', () => {
-      openSheet({
-        title: ar.setPin,
-        bodyHtml: `<div class="field"><label>${esc(ar.quickUnlockPin)}</label>
-          <input id="pin-value" class="pin-input" inputmode="numeric" type="password" autocomplete="new-password"></div>
-          <div class="sheet-actions"><button class="btn" id="pin-save">${esc(ar.save)}</button>
-          <button class="btn secondary" id="pin-cancel">${esc(ar.cancel)}</button></div>`,
-        onMount(sh) {
-          sh.body.querySelector('#pin-cancel').addEventListener('click', () => sh.close());
-          sh.body.querySelector('#pin-save').addEventListener('click', async () => {
-            const pin = sh.body.querySelector('#pin-value').value.trim();
-            if (pin.length < 4) return;
-            const stored = await hashPin(pin);
-            await store.saveMeta({ quickUnlock: stored });
-            toast(ar.saved); sh.close(); draw();
-          });
-        },
-      });
-    });
-    const pinRemove = $('#pin-remove');
-    if (pinRemove) pinRemove.addEventListener('click', async () => {
-      await store.saveMeta({ quickUnlock: null });
-      toast(ar.saved); draw();
-    });
-    const enterDemo = $('#enter-demo');
-    if (enterDemo) enterDemo.addEventListener('click', async () => {
-      try { localStorage.setItem(DEMO_FLAG_KEY, '1'); } catch { /* ignore */ }
-      location.hash = '#/all/home';
-      location.reload();
-    });
-    const exitDemo = $('#exit-demo');
-    if (exitDemo) exitDemo.addEventListener('click', async () => {
-      try { localStorage.removeItem(DEMO_FLAG_KEY); } catch { /* ignore */ }
-      location.hash = '#/all/home';
-      location.reload();
-    });
-    // If demo DB is empty, seed it
-    if (store.demo && store.live('documents').length === 0) {
-      await seedDemoData();
-      draw();
+  // --- business identity -------------------------------------------------
+  const nameInput = textInput({ value: settings.public.businessName, onInput: (value) => { settings.public.businessName = value; } });
+  const phoneInput = textInput({ value: settings.public.phone, dir: 'ltr', onInput: (value) => { settings.public.phone = value; } });
+  const addressInput = textInput({ value: settings.public.address, onInput: (value) => { settings.public.address = value; } });
+  const logoPreview = el('div', { class: 'logo-preview' });
+  const renderLogo = () => {
+    clear(logoPreview);
+    if (settings.public.logoDataUrl) {
+      logoPreview.appendChild(el('img', { src: settings.public.logoDataUrl, alt: t('settings.logo'), class: 'logo-preview__img' }));
+    } else {
+      logoPreview.appendChild(el('span', { class: 'muted' }, t('settings.noLogo')));
     }
   };
-  draw();
+  renderLogo();
+  const logoInput = el('input', { type: 'file', accept: 'image/*', class: 'visually-hidden', id: 'logo-file-input' });
+  const logoFileName = el('span', { class: 'file-picker__name' }, t('settings.noFileChosen'));
+  const logoPicker = el('label', { class: 'file-picker', for: 'logo-file-input' },
+    el('span', { class: 'file-picker__button' }, t('settings.chooseLogo')),
+    logoFileName);
+  logoInput.addEventListener('change', () => {
+    const file = logoInput.files && logoInput.files[0];
+    if (!file) return;
+    logoFileName.textContent = file.name;
+    const reader = new FileReader();
+    reader.onload = () => {
+      settings.public.logoDataUrl = String(reader.result);
+      renderLogo();
+    };
+    reader.readAsDataURL(file);
+  });
+
+  body.appendChild(card({
+    title: t('settings.business'),
+    children: frag(
+      el('div', { class: 'grid-2' },
+        field({ label: t('settings.businessName'), control: nameInput }),
+        field({ label: t('settings.phone'), control: phoneInput })),
+      field({ label: t('settings.address'), control: addressInput }),
+      field({ label: t('settings.logo'), control: frag(logoInput, logoPicker), hint: t('settings.logoHint') }),
+      logoPreview,
+      el('div', { class: 'row-actions' },
+        button({
+          label: t('common.save'),
+          onClick: async () => {
+            await store.saveSettings('public', settings.public);
+            toast(t('common.saved'), { tone: 'success' });
+            ctx.app.reloadSettings();
+            ctx.rerender();
+          },
+        }))),
+  }));
+
+  // --- appearance --------------------------------------------------------
+  const themeNode = el('div');
+  const digitsNode = el('div');
+  const renderAppearance = () => {
+    clear(themeNode);
+    themeNode.appendChild(segmented({
+      options: [
+        { value: 'light', label: t('settings.themeLight') },
+        { value: 'dark', label: t('settings.themeDark') },
+        { value: 'auto', label: t('settings.themeAuto') },
+      ],
+      value: localStorage.getItem(THEME_KEY) || settings.private.theme || 'auto',
+      onChange: async (value) => {
+        localStorage.setItem(THEME_KEY, value);
+        await store.saveSettings('private', { theme: value });
+        ctx.app.reloadSettings();
+        renderAppearance();
+      },
+    }));
+    clear(digitsNode);
+    digitsNode.appendChild(segmented({
+      options: [
+        { value: 'western', label: t('settings.digitsWestern') },
+        { value: 'arabic', label: t('settings.digitsArabic') },
+      ],
+      value: settings.private.digits,
+      onChange: async (value) => {
+        await store.saveSettings('private', { digits: value });
+        await ctx.app.reloadSettings();
+        renderAppearance();
+        ctx.rerender();
+      },
+    }));
+  };
+  renderAppearance();
+  body.appendChild(card({
+    title: t('settings.appearance'),
+    children: frag(
+      field({ label: t('settings.theme'), control: themeNode }),
+      field({ label: t('settings.digits'), control: digitsNode, hint: t('settings.digitsHint') })),
+  }));
+
+  // --- divisions ---------------------------------------------------------
+  const divisionRows = el('div', { class: 'stack' });
+  for (const id of DIVISION_IDS) {
+    const input = textInput({
+      value: settings.private.divisionNames[id] || DIVISIONS[id].nameAr,
+      onInput: (value) => { settings.private.divisionNames[id] = value; },
+    });
+    divisionRows.appendChild(el('div', { class: 'grid-2' },
+      field({ label: t(`divisions.${id}`), control: input }),
+      el('div', { class: 'muted division-color-note', dataset: { division: id } }, t('settings.divisionColorNote', { prefix: DIVISIONS[id].prefix }))));
+  }
+  body.appendChild(card({
+    title: t('settings.divisions'),
+    children: frag(divisionRows, el('div', { class: 'row-actions' }, button({
+      label: t('common.save'),
+      onClick: async () => {
+        await store.saveSettings('private', { divisionNames: settings.private.divisionNames });
+        toast(t('common.saved'), { tone: 'success' });
+        ctx.rerender();
+      },
+    }))),
+  }));
+
+  // --- categories --------------------------------------------------------
+  const categoriesNode = el('div', { class: 'stack' });
+  const renderCategories = () => {
+    clear(categoriesNode);
+    const groups = [{ key: 'shared', label: t('common.shared'), list: settings.private.categories.shared, setter: (list) => { settings.private.categories.shared = list; } }]
+      .concat(DIVISION_IDS.map((id) => ({
+        key: id,
+        label: t(`divisions.${id}`),
+        list: settings.private.categories.direct[id],
+        setter: (list) => { settings.private.categories.direct[id] = list; },
+      })));
+    for (const group of groups) {
+      const chips = el('div', { class: 'chips' });
+      for (const category of group.list) {
+        chips.appendChild(el('span', { class: 'chip chip--removable' },
+          category,
+          iconButton(t('common.remove'), '×', async () => {
+            group.setter(group.list.filter((row) => row !== category));
+            await store.saveSettings('private', { categories: settings.private.categories });
+            renderCategories();
+          })));
+      }
+      const addInput = textInput({ placeholder: t('settings.addCategory') });
+      const addButton = button({
+        label: t('common.add'),
+        tone: 'ghost',
+        size: 'sm',
+        onClick: async () => {
+          const value = addInput.value.trim();
+          if (!value) return;
+          if (!group.list.includes(value)) group.list.push(value);
+          await store.saveSettings('private', { categories: settings.private.categories });
+          renderCategories();
+        },
+      });
+      categoriesNode.appendChild(el('div', { class: 'category-group' },
+        el('h4', { class: 'category-group__title' }, group.label),
+        chips,
+        el('div', { class: 'inline-add' }, addInput, addButton)));
+    }
+  };
+  renderCategories();
+  body.appendChild(card({ title: t('settings.categories'), children: categoriesNode }));
+
+  // --- behaviour ---------------------------------------------------------
+  const negativeNode = el('div');
+  const renderBehaviour = () => {
+    clear(negativeNode);
+    negativeNode.appendChild(el('label', { class: 'checkbox' },
+      el('input', {
+        type: 'checkbox',
+        checked: settings.private.negativeStockAllowed !== false,
+        onChange: async (event) => {
+          await store.saveSettings('private', { negativeStockAllowed: event.target.checked });
+          toast(t('common.saved'), { tone: 'success' });
+        },
+      }),
+      el('span', { class: 'checkbox__label' }, t('settings.negativeStock'))));
+    negativeNode.appendChild(el('label', { class: 'checkbox' },
+      el('input', {
+        type: 'checkbox',
+        checked: settings.private.chicksDefaultTracksStock !== false,
+        onChange: async (event) => {
+          await store.saveSettings('private', { chicksDefaultTracksStock: event.target.checked });
+          toast(t('common.saved'), { tone: 'success' });
+        },
+      }),
+      el('span', { class: 'checkbox__label' }, t('settings.chicksStocked'))));
+    const thresholds = el('div', { class: 'inline-add' });
+    thresholds.appendChild(el('span', { class: 'muted' }, t('settings.expiryThresholds')));
+    for (const threshold of settings.private.nearExpiryThresholds) {
+      thresholds.appendChild(chip(`${digits(threshold)} ${t('common.days')}`, 'info'));
+    }
+    negativeNode.appendChild(thresholds);
+  };
+  renderBehaviour();
+  body.appendChild(card({ title: t('settings.behaviour'), children: negativeNode }));
+
+  // --- security ----------------------------------------------------------
+  body.appendChild(card({
+    title: t('settings.security'),
+    subtitle: t('settings.quickUnlockHint'),
+    children: frag(
+      el('p', { class: 'muted' }, meta.quickUnlock.enabled ? t('settings.quickUnlockOn') : t('settings.quickUnlockOff')),
+      el('p', { class: 'muted' }, t('settings.quickUnlockMilestoneNote')),
+      el('div', { class: 'row-actions' },
+        button({
+          label: meta.quickUnlock.enabled ? t('settings.changePin') : t('settings.setPin'),
+          onClick: () => openPinSheet(ctx, store),
+        }),
+        meta.quickUnlock.enabled
+          ? button({
+            label: t('settings.clearPin'),
+            tone: 'ghost',
+            onClick: async () => {
+              await store.setMeta('quickUnlock', { enabled: false, salt: '', hash: '', iterations: 0 });
+              toast(t('settings.pinCleared'), { tone: 'success' });
+              ctx.rerender();
+            },
+          })
+          : null)),
+  }));
+
+  // --- data --------------------------------------------------------------
+  const storageLine = storage.supported
+    ? t('settings.storageLine', {
+      persisted: storage.persisted ? t('settings.persistedYes') : t('settings.persistedNo'),
+      used: storage.usage === null ? '—' : `${digits(Math.round(storage.usage / 1048576))} MB`,
+    })
+    : t('settings.storageUnsupported');
+  const totalRecords = Object.values(counts).reduce((sum, value) => sum + value, 0);
+  body.appendChild(card({
+    title: t('settings.data'),
+    children: frag(
+      el('div', { class: 'info-grid' },
+        el('div', { class: 'info-cell' }, el('span', { class: 'info-cell__label' }, t('settings.records')), el('strong', {}, digits(totalRecords))),
+        el('div', { class: 'info-cell' }, el('span', { class: 'info-cell__label' }, t('settings.schemaVersion')), el('strong', {}, digits(meta.schemaVersion))),
+        el('div', { class: 'info-cell' }, el('span', { class: 'info-cell__label' }, t('settings.lastBackup')), el('strong', {}, meta.lastBackupAt ? digits(String(meta.lastBackupAt).slice(0, 10)) : '—')),
+        el('div', { class: 'info-cell' }, el('span', { class: 'info-cell__label' }, t('settings.sync')), el('strong', {}, isBackendConfigured() ? apiBase() : t('settings.syncLocalOnly')))),
+      el('p', { class: 'muted' }, storageLine),
+      el('div', { class: 'row-actions' },
+        button({ label: t('settings.protectStorage'), tone: 'ghost', onClick: async () => {
+          const granted = await requestPersistentStorage();
+          toast(granted ? t('settings.storageProtected') : t('settings.storageNotGranted'), { tone: granted ? 'success' : 'warning' });
+          ctx.rerender();
+        } }),
+        button({ label: t('backup.openCentre'), onClick: () => ctx.navigate('backup') }))),
+  }));
+
+  // --- demo mode ---------------------------------------------------------
+  body.appendChild(card({
+    title: t('demo.title'),
+    subtitle: t('demo.hint'),
+    children: frag(
+      el('p', { class: 'muted' }, t('demo.explain')),
+      el('div', { class: 'row-actions' },
+        button({
+          label: ctx.mode === 'demo' ? t('demo.exit') : t('demo.enter'),
+          tone: ctx.mode === 'demo' ? 'ghost' : 'primary',
+          onClick: async () => {
+            if (ctx.mode === 'demo') {
+              localStorage.setItem('pt-mode', 'real');
+              location.reload();
+              return;
+            }
+            const confirmed = await confirmSheet({
+              title: t('demo.enter'),
+              message: t('demo.confirm'),
+              confirmLabel: t('demo.enter'),
+            });
+            if (!confirmed) return;
+            localStorage.setItem('pt-mode', 'demo');
+            location.reload();
+          },
+        }))),
+  }));
+
+  body.appendChild(card({
+    title: t('settings.about'),
+    children: frag(
+      el('p', {}, t('app.name')),
+      el('p', { class: 'muted' }, t('settings.aboutVersion', { version: digits(SCHEMA_VERSION) })),
+      el('p', { class: 'muted' }, t('settings.aboutOffline'))),
+  }));
+
+  container.appendChild(pageHeader({ title: t('nav.settings'), subtitle: t('settings.subtitle') }));
+  container.appendChild(body);
 }
-export { dateAr, confirmSheet };
+
+async function derivePinHash(pin, saltHex, iterations) {
+  const encoder = new TextEncoder();
+  const key = await crypto.subtle.importKey('raw', encoder.encode(pin), 'PBKDF2', false, ['deriveBits']);
+  const salt = new Uint8Array(saltHex.match(/.{2}/g).map((byte) => parseInt(byte, 16)));
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt, iterations, hash: 'SHA-256' }, key, 256);
+  return [...new Uint8Array(bits)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+function openPinSheet(ctx, store) {
+  const body = el('div', { class: 'stack' });
+  let pin = '';
+  let confirm = '';
+  body.appendChild(el('p', { class: 'muted' }, t('settings.pinRules')));
+  body.appendChild(field({
+    label: t('settings.pin'),
+    control: textInput({ type: 'password', onInput: (value) => { pin = value; } }),
+  }));
+  body.appendChild(field({
+    label: t('settings.pinConfirm'),
+    control: textInput({ type: 'password', onInput: (value) => { confirm = value; } }),
+  }));
+  openSheet({
+    title: t('settings.setPin'),
+    content: body,
+    actions: [
+      { label: t('common.cancel'), onClick: () => {} },
+      {
+        label: t('common.save'),
+        primary: true,
+        closeOnClick: false,
+        onClick: async () => {
+          if (pin.length < 4) {
+            body.insertBefore(el('p', { class: 'inline-error' }, t('settings.pinTooShort')), body.firstChild);
+            return;
+          }
+          if (pin !== confirm) {
+            body.insertBefore(el('p', { class: 'inline-error' }, t('settings.pinMismatch')), body.firstChild);
+            return;
+          }
+          const saltBytes = crypto.getRandomValues(new Uint8Array(16));
+          const salt = [...saltBytes].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+          const iterations = 100000;
+          const hash = await derivePinHash(pin, salt, iterations);
+          await store.setMeta('quickUnlock', { enabled: true, salt, hash, iterations });
+          toast(t('settings.pinSaved'), { tone: 'success' });
+          closeTopSheet();
+          ctx.rerender();
+        },
+      },
+    ],
+  });
+}

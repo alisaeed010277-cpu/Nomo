@@ -1,67 +1,153 @@
-# برنامج الكتاكيت والعلف والأدوية — Poultry Trading PWA
+# إدارة توزيع مستلزمات الدواجن — Poultry Supply PWA
 
-## عربي
+تطبيق ويب يعمل بدون إنترنت لإدارة تجارة مستلزمات الدواجن بثلاثة أقسام: **الكتاكيت** و**العلف** و**الأدوية**.
+كل البيانات تُخزَّن على الجهاز نفسه (IndexedDB)، والتطبيق يصلح للعمل على أكثر من موبايل وكمبيوتر.
+المرحلة الأولى (M1) هي التطبيق المحلي الكامل للمالك على جهاز واحد. المزامنة السحابية (M2) والمستخدمون والصلاحيات (M3) والتقوية (M4) لاحقاً.
 
-تطبيق ويب عربي (RTL) يعمل بدون إنترنت، لنشاط تجاري بثلاثة بنود منفصلة تمامًا:
-الكتاكيت، العلف، الأدوية — كل بند بعملائه ومورديه وأصنافه وفواتيره وأرباحه
-واستحقاقات مورديه، مع لوحة مجمعة ومصاريف مشتركة تُوزَّع بسياسة توزيع.
-
-**المرحلة الحالية: M1** — تطبيق محلي كامل على جهاز واحد للمالك.
-المزامنة والموظفون والصلاحيات تأتي في M2 وM3.
-
-### النشر على GitHub Pages
-1. أنشئ مستودعًا جديدًا خاصًا بهذا التطبيق (مثلًا `pt-app`).
-2. ارفع محتويات هذا المجلد كما هي إلى جذر المستودع.
-3. من إعدادات المستودع فعّل Pages من فرع `main`.
-4. افتح الرابط على التليفون واختر «إضافة إلى الشاشة الرئيسية» لتثبيته كتطبيق.
-   كل الروابط نسبية، فيعمل التطبيق داخل مسار المشروع بدون تعديل.
-
-### الخط والأيقونات
-- خط Cairo موجود في `fonts/Cairo.woff2` (ومعه `Cairo.ttf` احتياطيًا).
-- الأيقونات موجودة في `icons/` (192 و512 وmaskable وSVG).
-
-### تشغيل الاختبارات
-```bash
-node --test tests/domain.test.mjs   # اختبارات المنطق الحسابي
-python3 qa_browser.py               # اختبار متصفح شامل (يحتاج Playwright)
-python3 qa_extra.py                 # ترحيل + نسخة احتياطية + توزيع
-```
-
-### النسخ الاحتياطي والاستعادة
-من داخل التطبيق: المجمّع ← مركز النسخ الاحتياطي ← تنزيل نسخة احتياطية.
-للاستعادة اختر الملف (`.json` أو `.txt`) واكتب «استبدال» للتأكيد.
-توجد لقطات داخلية يومية، لكنها لا تنجو من مسح بيانات الموقع — الملف المنزّل
-هو الحماية الحقيقية.
-
-### عند إصدار نسخة جديدة
-ارفع رقم نسخة كاش الـ Service Worker في `sw.js` (`pt-cache-v1` ← `pt-cache-v2`)
-حتى تصل التحديثات للأجهزة، وحدّث `CHANGELOG.md`.
+**الحالة:** المرحلة الأولى مكتملة وتعمل على هذا الجهاز بدون إنترنت. لا يوجد اتصال بأي سيرفر في هذا الإصدار.
 
 ---
 
-## English
+## 1. ما الذي يفعله التطبيق (المرحلة الأولى)
 
-Offline-first Arabic (RTL) PWA for a poultry-supply trading business with three
-fully separate divisions (chicks, feed, medicines), a consolidated dashboard,
-and shared expenses allocated by policy.
+- ثلاثة أقسام منفصلة، وكل قسم له عملاؤه وموردوه وأصنافه ومستنداته، وشاشة **المجمّع** تجمع الثلاثة.
+- فواتير بيع وشراء، مرتجعات، تعويضات، وإشعار خصم من مورد — بترقيم تلقائي غير قابل للتعديل (`CH-S-A-0001`).
+- تحصيل ومدفوعات (على الحساب أو مخصصة على فواتير)، خزائن نقدية وبنكية، وتحويلات بينها.
+- أرصدة العملاء والموردين، كشف حساب، وأعمار ديون بالفيفو.
+- مخزون بتكلفة متوسط مرجّح تُحسب بإعادة تشغيل المستندات، مع السماح بالمخزون السالب وتنبيه واضح.
+- مصاريف مباشرة ومشتركة، قوالب شهرية بترحيل يدوي، وسياسة توزيع المصاريف المشتركة (نسب ثابتة / حسب المبيعات / بالتساوي / بدون) بنسخ مُؤرَّخة وبتوزيع يضبط الفارق بالقرش.
+- لوحة مجمّعة ولوحة لكل قسم، و١٦ تقريراً مع تصدير CSV وطباعة.
+- نسخ احتياطي: ملف تصدير + لقطات داخلية في قاعدة منفصلة، واستيراد مع تحقق وتأكيد كتابي.
+- وضع بيانات تجريبية في قاعدة منفصلة (`ptDemo`) للعرض على العميل.
 
-**Current milestone: M1** — complete local single-device owner app.
-Sync (M2), employees/permissions (M3) and hardening (M4) follow.
+## 2. النشر على GitHub Pages
 
-### Deploy (GitHub Pages)
-Create a dedicated repository, push this folder's contents to its root, enable
-Pages from `main`, open the URL on a phone and "Add to Home Screen".
-All URLs are relative, so it works inside a project path.
+1. أنشئ مستودعاً جديداً خاصاً بالتطبيق (المسار `/اسم-المستودع/`).
+2. ارفع كل ملفات المشروع كما هي (بدون أي بناء أو npm).
+3. من **Settings → Pages** اختر الفرع `main` والمجلد `/root`.
+4. افتح الرابط: `https://<user>.github.io/<repo>/`.
 
-### Tests
-`node --test tests/domain.test.mjs`, plus Playwright suites `qa_browser.py`
-and `qa_extra.py`.
+كل المسارات نسبية (`./`)، لذلك يعمل التطبيق داخل مسار المشروع بدون تعديل.
+لا تفتح `index.html` من القرص مباشرة (`file://`) لأن المتصفح يمنع Service Worker وقتها.
 
-### Backup / restore
-In-app: Consolidated → Backup centre → download. Restore accepts `.json`/`.txt`
-with typed confirmation. Internal snapshots do not survive a full site-data
-wipe; the exported file is the real protection.
+### الخط العربي
 
-### Releasing
-Bump the service-worker cache version in `sw.js` on every release and update
-`CHANGELOG.md`.
+الخط العربي **مضمّن في التطبيق**: `fonts/Cairo-arabic.woff2` و`fonts/Cairo-latin.woff2` (خط Cairo المتغير، أوزان 200–900).
+لا يحتاج التطبيق أي تنزيل ولا أي إعداد، ويعمل بنفس الشكل بدون إنترنت.
+`fonts/README.md` يشرح كيف تُستبدل بالخط الذي تفضله إن أردت.
+
+### الأيقونات
+
+`icons/icon.svg` و`icon-192.png` و`icon-512.png` و`icon-maskable-512.png` موجودة وجاهزة.
+لو غيّرت الشعار: عدّل `icons/icon.svg` ثم نفّذ `python3 icons/make-icons.py` (يحتاج Python وPillow وChrome).
+
+## 3. التشغيل والاختبار
+
+لا يوجد build ولا npm. كل شيء ملفات ثابتة.
+
+```bash
+# فحص ساكن: صياغة كل ملف، وجود كل استيراد، عدم وجود أي رابط خارجي، اكتمال قائمة الكاش
+node tests/qa.check.mjs
+
+# اختبارات الوحدة (منطق الحسابات والمخزون والأرصدة والتوزيع والترقية والنسخ الاحتياطي)
+node --test 'tests/*.test.mjs'
+
+# اختبارات المتصفح (اختيارية، تحتاج python3 + playwright + Chrome)
+python3 tests/qa.browser.py --viewport 390x844 --viewport 1440x900 --themes light,dark --shots
+python3 tests/qa.flow.py
+```
+
+نتائج آخر تشغيل موجودة في `tests/qa-report.json` والصور في `tests/qa-shots/`.
+
+## 4. النسخ الاحتياطي والاستعادة
+
+- **مركز النسخ** (المزيد ← النسخ الاحتياطي، أو الإعدادات ← البيانات): زر تصدير ينشئ `backup-YYYY-MM-DD.json`، وزر مشاركة يرسل نسخة `.txt` بنفس المحتوى.
+- نسخة يومية تلقائية عند أول فتح كل يوم باسم `backup-auto-YYYY-MM-DD.json`؛ لو منع المتصفح التنزيل يظهر شريط تنبيه ثابت.
+- لقطة داخلية تُؤخذ تلقائياً قبل الاستيراد وقبل ترقية قاعدة البيانات، في قاعدة منفصلة `ptBackup` (آخر ٧ يومية + ٥ قبل عمليات خطرة).
+- الاستيراد: يعرض عدد السجلات في كل جدول، يطلب كتابة كلمة «استبدال»، ويأخذ لقطة قبل التنفيذ، ويرفض استبدال بيانات موجودة بملف فارغ.
+- **بصراحة:** اللقطات الداخلية لا تنجو من مسح بيانات الموقع بالكامل. الملف الذي تصدّره أنت (أو نسخة السيرفر في M2) هو الحماية الحقيقية.
+
+## 5. تحديث الإصدار
+
+عند كل نشر جديد: غيّر `CACHE_NAME` في `sw.js` من `pt-cache-v1` إلى `pt-cache-v2` وهكذا.
+التطبيق يعرض شريط «يوجد إصدار جديد — تحديث الآن»، وعند التفعيل يحذف فقط الكاشات التي تبدأ بـ`pt-cache-`.
+
+## 6. بنية المشروع
+
+```
+index.html, manifest.webmanifest, sw.js, README.md, CHANGELOG.md
+css/    tokens.css base.css layout.css components.css print.css
+js/     main.js router.js db.js store.js backup.js audit.js demo.js
+        config/   divisions.js backend.js
+        domain/   money.js qty.js stock.js ledger.js profit.js allocation.js reports.js search.js
+        i18n/     ar.js
+        sync/     api.js outbox.js engine.js status.js      (واجهات فقط — تُملأ في M2)
+        auth/     session.js permissions.js                  (نقاط ربط — تُملأ في M3)
+        ui/       components.js sheet.js toast.js charts.js format.js
+        ui/views/ dashboard parties items documents payments accounts expenses reports
+                  settings backup-view users conflicts login
+backend/  README-backend.md                                  (M2: worker.js + schema.sql)
+tests/    domain.*.test.mjs store.boot.test.mjs db.migration.test.mjs
+          backup.roundtrip.test.mjs i18n.test.mjs qa.check.mjs qa.browser.py qa.flow.py
+fonts/ icons/
+```
+
+### ملاحظات على البنية
+
+- `js/demo.js` و`tests/qa.*` و`icons/make-icons.py` و`fonts/README.md` إضافات على الشجرة المطلوبة: مولّد البيانات التجريبية وأدوات الفحص، وكلها خارج التطبيق نفسه.
+- `backend/` فيه الآن `README-backend.md` فقط. `worker.js` و`schema.sql` يُسلَّمان في M2 كما هو مطلوب.
+- `js/sync/*` و`js/auth/session.js` و`js/ui/views/users.js` و`conflicts.js` و`login.js` ملفات حقيقية بواجهات مسمّاة وتعليق يحدد المرحلة التي تملؤها، بدون منطق وبدون واجهة نصف مبنية.
+- `js/auth/permissions.js` استثناء واحد: الدالة `can(action, division)` تعمل في M1 وتعيد `true` لأن المستخدم الوحيد هو المالك. كل الشاشات تناديها بالفعل، لذلك M3 يستبدل جسمها فقط.
+
+## 7. قرارات التنفيذ (مأخوذة من إجابات المالك)
+
+1. الكمية `qty3` بالوحدة المختارة في السطر، والسعر لكل نفس الوحدة. التحويل للوحدة الأساسية يحدث فقط عند كتابة حركة المخزون، والتكلفة المتوسطة دائماً بالوحدة الأساسية.
+2. `documents.totals` لا تُخزَّن ولا تُزامَن؛ تُحسب من الأسطر وخصم الفاتورة على كل جهاز.
+3. الجداول المتزامنة: parties, openingBalances, items, documents, payments, accounts, transfers, expenses, recurringExpenseTemplates, allocationPolicies, auditLog, settings — مع عمود `division` في `openingBalances` و`accounts`.
+4. ملفات M2/M3 موجودة كواجهات فقط.
+5. في الأدوية: رقم اللوط وتاريخ الانتهاء مطلوبان في أي سطر شراء جديد أو معدَّل؛ تعديل فاتورة قديمة بدون لوط مسموح مع تحذير ظاهر.
+
+## 8. الافتراضات التي لم يذكرها الطلب
+
+هذه كل القرارات التي أخذتها بنفسي لأن الطلب لم يحسمها. راجعها، وأي واحدة غير مناسبة نغيّرها:
+
+1. **التعويض** يخرج مخزوناً بمتوسط التكلفة ويُخصم من صافي المبيعات بدون أي حركة خزينة (بضاعة مجانية للعميل).
+2. **إشعار الخصم من مورد** (`purchaseCredit`) لا يحرّك مخزوناً؛ يخصم من رصيد المورد فقط.
+3. **المرتجع النقدي**: `paidNow` في مرتجع البيع (فلوس رجعت للعميل) يُضاف مرة أخرى على رصيد العميل فوق المعادلة المذكورة في الطلب، و`paidNow` في مرتجع الشراء (فلوس رجعت من المورد) تُخصم من رصيد المورد. بدون ذلك يصبح الرصيد خطأ عند رد النقدية.
+4. **الدفعات** تحمل `role` و`direction`؛ الاسترداد هو دفعة في الاتجاه المعاكس (صرف للعميل، تحصيل من المورد).
+5. **دقة التكلفة**: متوسط التكلفة محفوظ داخلياً بدقة أجزاء من القرش (عدد صحيح ×1000) لتجنّب الانحراف، ويُعرض بالقرش. تكلفة المبيعات = تقريب نصف لأعلى (qty3 × costMilli ÷ 1,000,000).
+6. **الأصناف التي لا تتتبع المخزون** لا تُنشئ حركة، وتكلفتها من `defaultCost`، وتظهر في تقرير «أصناف بدون تكلفة» إذا كانت صفراً.
+7. **خصم الفاتورة** يُوزَّع على الأسطر بالنسب مع ضبط الفارق (largest remainder)، وأساس تكلفة سطر الشراء صافي بعد خصم السطر وخصم الفاتورة.
+8. **الرصيد الافتتاحي** يُعامل كأقدم بند مفتوح في أعمار الديون (يظهر في شريحة أكثر من ٩٠ يوماً لأنه بلا تاريخ استحقاق).
+9. **بدون سياسة توزيع** (أو بطريقة «بدون») يبقى المبلغ غير موزَّع: صافي ربح القسم = هامش المساهمة، وإجمالي الشركة يظل = مجموع هوامش المساهمة − المصاريف المشتركة. تطابق «مجموع صافي الأقسام = صافي الشركة» يتحقق فقط عندما يكون كل المشترك موزَّعاً، والتطبيق يعرض المبلغ غير الموزَّع بصراحة.
+10. **طريقة «حسب المبيعات»** تستخدم صافي مبيعات نفس الشهر (مبيعات − خصومات − مرتجعات − تعويضات)، وترجع للتوزيع بالتساوي إذا كانت مبيعات الشهر صفراً.
+11. **الرمز السريع** (قفل الجهاز) يُحفظ في مخزن `meta` المحلي فقط، لا في الإعدادات المتزامنة، حتى لا ينتقل سر جهاز لجهاز آخر. شاشة القفل نفسها في M2 مع تسجيل الدخول.
+12. **حقول التاريخ** حقول نصية محكومة بترتيب `dd/mm/yyyy` في كل الشاشات (وليس منتقي المتصفح الأصلي، لأنه يتبع لغة الجهاز ويعرض `mm/dd/yyyy`). تقبل أرقاماً عربية-هندية و`/` أو `-`، وتتحقق من صحة التاريخ قبل الحفظ، وتُخزَّن ISO. حقل الشهر يُعرض `شهر/سنة` ويُخزَّن `YYYY-MM`.
+13. **النسخ الاحتياطي** يحتوي الجداول المصدرية فقط، بدون بيانات محسوبة وبدون قائمة الانتظار؛ الاستيراد يعيد بناء المشتقات ويُنشئ صفوف مزامنة عادية.
+14. **الترقيم** لكل (قسم، نوع) على حدة، وكود الجهاز `A` في M1.
+15. **حذف طرف أو صنف** حذف ناعم (tombstone)؛ المستندات القديمة تبقى، وأي مرجع ناقص يظهر في تقرير «سلامة البيانات».
+16. **الألوان** لكل قسم مثبتة في `css/tokens.css`؛ يمكن تغيير أسماء الأقسام من الإعدادات في M1، أما الألوان فتُعدَّل من ملف الـCSS.
+17. **اسم النشاط الافتراضي** «تجارة مستلزمات الدواجن» حتى تكتبه من الإعدادات.
+18. **البيانات التجريبية**: ٣ أشهر، حوالي ٢٠٠ مستند، مبنية ببذرة ثابتة فتتكرر بنفس الشكل.
+
+## 9. ما لم يُتحقق منه في هذه المرحلة
+
+- لم يُجرَّب على موبايل حقيقي أو Safari على iOS (التجربة تمت على Chrome سطح مكتب بمقاسات ٣٦٠ و٣٩٠ و٧٦٨ و١٤٤٠).
+- **الطباعة**: `print.css` مكتوب (A4، رأس، جداول RTL، تكرار رؤوس الجداول) لكن لم تُطبع ورقة فعلية على طابعة.
+- **الأداء مع ١٠٠٠٠ مستند** لم يُقس: أكبر مجموعة مُختبرة ٢٠٠ مستند. اللوحة تُخزّن المشتقات مؤقتاً وتُعاد بناؤها عند الكتابة.
+- **الخط العربي**: ملف `Cairo.woff2` غير موجود؛ التطبيق يعمل بخط النظام حتى تضيفه.
+- **ترقية Service Worker** بين إصدارين حقيقيين لم تُجرَّب على استضافة فعلية (المنطق مكتوب: كاش بإصدار، وحذف كاشات `pt-cache-` القديمة فقط).
+- **النسخ الاحتياطي التلقائي** جُرِّب في متصفح سطح المكتب فقط؛ سلوك منع التنزيل على iOS يظهر كشريط تنبيه لكنه غير مُختبَر على جهاز iOS.
+
+## 10. English summary
+
+Offline-first Arabic (RTL) PWA for a poultry-supply trading business with three divisions (chicks, feed, meds). Vanilla ES modules, no framework, no bundler, no runtime dependency and no remote asset: the only network calls in later milestones go to the app's own backend.
+
+- Local source of truth in IndexedDB (`ptApp`), derived data rebuilt on every device and never synced.
+- Integer piasters for money, thousandths for quantities, one rounding helper, Arabic-Indic input accepted.
+- Weighted-average cost by deterministic replay of stock movements; negative stock allowed and flagged.
+- Shared expenses allocated to divisions with versioned policies and largest-remainder splits, so company net profit never depends on the allocation method.
+- Versioned, non-destructive migrations with a snapshot taken before any upgrade.
+- Backup/restore with checksum, typed confirmation, empty-write guard and rolling snapshots in a separate database (`ptBackup`).
+- Milestone 1 only: local app for the owner. Sync, users/permissions and hardening are M2–M4; their files exist with named interfaces and no logic.
+- Verify with `node tests/qa.check.mjs`, `node --test 'tests/*.test.mjs'`, and the optional browser QA scripts in `tests/`.

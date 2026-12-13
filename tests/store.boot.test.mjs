@@ -1,0 +1,159 @@
+// Boot and write-path tests against a fake IndexedDB: base fields, numbering, audit, outbox.
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createFakeIndexedDB } from './fixtures/fake-idb.mjs';
+import { openDatabase, createDbAccess, SCHEMA_VERSION } from '../js/db.js';
+import { createAppStore, validateDocument } from '../js/store.js';
+
+async function bootStore(name = 'boot') {
+  const factory = createFakeIndexedDB();
+  const raw = await openDatabase({ factory, name });
+  const db = createDbAccess(raw);
+  const store = createAppStore({ db, deviceId: 'dev-1', userId: 'owner-1' });
+  await store.ensureMeta();
+  return { store, db, factory, raw };
+}
+
+test('an empty database boots with defaults and meta', async () => {
+  const { store } = await bootStore();
+  const settings = await store.settings();
+  assert.equal(settings.private.digits, 'western');
+  assert.ok(settings.public.businessName.length > 0);
+  assert.equal(await store.getMeta('schemaVersion'), SCHEMA_VERSION);
+  assert.equal(await store.getMeta('hasSyncedBefore'), false);
+  const counts = await store.counts();
+  assert.equal(counts.parties, 0);
+});
+
+test('records get base fields, revisions, audit rows and outbox rows', async () => {
+  const { store } = await bootStore('fields');
+  const party = await store.create('parties', {
+    division: 'feed', name: 'أحمد علي', phone: '0100', isCustomer: true, isSupplier: false, linkGroupId: null,
+  });
+  assert.ok(party.id);
+  assert.equal(party.rev, 1);
+  assert.equal(party.createdBy, 'owner-1');
+  assert.equal(party.deviceId, 'dev-1');
+  assert.equal(party.deletedAt, null);
+  assert.ok(party.createdAt);
+
+  const updated = await store.update('parties', party.id, { phone: '0111' });
+  assert.equal(updated.rev, 2);
+  assert.equal(updated.createdAt, party.createdAt);
+  assert.equal(updated.phone, '0111');
+
+  const audit = await store.db.getAll('auditLog');
+  assert.equal(audit.length, 2);
+  assert.deepEqual(audit.map((row) => row.action).sort(), ['create', 'update']);
+  assert.ok(audit.find((row) => row.action === 'update').before);
+
+  assert.equal(await store.pendingChangeCount(), 2);
+});
+
+test('soft delete keeps the record as a tombstone and hides it from queries', async () => {
+  const { store } = await bootStore('delete');
+  const party = await store.create('parties', { division: 'feed', name: 'طرف', isCustomer: true, isSupplier: false });
+  await store.remove('parties', party.id);
+  assert.equal(await store.get('parties', party.id), null);
+  const all = await store.list('parties', { includeDeleted: true });
+  assert.equal(all.length, 1);
+  assert.ok(all[0].deletedAt);
+  const audit = await store.db.getAll('auditLog');
+  assert.ok(audit.some((row) => row.action === 'delete'));
+});
+
+test('document numbers are gap-free per division and type', async () => {
+  const { store } = await bootStore('numbers');
+  const party = await store.create('parties', { division: 'feed', name: 'عميل', isCustomer: true, isSupplier: false });
+  const item = await store.create('items', {
+    division: 'feed', name: 'علف بادي', baseUnit: 'كيلو', altUnits: [{ name: 'شيكارة', factor: 50 }],
+    defaultSalePrice: 2200, defaultCost: 1900, minStock: 0, tracksStock: true, active: true, attrs: { packWeightKg: 50 },
+  });
+  const makeSale = () => store.createDocument({
+    type: 'sale', division: 'feed', partyId: party.id, date: '2026-12-01', dueDate: '',
+    lines: [{ itemId: item.id, qty3: 1000, unit: 'كيلو', unitPrice: 2200, discountType: 'amount', discountValue: 0 }],
+    invoiceDiscount: { type: 'amount', value: 0 }, paidNow: 0, paidAccountId: null, notes: '',
+  });
+  const first = await makeSale();
+  const second = await makeSale();
+  const purchase = await store.createDocument({
+    type: 'purchase', division: 'feed', partyId: (await store.create('parties', { division: 'feed', name: 'مورد', isCustomer: false, isSupplier: true })).id,
+    date: '2026-12-02', dueDate: '',
+    lines: [{ itemId: item.id, qty3: 1000, unit: 'كيلو', unitPrice: 1900, discountType: 'amount', discountValue: 0 }],
+    invoiceDiscount: { type: 'amount', value: 0 }, paidNow: 0, paidAccountId: null, notes: '',
+  });
+  assert.equal(first.record.number, 'FD-S-A-0001');
+  assert.equal(second.record.number, 'FD-S-A-0002');
+  assert.equal(purchase.record.number, 'FD-P-A-0001');
+  assert.equal(first.record.status, 'posted');
+});
+
+test('immutable document fields cannot be changed by an edit', async () => {
+  const { store } = await bootStore('immutable');
+  const party = await store.create('parties', { division: 'chicks', name: 'عميل', isCustomer: true, isSupplier: false });
+  const item = await store.create('items', { division: 'chicks', name: 'كتكوت', baseUnit: 'كتكوت', altUnits: [], defaultSalePrice: 1800, defaultCost: 1500, tracksStock: true, attrs: {} });
+  const created = await store.createDocument({
+    type: 'sale', division: 'chicks', partyId: party.id, date: '2026-12-01', dueDate: '',
+    lines: [{ itemId: item.id, qty3: 1000, unit: 'كتكوت', unitPrice: 1800, discountType: 'amount', discountValue: 0 }],
+    invoiceDiscount: { type: 'amount', value: 0 }, paidNow: 0, paidAccountId: null, notes: '',
+  });
+  const updated = await store.updateDocument(created.record.id, {
+    number: 'HACKED', division: 'feed', type: 'purchase', notes: 'ملاحظة',
+  });
+  assert.equal(updated.record.number, 'CH-S-A-0001');
+  assert.equal(updated.record.division, 'chicks');
+  assert.equal(updated.record.type, 'sale');
+  assert.equal(updated.record.notes, 'ملاحظة');
+});
+
+test('meds purchases require lot and expiry, but legacy edits are only warned', async () => {
+  const { store } = await bootStore('lots');
+  const supplier = await store.create('parties', { division: 'meds', name: 'شركة الشفاء', isCustomer: false, isSupplier: true });
+  const item = await store.create('items', { division: 'meds', name: 'أموكسيسيلين', baseUnit: 'عبوة', altUnits: [], defaultSalePrice: 6000, defaultCost: 4500, tracksStock: true, attrs: {} });
+  const base = {
+    type: 'purchase', division: 'meds', partyId: supplier.id, date: '2026-12-01', dueDate: '',
+    lines: [{ itemId: item.id, qty3: 1000, unit: 'عبوة', unitPrice: 4500, discountType: 'amount', discountValue: 0 }],
+    invoiceDiscount: { type: 'amount', value: 0 }, paidNow: 0, paidAccountId: null, notes: '',
+  };
+  await assert.rejects(() => store.createDocument(base), (error) => error.code === 'validation.documentInvalid');
+  const validation = validateDocument(base, { items: [item], parties: [supplier], options: { allowMissingLot: true } });
+  assert.equal(validation.ok, true);
+  assert.equal(validation.warnings.length, 1);
+  const ok = await store.createDocument({ ...base, lines: [{ ...base.lines[0], lotNo: 'L1', expiry: '2027-01-01' }] });
+  assert.equal(ok.record.number, 'MD-P-A-0001');
+});
+
+test('derived data rebuilds stock and balances from documents', async () => {
+  const { store } = await bootStore('derived');
+  const cash = await store.create('accounts', { name: 'خزنة', kind: 'cash', scope: 'shared', division: 'shared', openingBalance: 100000, active: true });
+  const supplier = await store.create('parties', { division: 'feed', name: 'مورد', isCustomer: false, isSupplier: true });
+  const customer = await store.create('parties', { division: 'feed', name: 'عميل', isCustomer: true, isSupplier: false });
+  const item = await store.create('items', { division: 'feed', name: 'علف', baseUnit: 'كيلو', altUnits: [], defaultSalePrice: 2500, defaultCost: 2000, tracksStock: true, attrs: {} });
+  await store.createDocument({
+    type: 'purchase', division: 'feed', partyId: supplier.id, date: '2026-12-01', dueDate: '',
+    lines: [{ itemId: item.id, qty3: 10000, unit: 'كيلو', unitPrice: 2000, discountType: 'amount', discountValue: 0 }],
+    invoiceDiscount: { type: 'amount', value: 0 }, paidNow: 0, paidAccountId: null, notes: '',
+  });
+  await store.createDocument({
+    type: 'sale', division: 'feed', partyId: customer.id, date: '2026-12-02', dueDate: '',
+    lines: [{ itemId: item.id, qty3: 4000, unit: 'كيلو', unitPrice: 2500, discountType: 'amount', discountValue: 0 }],
+    invoiceDiscount: { type: 'amount', value: 0 }, paidNow: 0, paidAccountId: null, notes: '',
+  });
+  const derived = await store.derived();
+  const stock = derived.stock.itemState.get(item.id);
+  assert.equal(stock.qty3, 6000);
+  assert.equal(stock.valuePiasters, 12000);
+  const balances = derived.partyBalances;
+  assert.equal(balances.get(customer.id).customer, 10000);
+  assert.equal(balances.get(supplier.id).supplier, 20000);
+  const accountEntry = derived.accountBalances.accounts.get(cash.id);
+  assert.equal(accountEntry.balance, 100000);
+});
+
+test('invalid records are rejected before they reach the database', async () => {
+  const { store } = await bootStore('invalid');
+  await assert.rejects(() => store.create('parties', { division: 'feed', name: '' }), (error) => error.code === 'validation.partyNameRequired');
+  await assert.rejects(() => store.create('parties', { division: 'nope', name: 'x', isCustomer: true }), (error) => error.code === 'validation.divisionRequired');
+  await assert.rejects(() => store.create('transfers', { fromAccountId: 'a', toAccountId: 'a', amount: 100 }), (error) => error.code === 'validation.transferSameAccount');
+});

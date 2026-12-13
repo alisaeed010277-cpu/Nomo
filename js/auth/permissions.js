@@ -1,26 +1,98 @@
-// Permission hooks. M1: single owner, everything allowed.
-// Every view calls can(action, division); M3 plugs real per-user flags in here
-// and the SERVER becomes the enforcement boundary.
+// Permission hooks.
+// M1 ships a single-owner device, so every action is allowed. Milestone 3 replaces the
+// body of can() with the current user's permission set and the server enforces the same
+// matrix. Views already call can(action, division) everywhere, so nothing is rewritten then.
+
+import { DIVISION_IDS } from '../config/divisions.js';
+
 export const DIVISION_FLAGS = [
-  'view', 'manageParties', 'manageItems', 'createSales', 'createPurchases',
-  'createReturns', 'collect', 'pay', 'directExpenses', 'editPosted',
-  'deleteDocs', 'viewCostProfit', 'viewReports',
+  'view',
+  'manageParties',
+  'manageItems',
+  'createSales',
+  'createPurchases',
+  'createReturns',
+  'collect',
+  'pay',
+  'directExpenses',
+  'editPosted',
+  'deleteDocs',
+  'viewCostProfit',
+  'viewReports',
 ];
+
 export const GLOBAL_FLAGS = [
-  'viewConsolidated', 'viewShared', 'manageShared', 'viewTreasury',
-  'transfers', 'manageUsers', 'manageSettings', 'exportData',
+  'viewConsolidated',
+  'viewShared',
+  'manageShared',
+  'viewTreasury',
+  'transfers',
+  'manageUsers',
+  'manageSettings',
+  'exportData',
 ];
-let currentUser = { id: 'owner', role: 'owner', permissions: null }; // null = all (owner)
-export function setCurrentUser(user) { currentUser = user; }
-export function getCurrentUser() { return currentUser; }
-export function can(action, division) {
-  if (!currentUser) return false;
-  if (currentUser.role === 'owner' || currentUser.permissions == null) return true;
-  const p = currentUser.permissions;
-  if (division && p.divisions && p.divisions[division]) return !!p.divisions[division][action];
-  if (p.global && action in p.global) return !!p.global[action];
-  return false;
+
+export const ROLES = ['owner', 'manager', 'accountant', 'salesClerk', 'viewer'];
+
+/** Role presets: a role is just a named set of flags over explicit flags. */
+export const ROLE_PRESETS = {
+  owner: { all: true },
+  manager: {
+    divisions: DIVISION_FLAGS.slice(),
+    global: ['viewConsolidated', 'viewShared', 'manageShared', 'viewTreasury', 'transfers', 'viewReports'],
+  },
+  accountant: {
+    divisions: DIVISION_FLAGS.filter((flag) => flag !== 'deleteDocs'),
+    global: ['viewConsolidated', 'viewShared', 'viewTreasury', 'transfers', 'exportData'],
+  },
+  salesClerk: {
+    divisions: ['view', 'createSales', 'createReturns', 'collect'],
+    global: [],
+  },
+  viewer: {
+    divisions: ['view', 'viewReports'],
+    global: [],
+  },
+};
+
+/** M1: the only user is the owner. M3 swaps this for the synced permission set. */
+const M1_SESSION_PERMISSIONS = { role: 'owner', all: true, divisions: {}, global: {} };
+
+let current = M1_SESSION_PERMISSIONS;
+
+export function setPermissions(next) {
+  current = next || M1_SESSION_PERMISSIONS;
 }
+
+export function getPermissions() {
+  return current;
+}
+
+export function can(action, division) {
+  if (!current) return false;
+  if (current.all) return true;
+  if (GLOBAL_FLAGS.includes(action)) return Boolean(current.global && current.global[action]);
+  if (!DIVISION_IDS.includes(division)) return false;
+  const set = current.divisions && current.divisions[division];
+  return Boolean(set && set[action]);
+}
+
+export function canAny(action, divisions) {
+  return (divisions || DIVISION_IDS).some((division) => can(action, division));
+}
+
 export function visibleDivisions() {
-  return ['chicks', 'feed', 'meds'].filter((d) => can('view', d));
+  return DIVISION_IDS.filter((division) => can('view', division));
+}
+
+export function canSeeCostProfit(division) {
+  return can('viewCostProfit', division);
+}
+
+export function canSeeShared() {
+  return can('viewShared') || can('manageShared');
+}
+
+export function canSeeConsolidated() {
+  return can('viewConsolidated');
 }

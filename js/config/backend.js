@@ -1,3 +1,12 @@
-// Backend configuration (M2 extension point). M1 runs fully offline; no network calls.
-export const API_BASE = ''; // e.g. 'https://pt-backend.<account>.workers.dev' — set in M2
-export const SYNC_ENABLED = false;
+// Backend API base URL. Milestone 2 fills this in; in M1 the app never calls it.
+// Set to the deployed Worker origin plus path, e.g. 'https://pt-api.example.workers.dev'.
+// Leave empty to keep the app fully local.
+export const API_BASE = '';
+
+export function apiBase() {
+  return String(API_BASE || '').replace(/\/+$/, '');
+}
+
+export function isBackendConfigured() {
+  return apiBase().length > 0;
+}
