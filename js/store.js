@@ -26,6 +26,8 @@ export function newId() {
   return `id-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+export const DEFAULT_STAMP = '1970-01-01T00:00:00.000Z';
+
 export const DEFAULT_SETTINGS = {
   public: {
     businessName: 'تجارة مستلزمات الدواجن',
@@ -152,6 +154,16 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     derivedCache = null;
   }
 
+  /**
+   * Every business write announces itself, so the sync engine can queue a push three
+   * seconds later without every view having to remember to say so. Views may still
+   * dispatch it themselves; a duplicate only re-arms the same debounce.
+   */
+  function notifySaved() {
+    if (typeof document === 'undefined' || typeof CustomEvent !== 'function') return;
+    document.dispatchEvent(new CustomEvent('pt:saved'));
+  }
+
   function stampCreate(data) {
     const timestamp = now();
     return {
@@ -208,6 +220,9 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
       before,
     });
     await tx.put('auditLog', row);
+    // The audit trail is append-only and must reach the other devices too, so its row
+    // is queued in the SAME transaction as the business write it describes.
+    await tx.put('outbox', outboxRow('auditLog', row, 'put'));
     return row;
   }
 
@@ -240,6 +255,7 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
       });
     });
     invalidate();
+    notifySaved();
     return record;
   }
 
@@ -262,6 +278,7 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
       });
     });
     invalidate();
+    notifySaved();
     return merged;
   }
 
@@ -285,6 +302,7 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
       });
     });
     invalidate();
+    notifySaved();
     return tombstone;
   }
 
@@ -324,6 +342,7 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
       return created;
     });
     invalidate();
+    notifySaved();
     return { record, warnings: validation.warnings };
   }
 
@@ -360,6 +379,7 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
       return updated;
     });
     invalidate();
+    notifySaved();
     return { record, warnings: validation.warnings };
   }
 
@@ -381,6 +401,7 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
       });
     });
     invalidate();
+    notifySaved();
     return tombstone;
   }
 
@@ -394,21 +415,39 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     return value;
   }
 
-  async function ensureMeta() {
+  /**
+   * Default settings rows carry DEFAULT_STAMP and rev 0: they are older than any real
+   * edit, so a device can never let its own defaults beat the server's settings. They
+   * are never pushed either (the engine skips them).
+   * A linked device passes deferDefaults until its first pull has finished, so it does
+   * not create its own defaults while the server's settings are still on the way.
+   */
+  function defaultSettingsRow(part) {
+    return {
+      ...DEFAULT_SETTINGS[part],
+      id: part,
+      createdAt: DEFAULT_STAMP,
+      updatedAt: DEFAULT_STAMP,
+      createdBy: 'system-default',
+      updatedBy: 'system-default',
+      deviceId: null,
+      deletedAt: null,
+      rev: 0,
+    };
+  }
+
+  async function ensureMeta(options = {}) {
     const schema = await getMeta('schemaVersion', null);
     if (schema !== SCHEMA_VERSION) await setMeta('schemaVersion', SCHEMA_VERSION);
     if (!(await getMeta('deviceId', null))) await setMeta('deviceId', deviceId);
     if (!(await getMeta('deviceCode', null))) await setMeta('deviceCode', localDeviceCode);
     if (!(await getMeta('installedAt', null))) await setMeta('installedAt', now());
     if ((await getMeta('hasSyncedBefore', null)) === null) await setMeta('hasSyncedBefore', false);
+    if (options.deferDefaults) return;
     const publicSettings = await db.get('settings', 'public');
-    if (!publicSettings) {
-      await db.put('settings', stampCreate({ ...DEFAULT_SETTINGS.public, id: 'public' }));
-    }
+    if (!publicSettings) await db.put('settings', defaultSettingsRow('public'));
     const privateSettings = await db.get('settings', 'private');
-    if (!privateSettings) {
-      await db.put('settings', stampCreate({ ...DEFAULT_SETTINGS.private, id: 'private' }));
-    }
+    if (!privateSettings) await db.put('settings', defaultSettingsRow('private'));
   }
 
   async function settings() {
@@ -453,6 +492,7 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
       });
     });
     invalidate();
+    notifySaved();
     return merged;
   }
 
@@ -555,6 +595,7 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     isEmpty,
     documentTotals,
     auditInside,
+    notifySaved,
     outboxRow,
     stampCreate,
     stampUpdate,

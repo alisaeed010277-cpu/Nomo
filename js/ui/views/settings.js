@@ -11,6 +11,7 @@ import {
   chip, iconButton, emptyState, sectionTitle,
 } from '../components.js';
 import { openSheet, confirmSheet, closeTopSheet } from '../sheet.js';
+import { derivePinHash } from '../../auth/session.js';
 import { toast, showBanner } from '../toast.js';
 
 const THEME_KEY = 'pt-theme';
@@ -311,14 +312,6 @@ export async function render(ctx) {
 
   container.appendChild(pageHeader({ title: t('nav.settings'), subtitle: t('settings.subtitle') }));
   container.appendChild(body);
-}
-
-async function derivePinHash(pin, saltHex, iterations) {
-  const encoder = new TextEncoder();
-  const key = await crypto.subtle.importKey('raw', encoder.encode(pin), 'PBKDF2', false, ['deriveBits']);
-  const salt = new Uint8Array(saltHex.match(/.{2}/g).map((byte) => parseInt(byte, 16)));
-  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt, iterations, hash: 'SHA-256' }, key, 256);
-  return [...new Uint8Array(bits)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
 function openPinSheet(ctx, store) {

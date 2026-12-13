@@ -2,9 +2,9 @@
 
 تطبيق ويب يعمل بدون إنترنت لإدارة تجارة مستلزمات الدواجن بثلاثة أقسام: **الكتاكيت** و**العلف** و**الأدوية**.
 كل البيانات تُخزَّن على الجهاز نفسه (IndexedDB)، والتطبيق يصلح للعمل على أكثر من موبايل وكمبيوتر.
-المرحلة الأولى (M1) هي التطبيق المحلي الكامل للمالك على جهاز واحد. المزامنة السحابية (M2) والمستخدمون والصلاحيات (M3) والتقوية (M4) لاحقاً.
+**الحالة:** المرحلة الثانية (M2) مكتملة: التطبيق يعمل محلياً بالكامل كما في M1، ويستطيع ربط حتى ٤ أجهزة بمساحة عمل واحدة عبر Cloudflare Worker + D1 (مجلد `backend/`). المستخدمون والصلاحيات (M3) والتقوية (M4) لاحقاً.
 
-**الحالة:** المرحلة الأولى مكتملة وتعمل على هذا الجهاز بدون إنترنت. لا يوجد اتصال بأي سيرفر في هذا الإصدار.
+بلا خادم مضبوط، التطبيق محلي ١٠٠٪ ولا يرسل أي طلب. بعد ضبط عنوان الخادم من شاشة «المزامنة» فقط تبدأ المزامنة.
 
 ---
 
@@ -17,7 +17,8 @@
 - مخزون بتكلفة متوسط مرجّح تُحسب بإعادة تشغيل المستندات، مع السماح بالمخزون السالب وتنبيه واضح.
 - مصاريف مباشرة ومشتركة، قوالب شهرية بترحيل يدوي، وسياسة توزيع المصاريف المشتركة (نسب ثابتة / حسب المبيعات / بالتساوي / بدون) بنسخ مُؤرَّخة وبتوزيع يضبط الفارق بالقرش.
 - لوحة مجمّعة ولوحة لكل قسم، و١٦ تقريراً مع تصدير CSV وطباعة.
-- نسخ احتياطي: ملف تصدير + لقطات داخلية في قاعدة منفصلة، واستيراد مع تحقق وتأكيد كتابي.
+- نسخ احتياطي: ملف تصدير + لقطات داخلية في قاعدة منفصلة، واستيراد مع تحقق وتأكيد كتابي. النسخ **محلي فقط** ولا يُرفع للسحابة.
+- **مزامنة (M2)**: ربط الأجهزة بمساحة عمل واحدة عبر Worker + D1، عمل بلا إنترنت أولاً، رفع/سحب بمؤشر واحد، تعارضات محفوظة للمالك، أجهزة قابلة للإلغاء، وحماية من المسح ومن مساحة عمل مختلفة.
 - وضع بيانات تجريبية في قاعدة منفصلة (`ptDemo`) للعرض على العميل.
 
 ## 2. النشر على GitHub Pages
@@ -49,8 +50,15 @@
 # فحص ساكن: صياغة كل ملف، وجود كل استيراد، عدم وجود أي رابط خارجي، اكتمال قائمة الكاش
 node tests/qa.check.mjs
 
-# اختبارات الوحدة (منطق الحسابات والمخزون والأرصدة والتوزيع والترقية والنسخ الاحتياطي)
+# اختبارات الوحدة + الخادم + المزامنة (١١٩ اختباراً)
 node --test 'tests/*.test.mjs'
+
+# الخادم محلياً على node:sqlite مع خدمة التطبيق على نفس الأصل
+node backend/dev-server.mjs --reset --iterations 10000
+# ثم افتح http://127.0.0.1:8787/
+
+# مسار متصفح حقيقي بجهازين (يحتاج python3 + playwright + Chrome)
+python3 tests/sync.browser.py
 
 # اختبارات المتصفح (اختيارية، تحتاج python3 + playwright + Chrome)
 python3 tests/qa.browser.py --viewport 390x844 --viewport 1440x900 --themes light,dark --shots
@@ -81,12 +89,12 @@ js/     main.js router.js db.js store.js backup.js audit.js demo.js
         config/   divisions.js backend.js
         domain/   money.js qty.js stock.js ledger.js profit.js allocation.js reports.js search.js
         i18n/     ar.js
-        sync/     api.js outbox.js engine.js status.js      (واجهات فقط — تُملأ في M2)
-        auth/     session.js permissions.js                  (نقاط ربط — تُملأ في M3)
+        sync/     api.js outbox.js engine.js status.js rules.js clock.js seed.js
+        auth/     session.js permissions.js                  (permissions تُملأ في M3)
         ui/       components.js sheet.js toast.js charts.js format.js
         ui/views/ dashboard parties items documents payments accounts expenses reports
                   settings backup-view users conflicts login
-backend/  README-backend.md                                  (M2: worker.js + schema.sql)
+backend/  worker.js schema.sql README-backend.md smoke-test.md dev-server.mjs wrangler.toml
 tests/    domain.*.test.mjs store.boot.test.mjs db.migration.test.mjs
           backup.roundtrip.test.mjs i18n.test.mjs qa.check.mjs qa.browser.py qa.flow.py
 fonts/ icons/
@@ -95,7 +103,7 @@ fonts/ icons/
 ### ملاحظات على البنية
 
 - `js/demo.js` و`tests/qa.*` و`icons/make-icons.py` و`fonts/README.md` إضافات على الشجرة المطلوبة: مولّد البيانات التجريبية وأدوات الفحص، وكلها خارج التطبيق نفسه.
-- `backend/` فيه الآن `README-backend.md` فقط. `worker.js` و`schema.sql` يُسلَّمان في M2 كما هو مطلوب.
+- `backend/` فيه الخادم كاملاً: `worker.js` (وحدة واحدة بلا تبعيات تُلصق في لوحة Cloudflare)، `schema.sql`، `README-backend.md` (خطوات من الموبايل)، `smoke-test.md`، و`dev-server.mjs` الذي يشغّل نفس العامل على node:sqlite للاختبار المحلي.
 - `js/sync/*` و`js/auth/session.js` و`js/ui/views/users.js` و`conflicts.js` و`login.js` ملفات حقيقية بواجهات مسمّاة وتعليق يحدد المرحلة التي تملؤها، بدون منطق وبدون واجهة نصف مبنية.
 - `js/auth/permissions.js` استثناء واحد: الدالة `can(action, division)` تعمل في M1 وتعيد `true` لأن المستخدم الوحيد هو المالك. كل الشاشات تناديها بالفعل، لذلك M3 يستبدل جسمها فقط.
 
@@ -137,6 +145,8 @@ fonts/ icons/
 - **الأداء مع ١٠٠٠٠ مستند** لم يُقس: أكبر مجموعة مُختبرة ٢٠٠ مستند. اللوحة تُخزّن المشتقات مؤقتاً وتُعاد بناؤها عند الكتابة.
 - **الخط العربي**: ملف `Cairo.woff2` غير موجود؛ التطبيق يعمل بخط النظام حتى تضيفه.
 - **ترقية Service Worker** بين إصدارين حقيقيين لم تُجرَّب على استضافة فعلية (المنطق مكتوب: كاش بإصدار، وحذف كاشات `pt-cache-` القديمة فقط).
+- **M2**: لم يُنشر على Cloudflare من هنا، ولم يُقس زمن تسجيل الدخول على تشغيل Cloudflare الحقيقي (تقدير Node: ~٢٠ مللي ثانية لـ١٠٠٬٠٠٠ تكرار، وحد الخطة المجانية ١٠ مللي ثانية). التفاصيل وخيارات المعالجة في `backend/README-backend.md` القسم ٩.
+- **M2**: iOS/Safari لم يُجرَّب، وإلغاء جهاز حقيقي ثم إعادة ربطه على جهازين فيزيائيين لم يُجرَّب (المنطق مُختبر على الـAPI).
 - **النسخ الاحتياطي التلقائي** جُرِّب في متصفح سطح المكتب فقط؛ سلوك منع التنزيل على iOS يظهر كشريط تنبيه لكنه غير مُختبَر على جهاز iOS.
 
 ## 10. English summary

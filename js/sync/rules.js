@@ -1,0 +1,364 @@
+// Store rules: the ONE definition of what the server accepts, which scope each store
+// lives in, and which fields can never change after creation.
+//
+// The block between RULES-DATA BEGIN and RULES-DATA END is copied verbatim into
+// backend/worker.js (which has no imports and cannot load this module). The block
+// between RULES-CODE BEGIN and RULES-CODE END is copied there too, so the client and
+// the server reject exactly the same bodies. tests/sync.rules.test.mjs fails the build
+// when the two copies drift apart.
+//
+// Scope kinds:
+//   division  the row belongs to one division (row[scopeField], default 'division');
+//             the value 'shared' or an empty value means every member may see it.
+//   shared    workspace-wide configuration (accounts, transfers, allocation policies).
+//   owner     owner-only (settings 'private').
+//   public    every signed-in member of the workspace (settings 'public').
+//   by-record settings: the scope depends on the record id.
+
+// ===== RULES-DATA BEGIN =====
+export const SYNC_LIMITS = {
+  maxChangesPerPush: 200,
+  maxPushBytes: 1048576,
+  maxPullLimit: 500,
+  defaultPullLimit: 200,
+  clockSkewMs: 300000,
+  tokenTtlSeconds: 86400,
+  pinMinLength: 6,
+  pinMaxLength: 128,
+  // Workers rejects PBKDF2 above 100000 iterations (NotSupportedError). Never raise it
+  // without checking the runtime again; never lower it without saying so.
+  pinIterations: 100000,
+  maxStringLength: 4000,
+  maxTextLength: 40000,
+  maxLinesPerDocument: 300,
+  maxMoney: 1000000000000,
+  maxDevicesPerWorkspace: 26 * 27,
+};
+
+export const DIVISION_VALUES = ['chicks', 'feed', 'meds', 'shared'];
+
+export const DOCUMENT_TYPE_VALUES = ['sale', 'purchase', 'saleReturn', 'purchaseReturn', 'compensation', 'purchaseCredit'];
+
+export const BASE_FIELDS = {
+  id: 'id',
+  createdAt: 'date',
+  updatedAt: 'date',
+  createdBy: 'string',
+  updatedBy: 'string',
+  deviceId: 'string',
+  deletedAt: 'date|null',
+  rev: 'int',
+};
+
+// Immutable on every store: the identity of a document, and who created it when.
+export const IMMUTABLE_FIELDS = ['division', 'type', 'number', 'createdAt', 'createdBy'];
+
+export const STORE_RULES = {
+  parties: {
+    scope: 'division',
+    fields: {
+      division: 'division',
+      name: 'string',
+      nameNormalized: 'string',
+      phone: 'string',
+      address: 'string',
+      notes: 'text',
+      creditLimit: 'money|null',
+      isCustomer: 'bool',
+      isSupplier: 'bool',
+      linkGroupId: 'id|null',
+    },
+    required: ['division', 'name'],
+  },
+  openingBalances: {
+    scope: 'division',
+    fields: {
+      division: 'division',
+      partyId: 'id',
+      role: 'role',
+      amount: 'money',
+    },
+    required: ['partyId', 'role'],
+  },
+  items: {
+    scope: 'division',
+    fields: {
+      division: 'division',
+      name: 'string',
+      nameNormalized: 'string',
+      baseUnit: 'string',
+      altUnits: 'altUnits',
+      defaultSalePrice: 'money|null',
+      defaultCost: 'money|null',
+      minStock: 'int|null',
+      tracksStock: 'bool',
+      active: 'bool',
+      attrs: 'attrs',
+    },
+    required: ['division', 'name', 'baseUnit'],
+  },
+  documents: {
+    scope: 'division',
+    fields: {
+      division: 'division',
+      type: 'docType',
+      number: 'string',
+      date: 'date',
+      dueDate: 'date|null',
+      partyId: 'id',
+      lines: 'lines',
+      invoiceDiscount: 'invoiceDiscount',
+      paidNow: 'money|null',
+      paidAccountId: 'id|null',
+      notes: 'text',
+      sourceDocumentId: 'id|null',
+      status: 'string',
+    },
+    required: ['division', 'type', 'number', 'date'],
+    // Extracted into real columns so the database itself refuses a duplicate number.
+    extract: { type: 'type', number: 'number' },
+    unique: ['division', 'type', 'number'],
+  },
+  payments: {
+    scope: 'division',
+    fields: {
+      division: 'division',
+      partyId: 'id',
+      role: 'role',
+      direction: 'direction',
+      amount: 'money',
+      discount: 'money|null',
+      accountId: 'id',
+      method: 'string',
+      date: 'date',
+      note: 'text',
+      allocations: 'allocations',
+    },
+    required: ['partyId', 'direction', 'amount', 'accountId', 'date'],
+  },
+  accounts: {
+    scope: 'division',
+    fields: {
+      division: 'division',
+      scope: 'string',
+      name: 'string',
+      kind: 'accountKind',
+      openingBalance: 'money',
+      active: 'bool',
+    },
+    required: ['name', 'kind'],
+  },
+  transfers: {
+    scope: 'shared',
+    fields: {
+      fromAccountId: 'id',
+      toAccountId: 'id',
+      amount: 'money',
+      date: 'date',
+      note: 'text',
+    },
+    required: ['fromAccountId', 'toAccountId', 'amount', 'date'],
+  },
+  expenses: {
+    scope: 'division',
+    scopeField: 'scope',
+    fields: {
+      scope: 'scopeValue',
+      category: 'string',
+      amount: 'money',
+      date: 'date',
+      accountId: 'id',
+      note: 'text',
+      recurringTemplateId: 'id|null',
+    },
+    required: ['scope', 'amount', 'date', 'accountId'],
+  },
+  recurringExpenseTemplates: {
+    scope: 'division',
+    scopeField: 'scope',
+    fields: {
+      scope: 'scopeValue',
+      category: 'string',
+      amount: 'money',
+      dayOfMonth: 'int',
+      accountId: 'id',
+      active: 'bool',
+    },
+    required: ['scope', 'amount', 'accountId'],
+  },
+  allocationPolicies: {
+    scope: 'shared',
+    fields: {
+      scope: 'string',
+      method: 'allocationMethod',
+      basisPoints: 'basisPoints',
+      effectiveFrom: 'date',
+    },
+    required: ['scope', 'method', 'effectiveFrom'],
+  },
+  auditLog: {
+    scope: 'division',
+    fields: {
+      at: 'date',
+      userId: 'string',
+      deviceId: 'string',
+      action: 'string',
+      entity: 'string',
+      entityId: 'string',
+      division: 'division|null',
+      summary: 'text',
+      before: 'json',
+    },
+    required: ['at', 'action', 'entity', 'entityId'],
+  },
+  settings: {
+    scope: 'by-record',
+    scopes: { public: 'public', private: 'owner' },
+    fields: {
+      businessName: 'string',
+      logoDataUrl: 'text',
+      phone: 'string',
+      address: 'string',
+      digits: 'string',
+      theme: 'string',
+      negativeStockAllowed: 'bool',
+      chicksDefaultTracksStock: 'bool',
+      nearExpiryThresholds: 'intArray',
+      categories: 'json',
+      divisionNames: 'json',
+    },
+    // A device secret must never leave the device that set it, not even inside a
+    // synced settings row.
+    neverSync: ['quickUnlock'],
+  },
+};
+// ===== RULES-DATA END =====
+
+// ===== RULES-CODE BEGIN =====
+const TYPE_CHECKS = {
+  id: (value) => typeof value === 'string' && value.length > 0 && value.length <= 120 && /^[A-Za-z0-9_:.@-]+$/.test(value),
+  string: (value) => typeof value === 'string' && value.length <= SYNC_LIMITS.maxStringLength,
+  text: (value) => typeof value === 'string' && value.length <= SYNC_LIMITS.maxTextLength,
+  date: (value) => typeof value === 'string' && value.length <= 40 && /^\d{4}-\d{2}-\d{2}/.test(value),
+  int: (value) => Number.isInteger(value) && Math.abs(value) <= SYNC_LIMITS.maxMoney,
+  money: (value) => Number.isInteger(value) && Math.abs(value) <= SYNC_LIMITS.maxMoney,
+  bool: (value) => typeof value === 'boolean',
+  division: (value) => DIVISION_VALUES.indexOf(value) !== -1,
+  role: (value) => value === 'customer' || value === 'supplier',
+  direction: (value) => value === 'in' || value === 'out',
+  accountKind: (value) => value === 'cash' || value === 'bank',
+  scopeValue: (value) => value === 'shared' || value === 'chicks' || value === 'feed' || value === 'meds',
+  docType: (value) => DOCUMENT_TYPE_VALUES.indexOf(value) !== -1,
+  allocationMethod: (value) => ['fixedPercent', 'salesShare', 'equal', 'none'].indexOf(value) !== -1,
+  intArray: (value) => Array.isArray(value) && value.length <= 20 && value.every((row) => Number.isInteger(row)),
+  altUnits: (value) => Array.isArray(value) && value.length <= 20 && value.every((row) => isPlainObject(row)
+    && typeof row.name === 'string' && row.name.length <= 60
+    && Number.isInteger(row.factor) && row.factor > 0),
+  attrs: (value) => isPlainObject(value) && Object.keys(value).length <= 40
+    && Object.keys(value).every((key) => {
+      const item = value[key];
+      return typeof item === 'string' ? item.length <= 500 : typeof item === 'number' ? Number.isFinite(item) : typeof item === 'boolean';
+    }),
+  lines: (value) => Array.isArray(value) && value.length <= SYNC_LIMITS.maxLinesPerDocument && value.every((row) => isPlainObject(row)
+    && (row.itemId === null || TYPE_CHECKS.id(row.itemId))
+    && Number.isInteger(row.index)
+    && Number.isInteger(row.qty3)
+    && (row.unit === undefined || row.unit === null || (typeof row.unit === 'string' && row.unit.length <= 60))
+    && Number.isInteger(row.unitPrice)
+    && (row.discountType === undefined || row.discountType === 'amount' || row.discountType === 'percent')
+    && (row.discountValue === undefined || row.discountValue === null || Number.isInteger(row.discountValue))
+    && (row.lotNo === undefined || row.lotNo === null || (typeof row.lotNo === 'string' && row.lotNo.length <= 120))
+    && (row.expiry === undefined || row.expiry === null || (typeof row.expiry === 'string' && row.expiry.length <= 40))
+    && (row.sourceLineIndex === undefined || row.sourceLineIndex === null || Number.isInteger(row.sourceLineIndex))),
+  allocations: (value) => Array.isArray(value) && value.length <= 300 && value.every((row) => isPlainObject(row)
+    && TYPE_CHECKS.id(row.documentId) && Number.isInteger(row.amount)),
+  invoiceDiscount: (value) => isPlainObject(value)
+    && (value.type === 'amount' || value.type === 'percent')
+    && (value.value === null || value.value === undefined || Number.isInteger(value.value)),
+  basisPoints: (value) => value === null || (isPlainObject(value)
+    && Object.keys(value).every((key) => ['chicks', 'feed', 'meds'].indexOf(key) !== -1)
+    && Object.keys(value).every((key) => Number.isInteger(value[key]))),
+  json: (value) => value === null || isPlainObject(value) || Array.isArray(value),
+};
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function checkType(type, value) {
+  if (type.endsWith('|null')) {
+    // The app writes '' for an optional date the user cleared (dueDate), so an empty
+    // string counts as "no value" here exactly like null.
+    if (value === null || value === '') return true;
+    return checkType(type.slice(0, -5), value);
+  }
+  const check = TYPE_CHECKS[type];
+  return check ? check(value) : false;
+}
+
+export function storeRule(store) {
+  return Object.prototype.hasOwnProperty.call(STORE_RULES, store) ? STORE_RULES[store] : null;
+}
+
+/** Validates one record body against the store rule. Returns {ok, reason}. */
+export function validateBody(store, body) {
+  const rule = storeRule(store);
+  if (!rule) return { ok: false, reason: 'unknown-store' };
+  if (!isPlainObject(body)) return { ok: false, reason: 'invalid-body' };
+  const allowed = rule.fields || {};
+  for (const key of Object.keys(body)) {
+    if (Object.prototype.hasOwnProperty.call(BASE_FIELDS, key)) {
+      if (!checkType(BASE_FIELDS[key], body[key])) return { ok: false, reason: `invalid-field:${key}` };
+      continue;
+    }
+    if (!Object.prototype.hasOwnProperty.call(allowed, key)) return { ok: false, reason: `unknown-field:${key}` };
+    if (!checkType(allowed[key], body[key])) return { ok: false, reason: `invalid-field:${key}` };
+  }
+  for (const key of Object.keys(BASE_FIELDS)) {
+    if (!(key in body)) continue;
+    if (!checkType(BASE_FIELDS[key], body[key])) return { ok: false, reason: `invalid-field:${key}` };
+  }
+  for (const key of rule.required || []) {
+    const value = body[key];
+    if (value === undefined || value === null || value === '') return { ok: false, reason: `missing-field:${key}` };
+  }
+  return { ok: true, reason: null };
+}
+
+/** Which scope kind a stored row belongs to. */
+export function rowScope(store, body) {
+  const rule = storeRule(store);
+  if (!rule) return 'owner';
+  if (rule.scope === 'by-record') {
+    const id = body && body.id;
+    return (rule.scopes && rule.scopes[id]) || 'owner';
+  }
+  return rule.scope;
+}
+
+/**
+ * M3 fills the permission matrix in; M2 has one user, the owner, who sees everything.
+ * The filter itself is already the real one so nothing here has to be rewritten later.
+ */
+export function visibleTo(user, row) {
+  if (!user) return false;
+  if (user.role === 'owner') return true;
+  const scope = rowScope(row.store, row.body);
+  if (scope === 'public' || scope === 'shared') return true;
+  if (scope === 'owner') return false;
+  const rule = storeRule(row.store);
+  const field = (rule && rule.scopeField) || 'division';
+  const value = row.body ? row.body[field] : null;
+  if (!value || value === 'shared') return true;
+  return Array.isArray(user.divisions) && user.divisions.indexOf(value) !== -1;
+}
+
+/** Removes fields that must never reach another device, whatever the permissions are. */
+export function redact(user, row) {
+  const rule = storeRule(row.store);
+  if (!rule || !rule.neverSync || !row.body) return row;
+  const body = { ...row.body };
+  for (const key of rule.neverSync) delete body[key];
+  return { ...row, body };
+}
+// ===== RULES-CODE END =====

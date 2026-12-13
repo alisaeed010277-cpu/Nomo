@@ -1,16 +1,205 @@
-// Sync conflicts and rejected changes.
-// MILESTONE 3 fills this in (the owner reviews losing versions and rejected pushes).
-// The route exists in M1 so navigation never breaks.
+// تعارضات المزامنة + تغييرات مرفوضة.
+//
+// A conflict is two versions of the same record written on two devices at once. The
+// server keeps both: the winner is already on every device, and the loser is listed
+// here so the owner can put it back. Putting it back creates a NORMAL new edit (new
+// revision, queued in the outbox) — never a hidden overwrite of the server's row.
+//
+// A rejected change is one the server refused (bad field, duplicate document number,
+// immutable field). It stays in the outbox, flagged, until the owner retries it or
+// throws it away and takes the server's version.
 
+import { el, card, pageHeader, emptyState, listRow, button, tabs } from '../components.js';
 import { t } from '../../i18n/ar.js';
-import { el, pageHeader, emptyState } from '../components.js';
+import * as api from '../../sync/api.js';
+import { getSession } from '../../auth/session.js';
+import { toast } from '../toast.js';
+import { dateTime } from '../format.js';
+import { listRejected, retryRejected, discardRejected } from '../../sync/outbox.js';
+import { syncedNow } from '../../sync/clock.js';
+import { navigate } from '../../router.js';
 
-export const MILESTONE = 3;
+export const MILESTONE = 2;
+
+function storeLabel(storeName) {
+  const key = `backup.stores.${storeName}`;
+  const label = t(key);
+  return label === key ? storeName : label;
+}
 
 export async function render(ctx) {
-  ctx.container.appendChild(pageHeader({ title: t('nav.conflicts'), subtitle: t('conflicts.subtitle') }));
-  ctx.container.appendChild(emptyState({
-    title: t('conflicts.milestoneTitle'),
-    hint: t('conflicts.milestoneHint'),
+  const { container, app, store } = ctx;
+  const active = ctx.route && ctx.route.id === 'rejected' ? 'rejected' : 'conflicts';
+  container.appendChild(pageHeader({ title: t('nav.conflicts'), subtitle: t('conflicts.subtitle') }));
+  container.appendChild(tabs({
+    items: [{ value: 'conflicts', label: t('conflicts.tabConflicts') }, { value: 'rejected', label: t('conflicts.tabRejected') }],
+    active,
+    onChange: (value) => navigate('consolidated', 'conflicts', value === 'rejected' ? 'rejected' : null),
   }));
+
+  const session = getSession();
+  if (!session || !session.workspaceId) {
+    container.appendChild(emptyState({ title: t('conflicts.noSyncTitle'), hint: t('conflicts.noSyncHint') }));
+    return;
+  }
+  if (active === 'rejected') {
+    await renderRejected({ container, ctx, store, app });
+    return;
+  }
+
+  const holder = el('div', { class: 'stack' });
+  container.appendChild(holder);
+  holder.appendChild(el('p', { class: 'muted' }, t('conflicts.loading')));
+  let response;
+  try {
+    response = await api.listConflicts(session.token);
+  } catch (error) {
+    holder.replaceChildren();
+    if (error instanceof api.SyncHttpError && error.status === 401) {
+      holder.appendChild(emptyState({
+        title: t('sync.devicesLoginTitle'),
+        hint: t('sync.devicesLoginHint'),
+        actionLabel: t('sync.login'),
+        onAction: () => app.openLogin('expired'),
+      }));
+      return;
+    }
+    holder.appendChild(emptyState({ title: t('conflicts.errorTitle'), hint: t('conflicts.errorHint'), actionLabel: t('sync.retry'), onAction: () => ctx.rerender() }));
+    return;
+  }
+  holder.replaceChildren();
+  const list = response.conflicts || [];
+  if (!list.length) {
+    holder.appendChild(emptyState({ title: t('conflicts.emptyTitle'), hint: t('conflicts.emptyHint') }));
+    return;
+  }
+  for (const conflict of list) {
+    const rows = el('div', { class: 'stack' });
+    rows.appendChild(listRow({ title: t('conflicts.winner'), subtitle: describeVersion(conflict.winningBody, conflict.winningUpdatedAt, conflict.winningDevice) }));
+    rows.appendChild(listRow({ title: t('conflicts.loser'), subtitle: describeVersion(conflict.losingBody, conflict.losingUpdatedAt, conflict.losingDevice) }));
+    rows.appendChild(el('div', { class: 'row-actions' },
+      button({
+        label: t('conflicts.restoreLosing'),
+        tone: 'primary',
+        onClick: () => restoreVersion({ ctx, store, conflict, which: 'losing' }),
+      }),
+      button({
+        label: t('conflicts.keepWinner'),
+        tone: 'ghost',
+        onClick: () => dismissConflict({ ctx, conflict }),
+      })));
+    holder.appendChild(card({
+      title: `${storeLabel(conflict.store)} · ${conflict.recordId.slice(0, 8)}`,
+      subtitle: dateTime(conflict.createdAt),
+      children: rows,
+    }));
+  }
+}
+
+function describeVersion(body, at, device) {
+  if (!body) return t('conflicts.versionMissing');
+  const parts = [];
+  if (body.name) parts.push(body.name);
+  if (body.number) parts.push(body.number);
+  if (body.amount !== undefined && body.amount !== null) parts.push(String(body.amount));
+  if (body.date) parts.push(String(body.date));
+  const head = parts.length ? parts.join(' · ') : `${t('conflicts.revLabel')} ${body.rev || 0}`;
+  return `${head} — ${at ? dateTime(at) : ''} ${device ? `(${String(device).slice(0, 6)})` : ''}`;
+}
+
+async function dismissConflict({ ctx, conflict }) {
+  try {
+    const session = getSession();
+    await api.dismissConflict(conflict.id, session.token);
+    toast(t('conflicts.dismissed'), { tone: 'success' });
+    ctx.rerender();
+  } catch {
+    toast(t('conflicts.errorHint'), { tone: 'error' });
+  }
+}
+
+/** Puts a version back as a normal, queued edit. */
+async function restoreVersion({ ctx, store, conflict, which }) {
+  const body = which === 'losing' ? conflict.losingBody : conflict.winningBody;
+  if (!body) return;
+  const storeName = conflict.store;
+  const existing = await store.db.get(storeName, conflict.recordId);
+  const now = syncedNow();
+  const record = {
+    ...body,
+    id: conflict.recordId,
+    createdAt: (existing && existing.createdAt) || body.createdAt || now,
+    createdBy: (existing && existing.createdBy) || body.createdBy || store.userId,
+    updatedAt: now,
+    updatedBy: store.userId,
+    deviceId: store.deviceId,
+    deletedAt: null,
+    rev: ((existing && existing.rev) || 0) + 1,
+  };
+  await store.db.tx([storeName, 'outbox', 'auditLog'], 'readwrite', async (tx) => {
+    await tx.put(storeName, record);
+    await tx.put('outbox', store.outboxRow(storeName, record, 'put'));
+    await store.auditInside(tx, {
+      action: 'update',
+      entity: storeName,
+      entityId: record.id,
+      division: record.division || null,
+      summary: `restore ${storeName}: ${record.name || record.number || record.id}`,
+      before: existing || null,
+    });
+  });
+  store.invalidate();
+  try {
+    const session = getSession();
+    await api.dismissConflict(conflict.id, session.token);
+  } catch {
+    /* the conflict stays listed until the next sync; the edit is already queued */
+  }
+  if (ctx.app && ctx.app.engine) ctx.app.engine.noteChange();
+  toast(t('conflicts.restored'), { tone: 'success' });
+  ctx.rerender();
+}
+
+async function renderRejected({ container, ctx, store, app }) {
+  const rows = await listRejected(store.db);
+  if (!rows.length) {
+    container.appendChild(emptyState({ title: t('conflicts.rejectedEmptyTitle'), hint: t('conflicts.rejectedEmptyHint') }));
+    return;
+  }
+  for (const row of rows) {
+    const body = row.body || {};
+    const label = body.name || body.number || row.recordId.slice(0, 8);
+    const actions = el('div', { class: 'row-actions' },
+      button({
+        label: t('conflicts.retry'),
+        tone: 'primary',
+        onClick: async () => {
+          await retryRejected(store.db, row.id);
+          if (app && app.engine) app.engine.noteChange();
+          toast(t('conflicts.retryQueued'), { tone: 'success' });
+          ctx.rerender();
+        },
+      }),
+      button({
+        label: t('conflicts.ignoreAndPull'),
+        tone: 'ghost',
+        onClick: async () => {
+          await discardRejected(store.db, row.id);
+          try {
+            if (app && app.engine) await app.engine.fullRepull();
+          } catch {
+            /* the pull reports its own failure through the status pill */
+          }
+          toast(t('conflicts.ignored'), { tone: 'success' });
+          ctx.rerender();
+        },
+      }));
+    container.appendChild(card({
+      title: `${storeLabel(row.store)} · ${label}`,
+      subtitle: t('conflicts.rejectedReason', { reason: t(`conflicts.reasons.${String(row.reason || '').split(':')[0]}`) === `conflicts.reasons.${String(row.reason || '').split(':')[0]}` ? String(row.reason || '') : t(`conflicts.reasons.${String(row.reason || '').split(':')[0]}`) }),
+      children: el('div', { class: 'stack' },
+        el('p', { class: 'muted' }, row.rejectedAt ? dateTime(row.rejectedAt) : ''),
+        actions),
+    }));
+  }
 }

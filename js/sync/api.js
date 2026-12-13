@@ -1,6 +1,8 @@
-// Sync client: HTTP layer towards the Cloudflare Worker.
-// Delivered in MILESTONE 2. The exported names are the interface the sync engine uses,
-// so nothing outside this folder changes when it is filled in.
+// Sync client: the HTTP layer towards the Cloudflare Worker.
+// Every call is one fetch with a sync-sized timeout (never the 4 second navigation
+// timeout) and returns the parsed body. Failures throw SyncHttpError, which carries the
+// HTTP status and the server's error code so the engine can tell "offline" from
+// "revoked" from "wrong workspace".
 
 import { apiBase } from '../config/backend.js';
 
@@ -11,13 +13,30 @@ export const ENDPOINTS = {
   me: '/me',
   pull: '/sync/pull',
   push: '/sync/push',
+  devices: '/admin/devices',
+  conflicts: '/admin/conflicts',
+  export: '/admin/export',
 };
 
-export class SyncNotAvailableError extends Error {
-  constructor(what) {
-    super(`${what} is delivered in milestone 2`);
-    this.name = 'SyncNotAvailableError';
-    this.code = 'sync.milestone2';
+export const SYNC_TIMEOUT_MS = 20000;
+export const PING_TIMEOUT_MS = 8000;
+
+export class SyncHttpError extends Error {
+  constructor(status, code, payload) {
+    super(code || `http-${status}`);
+    this.name = 'SyncHttpError';
+    this.status = status;
+    this.code = code || `http-${status}`;
+    this.payload = payload || null;
+  }
+
+  get retryAfterMs() {
+    const seconds = this.payload && this.payload.retryAfterSeconds;
+    return Number.isFinite(seconds) ? seconds * 1000 : 0;
+  }
+
+  get isNetwork() {
+    return this.status === 0;
   }
 }
 
@@ -25,22 +44,91 @@ export function configuredBase() {
   return apiBase();
 }
 
+async function request(path, { method = 'GET', body, token, timeoutMs = SYNC_TIMEOUT_MS } = {}) {
+  const base = apiBase();
+  if (!base) throw new SyncHttpError(0, 'no-server');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const headers = { accept: 'application/json' };
+  if (body !== undefined) headers['content-type'] = 'application/json';
+  if (token) headers.authorization = `Bearer ${token}`;
+  try {
+    const response = await fetch(`${base}${path}`, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: controller.signal,
+      mode: 'cors',
+      cache: 'no-store',
+      credentials: 'omit',
+      redirect: 'follow',
+    });
+    const text = await response.text();
+    let payload = null;
+    if (text) {
+      try {
+        payload = JSON.parse(text);
+      } catch {
+        payload = null;
+      }
+    }
+    if (!response.ok) {
+      throw new SyncHttpError(response.status, (payload && payload.error) || `http-${response.status}`, payload);
+    }
+    return payload || {};
+  } catch (error) {
+    if (error instanceof SyncHttpError) throw error;
+    if (error && error.name === 'AbortError') throw new SyncHttpError(0, 'timeout');
+    throw new SyncHttpError(0, 'network');
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function health() {
-  throw new SyncNotAvailableError('GET /health');
+  return request(ENDPOINTS.health, { timeoutMs: PING_TIMEOUT_MS });
 }
 
-export async function login() {
-  throw new SyncNotAvailableError('POST /auth/login');
+export async function setup(payload) {
+  return request(ENDPOINTS.setup, { method: 'POST', body: payload });
 }
 
-export async function me() {
-  throw new SyncNotAvailableError('GET /me');
+export async function login(payload) {
+  return request(ENDPOINTS.login, { method: 'POST', body: payload });
 }
 
-export async function pull() {
-  throw new SyncNotAvailableError('POST /sync/pull');
+export async function me(token) {
+  return request(ENDPOINTS.me, { token, timeoutMs: PING_TIMEOUT_MS });
 }
 
-export async function push() {
-  throw new SyncNotAvailableError('POST /sync/push');
+export async function pull(payload, token) {
+  return request(ENDPOINTS.pull, { method: 'POST', body: payload, token });
+}
+
+export async function push(payload, token) {
+  return request(ENDPOINTS.push, { method: 'POST', body: payload, token });
+}
+
+export async function listDevices(token) {
+  return request(ENDPOINTS.devices, { token });
+}
+
+export async function revokeDevice(deviceId, token) {
+  return request(`${ENDPOINTS.devices}/${encodeURIComponent(deviceId)}/revoke`, { method: 'POST', token });
+}
+
+export async function renameDevice(deviceId, label, token) {
+  return request(`${ENDPOINTS.devices}/${encodeURIComponent(deviceId)}`, { method: 'PATCH', body: { label }, token });
+}
+
+export async function listConflicts(token) {
+  return request(ENDPOINTS.conflicts, { token });
+}
+
+export async function dismissConflict(conflictId, token) {
+  return request(`${ENDPOINTS.conflicts}/${encodeURIComponent(conflictId)}/dismiss`, { method: 'POST', token });
+}
+
+export async function exportAll(token) {
+  return request(ENDPOINTS.export, { token });
 }

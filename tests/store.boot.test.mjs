@@ -48,7 +48,9 @@ test('records get base fields, revisions, audit rows and outbox rows', async () 
   assert.deepEqual(audit.map((row) => row.action).sort(), ['create', 'update']);
   assert.ok(audit.find((row) => row.action === 'update').before);
 
-  assert.equal(await store.pendingChangeCount(), 2);
+  // M2: the audit rows are queued too (audit is append-only and must sync), so the
+  // queue holds the create, its audit row, the update and its audit row.
+  assert.equal(await store.pendingChangeCount(), 4);
 });
 
 test('soft delete keeps the record as a tombstone and hides it from queries', async () => {

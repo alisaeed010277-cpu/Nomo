@@ -23,11 +23,13 @@ export const SYNCED_STORES = [
 ];
 
 // Local-only stores. Derived data is rebuilt on each device and never synced.
-export const LOCAL_STORES = ['meta', 'outbox', 'syncState', 'stockMovements', 'aggregates'];
+// recordSync holds the server seq each record was last pulled at (the base version a
+// push is compared against). It is sync metadata: never in a backup, never in a record.
+export const LOCAL_STORES = ['meta', 'outbox', 'syncState', 'recordSync', 'stockMovements', 'aggregates'];
 
 export const ALL_STORES = [...SYNCED_STORES, ...LOCAL_STORES];
 
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 const STORE_DEFS = {
   parties: { keyPath: 'id', indexes: [['byDivision', 'division'], ['byNormalized', 'nameNormalized']] },
@@ -54,6 +56,7 @@ const STORE_DEFS = {
   meta: { keyPath: 'key', indexes: [] },
   outbox: { keyPath: 'id', indexes: [['byStore', 'store']] },
   syncState: { keyPath: 'id', indexes: [] },
+  recordSync: { keyPath: 'id', indexes: [['byStore', 'store']] },
   stockMovements: { keyPath: 'id', indexes: [['byItem', 'itemId'], ['byDivision', 'division']] },
   aggregates: { keyPath: 'id', indexes: [] },
 };
@@ -83,6 +86,15 @@ export const MIGRATIONS = [
         return { ...record, division };
       },
     },
+  },
+  {
+    // v4 adds the local-only `recordSync` store (one base seq per synced record).
+    // The store itself is created by the version bump in ensureStores(); there is no
+    // record to rewrite, so the transform is empty and re-running it changes nothing.
+    // A snapshot of every synced store is taken before the upgrade (main.js).
+    version: 4,
+    name: 'add-recordSync-base-version-store',
+    transform: {},
   },
 ];
 

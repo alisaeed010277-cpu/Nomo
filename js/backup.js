@@ -3,6 +3,7 @@
 import { BACKUP_DB_NAME, SCHEMA_VERSION, SYNCED_STORES } from './db.js';
 import { makeAuditRow } from './audit.js';
 import { newId } from './store.js';
+import { storeRule } from './sync/rules.js';
 
 export const BACKUP_FORMAT = 'pt-app-backup';
 export const BACKUP_FORMAT_VERSION = 1;
@@ -49,9 +50,29 @@ export function totalRecords(counts) {
   return Object.values(counts || {}).reduce((sum, value) => sum + Number(value || 0), 0);
 }
 
+/**
+ * A backup never carries a secret or sync metadata: no token, no PIN hash, no base seq.
+ * `meta`, `outbox` and `recordSync` are local-only stores and are not in SYNCED_STORES at
+ * all; this also strips the fields a rule marks as never-synced (settings.quickUnlock).
+ */
+export function sanitizeForBackup(data) {
+  const out = {};
+  for (const storeName of SYNCED_STORES) {
+    const rule = storeRule(storeName);
+    const rows = Array.isArray(data[storeName]) ? data[storeName] : [];
+    out[storeName] = rule && rule.neverSync && rule.neverSync.length
+      ? rows.map((row) => {
+        const copy = { ...row };
+        for (const key of rule.neverSync) delete copy[key];
+        return copy;
+      })
+      : rows;
+  }
+  return out;
+}
+
 export function buildBackupFile({ data, createdAt, schemaVersion }) {
-  const payload = {};
-  for (const storeName of SYNCED_STORES) payload[storeName] = data[storeName] || [];
+  const payload = sanitizeForBackup(data || {});
   return {
     format: BACKUP_FORMAT,
     formatVersion: BACKUP_FORMAT_VERSION,
@@ -167,11 +188,11 @@ export async function latestUsableSnapshot(database) {
  * A pre-import snapshot is taken first; imported records get fresh revisions so they
  * sync like any edit and never bypass the outbox.
  */
-export async function importBackup({ dbAccess, store, backupDatabase, parsed, userId, deviceId, clock }) {
+export async function importBackup({ dbAccess, store, backupDatabase, parsed, userId, deviceId, clock, mergeOnly = false }) {
   const validation = validateBackupFile(parsed);
   if (!validation.ok) return { ok: false, errors: validation.errors, counts: validation.counts };
   const currentCounts = await store.counts();
-  assertSafeReplace(currentCounts, validation.counts);
+  if (!mergeOnly) assertSafeReplace(currentCounts, validation.counts);
   const current = await dbAccess.readSnapshot(SYNCED_STORES);
   if (backupDatabase) {
     await saveSnapshot(backupDatabase, {
@@ -182,8 +203,9 @@ export async function importBackup({ dbAccess, store, backupDatabase, parsed, us
   }
   const now = clock ? clock() : new Date().toISOString();
   const counts = {};
+  const changed = [];
   for (const storeName of SYNCED_STORES) {
-    const incoming = parsed.data[storeName] || [];
+    const incoming = sanitizeForBackup(parsed.data)[storeName] || [];
     const existing = new Map((current[storeName] || []).map((row) => [row.id, row]));
     const records = incoming.map((row) => {
       const previous = existing.get(row.id);
@@ -199,15 +221,15 @@ export async function importBackup({ dbAccess, store, backupDatabase, parsed, us
       };
     });
     counts[storeName] = records.length;
-    await dbAccess.clear(storeName);
+    if (!mergeOnly) await dbAccess.clear(storeName);
     if (records.length) await dbAccess.putMany(storeName, records);
+    for (const record of records) changed.push({ store: storeName, record });
   }
-  await dbAccess.clear('outbox');
-  const outboxRows = [];
-  for (const storeName of SYNCED_STORES) {
-    const records = await dbAccess.getAll(storeName);
-    for (const record of records) outboxRows.push(store.outboxRow(storeName, record, record.deletedAt ? 'delete' : 'put'));
-  }
+  // A linked device merges: it never deletes what it already has, and it never drops
+  // queued changes. An unlinked device replaces, which is the only place a replace is
+  // allowed (the server is the other copy then, not this file).
+  if (!mergeOnly) await dbAccess.clear('outbox');
+  const outboxRows = changed.map(({ store: storeName, record }) => store.outboxRow(storeName, record, record.deletedAt ? 'delete' : 'put'));
   if (outboxRows.length) await dbAccess.putMany('outbox', outboxRows);
   const auditRow = makeAuditRow({
     id: newId(),
@@ -221,9 +243,10 @@ export async function importBackup({ dbAccess, store, backupDatabase, parsed, us
     summary: `import ${Object.entries(counts).map(([key, value]) => `${key}:${value}`).join(' ')}`,
   });
   await dbAccess.put('auditLog', auditRow);
+  await dbAccess.put('outbox', store.outboxRow('auditLog', auditRow, 'put'));
   store.invalidate();
   await store.refreshDerivedStores();
-  return { ok: true, counts };
+  return { ok: true, counts, mergeOnly };
 }
 
 export function downloadText(filename, text) {

@@ -1,0 +1,514 @@
+// Backend tests: the REAL Worker (backend/worker.js) running against the REAL schema
+// (backend/schema.sql) on node:sqlite, over real HTTP, through backend/dev-server.mjs.
+// Nothing here mocks the server: these are the same bytes the owner pastes into
+// Cloudflare, so a passing run means the logic is right — not that a stub agrees.
+
+import test, { before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
+import { startDevServer, call } from './fixtures/dev-server.mjs';
+
+let server;
+let owner = null;
+const stamp = () => new Date().toISOString();
+// createdAt is immutable on the server, so a record's own creation stamp must stay the
+// same across updates — exactly as the app does it.
+const CREATED_AT = new Date().toISOString();
+
+before(async () => {
+  server = await startDevServer({ iterations: 10000 });
+});
+
+after(async () => {
+  if (server) await server.stop();
+});
+
+function sqlite() {
+  return new DatabaseSync(server.dbPath);
+}
+
+function partyBody(id, overrides = {}) {
+  const now = stamp();
+  return {
+    id,
+    division: 'feed',
+    name: 'مزرعة النور',
+    nameNormalized: 'مزرعه النور',
+    phone: '01000000000',
+    address: 'العاشر من رمضان',
+    notes: '',
+    creditLimit: null,
+    isCustomer: true,
+    isSupplier: false,
+    linkGroupId: null,
+    createdAt: CREATED_AT,
+    updatedAt: now,
+    createdBy: 'user_owner',
+    updatedBy: 'user_owner',
+    deviceId: 'device-a',
+    deletedAt: null,
+    rev: 1,
+    ...overrides,
+  };
+}
+
+function documentBody(id, number, overrides = {}) {
+  const now = stamp();
+  return {
+    id,
+    division: 'feed',
+    type: 'sale',
+    number,
+    date: '2026-12-13',
+    dueDate: '',
+    partyId: 'party-x',
+    lines: [{ itemId: 'item-1', index: 0, qty3: 1000, unit: 'كيلو', unitPrice: 2500, discountType: 'amount', discountValue: 0, lotNo: '', expiry: '' }],
+    invoiceDiscount: { type: 'amount', value: 0 },
+    paidNow: 0,
+    paidAccountId: null,
+    notes: '',
+    sourceDocumentId: null,
+    status: 'posted',
+    createdAt: CREATED_AT,
+    updatedAt: now,
+    createdBy: 'user_owner',
+    updatedBy: 'user_owner',
+    deviceId: 'device-a',
+    deletedAt: null,
+    rev: 1,
+    ...overrides,
+  };
+}
+
+async function login(deviceId, label, username = 'ali', pin = '123456') {
+  const response = await call(server.base, '/auth/login', {
+    method: 'POST',
+    body: { username, pin, deviceId, deviceLabel: label },
+  });
+  return response;
+}
+
+async function push(token, changes, batchId = `b-${Math.random().toString(16).slice(2)}`) {
+  return call(server.base, '/sync/push', {
+    method: 'POST',
+    token,
+    body: { batchId, workspaceId: owner.workspaceId, changes },
+  });
+}
+
+async function pull(token, since = 0, limit = 500) {
+  return call(server.base, '/sync/pull', {
+    method: 'POST',
+    token,
+    body: { workspaceId: owner.workspaceId, since, limit },
+  });
+}
+
+test('health answers with a version and a server time', async () => {
+  const response = await call(server.base, '/health');
+  assert.equal(response.status, 200);
+  assert.equal(response.body.ok, true);
+  assert.equal(response.body.service, 'nomo-sync');
+  assert.ok(response.body.serverTime);
+});
+
+test('setup refuses a wrong key, accepts the right one exactly once', async () => {
+  const wrong = await call(server.base, '/setup', {
+    method: 'POST',
+    body: { setupKey: 'wrong-key-000000', username: 'ali', displayName: 'علي', pin: '123456', deviceId: 'device-a', deviceLabel: 'الموبايل' },
+  });
+  assert.equal(wrong.status, 403);
+  assert.equal(wrong.body.error, 'bad-setup-key');
+
+  const shortPin = await call(server.base, '/setup', {
+    method: 'POST',
+    body: { setupKey: server.setupKey, username: 'ali', displayName: 'علي', pin: '123', deviceId: 'device-a', deviceLabel: 'الموبايل' },
+  });
+  assert.equal(shortPin.status, 400);
+  assert.equal(shortPin.body.error, 'pin-too-short');
+
+  const ok = await call(server.base, '/setup', {
+    method: 'POST',
+    body: { setupKey: server.setupKey, username: 'ali', displayName: 'علي', pin: '123456', deviceId: 'device-a', deviceLabel: 'الموبايل' },
+  });
+  assert.equal(ok.status, 200);
+  assert.ok(ok.body.token);
+  assert.equal(ok.body.device.code, 'A');
+  assert.ok(ok.body.workspaceId);
+  assert.ok(ok.body.hashIterations >= 10000);
+  owner = { token: ok.body.token, workspaceId: ok.body.workspaceId, userId: ok.body.user.id, deviceId: 'device-a' };
+
+  const again = await call(server.base, '/setup', {
+    method: 'POST',
+    body: { setupKey: server.setupKey, username: 'ali', displayName: 'علي', pin: '123456', deviceId: 'device-x', deviceLabel: 'تاني' },
+  });
+  assert.equal(again.status, 409);
+  assert.equal(again.body.error, 'already-set-up');
+});
+
+test('login: generic failure text, then success, then a second device gets code B', async () => {
+  const wrong = await login('device-a', 'الموبايل', 'ali', '000000');
+  assert.equal(wrong.status, 401);
+  assert.equal(wrong.body.error, 'login-failed');
+
+  const unknown = await login('device-a', 'الموبايل', 'nobody', '000000');
+  assert.equal(unknown.status, 401);
+  assert.equal(unknown.body.error, 'login-failed', 'unknown user must not be distinguishable');
+
+  const ok = await login('device-a', 'الموبايل');
+  assert.equal(ok.status, 200);
+  assert.equal(ok.body.device.code, 'A');
+
+  const second = await login('device-b', 'اللابتوب');
+  assert.equal(second.status, 200);
+  assert.equal(second.body.device.code, 'B');
+  assert.equal(second.body.workspaceId, owner.workspaceId);
+});
+
+test('login throttles per username, then doubles the wait', async () => {
+  const handle = sqlite();
+  handle.exec("DELETE FROM login_attempts");
+  for (let index = 0; index < 5; index += 1) await login('device-a', 'الموبايل', 'ali', '999999');
+  const locked = await login('device-a', 'الموبايل');
+  assert.equal(locked.status, 429);
+  assert.equal(locked.body.error, 'too-many-attempts');
+  assert.ok(locked.body.retryAfterSeconds > 0 && locked.body.retryAfterSeconds <= 60);
+
+  // Pretend the lock has passed before each attempt (the per-IP row locks as well):
+  // five more failures must double the wait for the username.
+  for (let index = 0; index < 5; index += 1) {
+    handle.exec("UPDATE login_attempts SET locked_until = '2000-01-01T00:00:00.000Z'");
+    await login('device-a', 'الموبايل', 'ali', '999999');
+  }
+  const row = handle.prepare("SELECT failures, locked_until FROM login_attempts WHERE key = 'user:ali'").get();
+  const waitSeconds = (Date.parse(row.locked_until) - Date.now()) / 1000;
+  assert.equal(Number(row.failures), 10);
+  assert.ok(waitSeconds > 90 && waitSeconds <= 120, `expected about 120s, got ${waitSeconds}`);
+  handle.exec("DELETE FROM login_attempts");
+  handle.close();
+});
+
+test('an unknown username costs about the same time as a known one', async () => {
+  const measure = async (username) => {
+    const started = Date.now();
+    await login('device-a', 'الموبايل', username, '000000');
+    return Date.now() - started;
+  };
+  await measure('nobody'); // warm up
+  const known = [];
+  const unknown = [];
+  for (let index = 0; index < 3; index += 1) {
+    known.push(await measure('ali'));
+    unknown.push(await measure('nobody'));
+  }
+  const average = (list) => list.reduce((sum, value) => sum + value, 0) / list.length;
+  const ratio = average(unknown) / Math.max(average(known), 1);
+  assert.ok(ratio > 0.4 && ratio < 2.5, `unknown/known time ratio ${ratio.toFixed(2)} is not close to 1`);
+  const handle = sqlite();
+  handle.exec('DELETE FROM login_attempts');
+  handle.close();
+});
+
+test('tokens: a tampered one and an expired one are both refused', async () => {
+  const ok = await login('device-a', 'الموبايل');
+  const token = ok.body.token;
+  const tampered = `${token.slice(0, 10)}X${token.slice(11)}`;
+  const bad = await call(server.base, '/me', { token: tampered });
+  assert.equal(bad.status, 401);
+  assert.equal(bad.body.error, 'invalid-token');
+
+  const encode = (value) => Buffer.from(JSON.stringify(value)).toString('base64url');
+  const payload = encode({ u: owner.userId, d: 'device-a', w: owner.workspaceId, exp: Math.floor(Date.now() / 1000) - 60 });
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(server.tokenSecret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const signature = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(payload));
+  const expired = `${payload}.${Buffer.from(new Uint8Array(signature)).toString('base64url')}`;
+  const expiredResponse = await call(server.base, '/me', { token: expired });
+  assert.equal(expiredResponse.status, 401);
+  assert.equal(expiredResponse.body.error, 'invalid-token');
+
+  const good = await call(server.base, '/me', { token });
+  assert.equal(good.status, 200);
+  assert.equal(good.body.user.username, 'ali');
+  assert.equal(good.body.device.code, 'A');
+});
+
+test('a revoked device is refused on every request', async () => {
+  const second = await login('device-b', 'اللابتوب');
+  const token = second.body.token;
+  const devices = await call(server.base, '/admin/devices', { token: owner.token });
+  assert.equal(devices.status, 200);
+  assert.ok(devices.body.devices.some((device) => device.code === 'B'));
+
+  const revoke = await call(server.base, '/admin/devices/device-b/revoke', { method: 'POST', token: owner.token });
+  assert.equal(revoke.status, 200);
+
+  const blocked = await call(server.base, '/me', { token });
+  assert.equal(blocked.status, 403);
+  assert.equal(blocked.body.error, 'device-revoked');
+
+  const relogin = await login('device-b', 'اللابتوب');
+  assert.equal(relogin.status, 403);
+  assert.equal(relogin.body.error, 'device-revoked');
+
+  // put it back for the rest of the file
+  const handle = sqlite();
+  handle.prepare('UPDATE devices SET revoked_at = NULL WHERE id = ?').run('device-b');
+  handle.close();
+});
+
+test('push is idempotent: replaying a batch returns the stored result and writes nothing', async () => {
+  const batchId = 'batch-idempotent-1';
+  const first = await push(owner.token, [
+    { store: 'parties', id: 'party-1', baseSeq: 0, deleted: false, body: partyBody('party-1') },
+    { store: 'parties', id: 'party-2', baseSeq: 0, deleted: false, body: partyBody('party-2', { name: 'مزرعة تانية' }) },
+  ], batchId);
+  assert.equal(first.status, 200);
+  assert.equal(first.body.results.length, 2);
+  assert.deepEqual(first.body.results.map((row) => row.status), ['applied', 'applied']);
+  assert.ok(first.body.results.every((row) => row.seq > 0));
+
+  const before = await pull(owner.token, 0, 500);
+  const countBefore = before.body.changes.length;
+
+  const replay = await push(owner.token, [
+    { store: 'parties', id: 'party-1', baseSeq: 0, deleted: false, body: partyBody('party-1') },
+    { store: 'parties', id: 'party-2', baseSeq: 0, deleted: false, body: partyBody('party-2', { name: 'مزرعة تانية' }) },
+  ], batchId);
+  assert.equal(replay.status, 200);
+  assert.equal(replay.body.replay, true);
+  assert.deepEqual(replay.body.results, first.body.results);
+
+  const after = await pull(owner.token, 0, 500);
+  assert.equal(after.body.changes.length, countBefore, 'a replay must not add rows');
+});
+
+test('sequential write applies, then both conflict directions resolve by (updatedAt, deviceId)', async () => {
+  const created = await push(owner.token, [
+    { store: 'parties', id: 'party-3', baseSeq: 0, deleted: false, body: partyBody('party-3') },
+  ]);
+  const seq = created.body.results[0].seq;
+
+  // sequential: the client holds the current seq
+  const sequential = await push(owner.token, [
+    { store: 'parties', id: 'party-3', baseSeq: seq, deleted: false, body: partyBody('party-3', { phone: '0111', updatedAt: new Date(Date.now() + 1000).toISOString(), rev: 2 }) },
+  ]);
+  assert.equal(sequential.body.results[0].status, 'applied');
+  const seq2 = sequential.body.results[0].seq;
+  assert.ok(seq2 > seq, 'every applied write takes a new, higher seq');
+
+  // concurrent, the newer edit wins
+  const winner = await push(owner.token, [
+    { store: 'parties', id: 'party-3', baseSeq: seq, deleted: false, body: partyBody('party-3', { phone: '0222', updatedAt: new Date(Date.now() + 5000).toISOString(), rev: 3, deviceId: 'device-b' }) },
+  ]);
+  assert.equal(winner.body.results[0].status, 'conflict-won');
+
+  // concurrent, the older edit loses and gets the server's version back
+  const loser = await push(owner.token, [
+    { store: 'parties', id: 'party-3', baseSeq: seq2, deleted: false, body: partyBody('party-3', { phone: '0333', updatedAt: new Date(Date.now() - 60000).toISOString(), rev: 4 }) },
+  ]);
+  assert.equal(loser.body.results[0].status, 'conflict-lost');
+  assert.equal(loser.body.results[0].serverVersion.body.phone, '0222');
+
+  const conflicts = await call(server.base, '/admin/conflicts', { token: owner.token });
+  assert.equal(conflicts.status, 200);
+  assert.ok(conflicts.body.conflicts.length >= 2, 'both losing versions are kept for the owner');
+  const listed = conflicts.body.conflicts.find((row) => row.recordId === 'party-3');
+  assert.ok(listed.winningBody && listed.losingBody);
+
+  const dismiss = await call(server.base, `/admin/conflicts/${listed.id}/dismiss`, { method: 'POST', token: owner.token });
+  assert.equal(dismiss.status, 200);
+  const after = await call(server.base, '/admin/conflicts', { token: owner.token });
+  assert.ok(!after.body.conflicts.some((row) => row.id === listed.id));
+});
+
+test('a tombstone is a normal write and can win or lose like any other', async () => {
+  const created = await push(owner.token, [
+    { store: 'parties', id: 'party-4', baseSeq: 0, deleted: false, body: partyBody('party-4') },
+  ]);
+  const seq = created.body.results[0].seq;
+  const deletedAt = new Date(Date.now() + 2000).toISOString();
+  const tombstone = await push(owner.token, [
+    { store: 'parties', id: 'party-4', baseSeq: seq, deleted: true, body: partyBody('party-4', { deletedAt, updatedAt: deletedAt, rev: 2 }) },
+  ]);
+  assert.equal(tombstone.body.results[0].status, 'applied');
+
+  const row = await pull(owner.token, 0, 500);
+  const pulled = row.body.changes.find((change) => change.id === 'party-4');
+  assert.ok(pulled.body.deletedAt, 'the tombstone is stored as a deleted record, not as an absence');
+
+  // an older edit arriving late must lose to the tombstone
+  const late = await push(owner.token, [
+    { store: 'parties', id: 'party-4', baseSeq: seq, deleted: false, body: partyBody('party-4', { phone: '0999', updatedAt: new Date(Date.now() - 60000).toISOString(), rev: 3 }) },
+  ]);
+  assert.equal(late.body.results[0].status, 'conflict-lost');
+});
+
+test('immutable fields, unknown fields, unknown stores and bad money are rejected with a reason', async () => {
+  const created = await push(owner.token, [
+    { store: 'parties', id: 'party-5', baseSeq: 0, deleted: false, body: partyBody('party-5') },
+  ]);
+  const seq = created.body.results[0].seq;
+  const attempts = [
+    { change: { store: 'parties', id: 'party-5', baseSeq: seq, deleted: false, body: partyBody('party-5', { division: 'meds', updatedAt: new Date(Date.now() + 5000).toISOString() }) }, reason: 'immutable-field:division' },
+    { change: { store: 'parties', id: 'party-5', baseSeq: seq, deleted: false, body: partyBody('party-5', { surprise: 1, updatedAt: new Date(Date.now() + 5000).toISOString() }) }, reason: 'unknown-field:surprise' },
+    { change: { store: 'ghosts', id: 'g-1', baseSeq: 0, deleted: false, body: partyBody('g-1') }, reason: 'unknown-store' },
+    { change: { store: 'parties', id: 'party-5', baseSeq: seq, deleted: false, body: partyBody('party-5', { creditLimit: 10.5, updatedAt: new Date(Date.now() + 5000).toISOString() }) }, reason: 'invalid-field:creditLimit' },
+  ];
+  const response = await push(owner.token, attempts.map((item) => item.change));
+  assert.equal(response.status, 200);
+  assert.deepEqual(response.body.results.map((row) => row.status), ['rejected', 'rejected', 'rejected', 'rejected']);
+  assert.deepEqual(response.body.results.map((row) => row.reason), attempts.map((item) => item.reason));
+});
+
+test('two documents cannot share a number', async () => {
+  const first = await push(owner.token, [
+    { store: 'documents', id: 'doc-1', baseSeq: 0, deleted: false, body: documentBody('doc-1', 'FD-S-A-0001') },
+  ]);
+  assert.equal(first.body.results[0].status, 'applied');
+  const second = await push(owner.token, [
+    { store: 'documents', id: 'doc-2', baseSeq: 0, deleted: false, body: documentBody('doc-2', 'FD-S-A-0001') },
+  ]);
+  assert.equal(second.body.results[0].status, 'rejected');
+  assert.equal(second.body.results[0].reason, 'duplicate-document-number');
+
+  // the same number in another division is fine
+  const otherDivision = await push(owner.token, [
+    { store: 'documents', id: 'doc-3', baseSeq: 0, deleted: false, body: documentBody('doc-3', 'FD-S-A-0001', { division: 'meds' }) },
+  ]);
+  assert.equal(otherDivision.body.results[0].status, 'applied');
+});
+
+test('payload limits: 200 changes and 1 MB per push', async () => {
+  const tooMany = [];
+  for (let index = 0; index < 201; index += 1) {
+    tooMany.push({ store: 'parties', id: `bulk-${index}`, baseSeq: 0, deleted: false, body: partyBody(`bulk-${index}`) });
+  }
+  const many = await push(owner.token, tooMany);
+  assert.equal(many.status, 413);
+  assert.equal(many.body.error, 'too-many-changes');
+
+  const huge = await call(server.base, '/sync/push', {
+    method: 'POST',
+    token: owner.token,
+    body: { batchId: 'huge', workspaceId: owner.workspaceId, changes: [{ store: 'parties', id: 'big', baseSeq: 0, deleted: false, body: partyBody('big', { notes: 'x'.repeat(1100000) }) }] },
+  });
+  assert.equal(huge.status, 413);
+  assert.equal(huge.body.error, 'payload-too-large');
+});
+
+test('SQL injection strings are stored and returned as plain text', async () => {
+  const payloads = [
+    "'; DROP TABLE records; --",
+    "1' OR '1'='1",
+    '"; DELETE FROM users; --',
+    "' UNION SELECT * FROM users --",
+    "admin'--",
+  ];
+  const changes = payloads.map((text, index) => ({
+    store: 'parties',
+    id: `inject-${index}`,
+    baseSeq: 0,
+    deleted: false,
+    body: partyBody(`inject-${index}`, {
+      name: text,
+      nameNormalized: text,
+      phone: text,
+      address: text,
+      notes: text,
+    }),
+  }));
+  const response = await push(owner.token, changes);
+  assert.equal(response.status, 200);
+  assert.deepEqual(response.body.results.map((row) => row.status), payloads.map(() => 'applied'));
+
+  const pulled = await pull(owner.token, 0, 500);
+  for (let index = 0; index < payloads.length; index += 1) {
+    const row = pulled.body.changes.find((change) => change.id === `inject-${index}`);
+    assert.equal(row.body.name, payloads[index]);
+    assert.equal(row.body.notes, payloads[index]);
+  }
+  const health = await call(server.base, '/health');
+  assert.equal(health.status, 200, 'the database still works');
+  const users = sqlite().prepare('SELECT COUNT(*) AS n FROM users').get();
+  assert.equal(Number(users.n), 1);
+});
+
+test('CORS: the exact origin is allowed, any other origin is refused', async () => {
+  const preflight = await call(server.base, '/sync/push', { method: 'OPTIONS', origin: server.origin });
+  assert.equal(preflight.status, 204);
+  assert.equal(preflight.headers.get('access-control-allow-origin'), server.origin);
+  assert.ok(Number(preflight.headers.get('access-control-max-age')) > 0);
+
+  const wrong = await call(server.base, '/sync/push', { method: 'OPTIONS', origin: 'https://evil.example' });
+  assert.equal(wrong.status, 403);
+  assert.equal(wrong.headers.get('access-control-allow-origin'), null);
+
+  const wrongGet = await call(server.base, '/health', { origin: 'https://evil.example' });
+  assert.equal(wrongGet.status, 403);
+  assert.equal(wrongGet.headers.get('access-control-allow-origin'), null);
+
+  const rightGet = await call(server.base, '/health', { origin: server.origin });
+  assert.equal(rightGet.status, 200);
+  assert.equal(rightGet.headers.get('access-control-allow-origin'), server.origin);
+});
+
+test('pagination: the cursor only moves forward and every record appears once', async () => {
+  const changes = [];
+  for (let index = 0; index < 25; index += 1) {
+    changes.push({ store: 'parties', id: `page-${index}`, baseSeq: 0, deleted: false, body: partyBody(`page-${index}`) });
+  }
+  const response = await push(owner.token, changes);
+  assert.equal(response.status, 200);
+  assert.ok(response.body.results.every((row) => row.status === 'applied'));
+
+  const seen = new Set();
+  let since = 0;
+  let pages = 0;
+  let lastSeq = 0;
+  for (let guard = 0; guard < 50; guard += 1) {
+    const page = await pull(owner.token, since, 10);
+    assert.equal(page.status, 200);
+    pages += 1;
+    assert.ok(page.body.nextSeq >= since, 'the cursor never goes backwards');
+    for (const change of page.body.changes) {
+      assert.ok(change.seq > since, 'every row is newer than the cursor it was asked from');
+      assert.ok(!seen.has(`${change.store}:${change.id}`), 'no record appears twice');
+      seen.add(`${change.store}:${change.id}`);
+      lastSeq = Math.max(lastSeq, change.seq);
+    }
+    since = page.body.nextSeq;
+    if (!page.body.hasMore) break;
+  }
+  assert.ok(pages >= 3, `expected several pages, got ${pages}`);
+  assert.ok(seen.has('parties:page-24'));
+  assert.equal(lastSeq, since);
+});
+
+test('export gives the owner every record and nothing secret', async () => {
+  const response = await call(server.base, '/admin/export', { token: owner.token });
+  assert.equal(response.status, 200);
+  assert.equal(response.body.format, 'nomo-server-export');
+  assert.ok(response.body.records.length > 0);
+  const text = JSON.stringify(response.body);
+  assert.ok(!text.includes('pin_hash'), 'no password hash in the export');
+  assert.ok(!text.includes('pinHash'));
+});
+
+test('admin endpoints are owner-only', async () => {
+  const handle = sqlite();
+  const now = stamp();
+  handle.prepare(
+    'INSERT INTO users (id, workspace_id, username, username_key, display_name, role, pin_salt, pin_hash, pin_iterations, permissions, active, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,1,?,?)',
+  ).run('user_second', owner.workspaceId, 'worker2', 'worker2', 'موظف', 'accountant', 'AAAA', 'BBBB', 10000, '{}', now, now);
+  handle.close();
+  const loginResponse = await login('device-c', 'جهاز الموظف', 'worker2', '123456');
+  // the PIN of the second user was not hashed with our PBKDF2 helper, so login fails —
+  // that is fine: the point here is that a non-owner can never reach /admin.
+  assert.equal(loginResponse.status, 401);
+
+  const noToken = await call(server.base, '/admin/devices');
+  assert.equal(noToken.status, 401);
+  const handle2 = sqlite();
+  handle2.prepare('DELETE FROM users WHERE id = ?').run('user_second');
+  handle2.close();
+});

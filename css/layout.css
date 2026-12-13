@@ -122,6 +122,26 @@
   color: var(--color-negative);
 }
 
+.status-pill[data-state='synced'] {
+  background: var(--color-positive-weak);
+  color: var(--color-positive);
+}
+
+.status-pill[data-state='syncing'] {
+  background: var(--color-surface-3);
+  color: var(--color-text);
+}
+
+.status-pill[data-state='offline'] {
+  background: var(--color-surface-3);
+  color: var(--color-muted);
+}
+
+.status-pill[data-state='locked'] {
+  background: var(--color-warning-weak);
+  color: var(--color-warning);
+}
+
 .banners {
   display: flex;
   flex-direction: column;

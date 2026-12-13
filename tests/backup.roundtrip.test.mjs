@@ -71,6 +71,14 @@ test('export, wipe and import restore every source store', async () => {
   });
   assert.equal(result.ok, true);
 
+  // M2: a backup must never carry the local quick-unlock PIN, so the settings row comes
+  // back without it. Everything else must match exactly.
+  assert.ok(file.data.settings.every((row) => row.quickUnlock === undefined), 'no quick-unlock secret in the file');
+  const withoutSecret = (rows) => rows.map((row) => {
+    const copy = { ...row };
+    delete copy.quickUnlock;
+    return copy;
+  });
   for (const storeName of SYNCED_STORES) {
     const after = await db.getAll(storeName);
     if (storeName === 'auditLog') {
@@ -80,7 +88,7 @@ test('export, wipe and import restore every source store', async () => {
       assert.deepEqual(normalise(after.filter((row) => row.action !== 'import')), normalise(before[storeName]));
       continue;
     }
-    assert.deepEqual(normalise(after), normalise(before[storeName]), `store ${storeName} must round-trip`);
+    assert.deepEqual(normalise(after), normalise(withoutSecret(before[storeName])), `store ${storeName} must round-trip`);
   }
   const derived = await store.derived();
   assert.equal(derived.stock.itemState.get((await store.list('items'))[0].id).qty3, 6000);
@@ -115,7 +123,8 @@ test('import keeps the outbox so restored data syncs like normal edits', async (
   await importBackup({ dbAccess: db, store, backupDatabase: null, parsed: file, userId: 'owner-1', deviceId: 'dev-2' });
   const pending = await store.pendingChangeCount();
   const counts = countRecords(before);
-  const expected = Object.values(counts).reduce((sum, value) => sum + value, 0);
+  // +1 for the import's own audit row, which is queued like every other audit row.
+  const expected = Object.values(counts).reduce((sum, value) => sum + value, 0) + 1;
   assert.equal(pending, expected);
 });
 

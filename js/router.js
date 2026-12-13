@@ -18,6 +18,8 @@ import * as backupView from './ui/views/backup-view.js';
 import * as usersView from './ui/views/users.js';
 import * as conflictsView from './ui/views/conflicts.js';
 import * as launcherView from './ui/views/launcher.js';
+import * as syncView from './ui/views/sync.js';
+import * as devicesView from './ui/views/devices.js';
 
 export const VALID_DIVISIONS = ['consolidated', ...DIVISION_IDS];
 
@@ -42,6 +44,8 @@ const ROUTES = {
   backup: (ctx) => backupView.render(ctx),
   users: (ctx) => usersView.render(ctx),
   conflicts: (ctx) => conflictsView.render(ctx),
+  sync: (ctx) => syncView.render(ctx),
+  devices: (ctx) => devicesView.render(ctx),
 };
 
 export function parseRoute(hash) {

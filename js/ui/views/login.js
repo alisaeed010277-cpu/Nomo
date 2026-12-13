@@ -1,9 +1,19 @@
-// Login screen (username + PIN).
-// MILESTONE 2 fills this in: backend login, device registration, the initial pull and
-// the local quick-unlock PIN. M1 runs as the local owner on this device, so this module
-// only declares its interface.
+// Auth screens: the first-device setup, the login of an additional device, the local
+// quick-unlock lock screen, the initial-pull progress and the blocking screens.
+//
+// Everything here is a full-screen overlay on purpose: while a device is linking, or
+// while its token needs renewing, no business write may happen behind the dialog.
 
-import { el } from '../components.js';
+import { el, clear, field, textInput, button, progressBar, inlineError } from '../components.js';
+import { t } from '../../i18n/ar.js';
+import * as api from '../../sync/api.js';
+import { validateBase, setApiBase, apiBase } from '../../config/backend.js';
+import { saveSession, getSession, readQuickUnlock, verifyQuickUnlock, derivePinHash } from '../../auth/session.js';
+import { toast } from '../toast.js';
+import { openBackupDatabase, saveSnapshot, buildBackupFile, downloadText, backupFileName } from '../../backup.js';
+import { SYNCED_STORES, SCHEMA_VERSION } from '../../db.js';
+import { seedDevice } from '../../sync/seed.js';
+import { today } from '../format.js';
 
 export const MILESTONE = 2;
 
@@ -14,26 +24,534 @@ export class LoginNotAvailableError extends Error {
   }
 }
 
-/** True when the app must show the login screen. Always false in M1. */
+function createOverlay({ title, subtitle, dismissible = false }) {
+  const body = el('div', { class: 'stack' });
+  const footer = el('div', { class: 'row-actions' });
+  const card = el('div', { class: 'sync-overlay__card' },
+    el('h2', { class: 'sync-overlay__title' }, title),
+    subtitle ? el('p', { class: 'muted' }, subtitle) : null,
+    body,
+    footer);
+  const root = el('div', { class: 'sync-overlay', role: 'dialog', 'aria-modal': 'true' }, card);
+  document.body.appendChild(root);
+  return {
+    root,
+    body,
+    footer,
+    setFooter(children) {
+      clear(footer);
+      for (const child of children) if (child) footer.appendChild(child);
+    },
+    close() {
+      root.remove();
+    },
+    get dismissible() {
+      return dismissible;
+    },
+  };
+}
+
+function passwordInput({ value, onInput, id }) {
+  return textInput({ value, type: 'password', onInput, id });
+}
+
+/** Exported for the settings view, which sets the same local PIN. */
+export async function hashPin(pin, saltHex, iterations) {
+  return derivePinHash(pin, saltHex, iterations);
+}
+
+/* ------------------------------------------------------------------ guard */
+
+async function localBusinessEmpty(store) {
+  return store.isEmpty();
+}
+
+async function clearLocalBusinessData(db) {
+  await db.tx([...SYNCED_STORES, 'outbox', 'recordSync', 'meta'], 'readwrite', async (tx) => {
+    for (const storeName of SYNCED_STORES) await tx.clear(storeName);
+    await tx.clear('outbox');
+    await tx.clear('recordSync');
+    await tx.put('meta', { key: 'syncCursor', value: 0 });
+    await tx.put('meta', { key: 'hasSyncedBefore', value: false });
+  });
+}
+
+async function exportBackupNow(db) {
+  const data = {};
+  for (const storeName of SYNCED_STORES) data[storeName] = await db.getAll(storeName);
+  const file = buildBackupFile({ data, createdAt: new Date().toISOString(), schemaVersion: SCHEMA_VERSION });
+  const name = backupFileName(today(), 'manual');
+  downloadText(name, JSON.stringify(file));
+  return name;
+}
+
+/* ------------------------------------------------------- server address */
+
+function serverAddressCard(state) {
+  const card = el('div', { class: 'stack' });
+  const input = textInput({
+    value: state.base || apiBase(),
+    placeholder: 'https://nomo.example.workers.dev',
+    dir: 'ltr',
+    onInput: (value) => {
+      state.base = value;
+    },
+  });
+  const note = el('p', { class: 'muted' });
+  const check = button({
+    label: t('sync.check'),
+    tone: 'ghost',
+    onClick: async () => {
+      clear(note);
+      const valid = validateBase(state.base);
+      if (!valid.ok) {
+        note.appendChild(inlineError(t('sync.serverInvalid')));
+        return;
+      }
+      note.appendChild(el('span', { class: 'muted' }, t('sync.checking')));
+      try {
+        setApiBase(valid.value);
+        const result = await api.health();
+        note.appendChild(el('span', { class: 'muted' }, t('sync.checkOk', { version: result.version || '' })));
+      } catch (error) {
+        note.appendChild(inlineError(t('sync.checkFailed')));
+      }
+    },
+  });
+  card.appendChild(field({ label: t('sync.serverLabel'), control: input, hint: t('sync.serverHint') }));
+  card.appendChild(el('div', { class: 'row-actions' }, check));
+  card.appendChild(note);
+  return card;
+}
+
+async function persistBase(db, value) {
+  const valid = validateBase(value);
+  if (!valid.ok) return { ok: false, reason: valid.reason };
+  setApiBase(valid.value);
+  await db.put('meta', { key: 'apiBase', value: valid.value });
+  return { ok: true, value: valid.value };
+}
+
+/* ------------------------------------------------------------ pull panel */
+
+function openPullPanel({ title, subtitle }) {
+  const overlay = createOverlay({ title, subtitle });
+  const text = el('p', { class: 'muted' }, t('sync.pullStarting'));
+  const bar = el('div', { class: 'sync-progress' });
+  overlay.body.appendChild(bar);
+  overlay.body.appendChild(text);
+  return {
+    overlay,
+    update(progress) {
+      clear(bar);
+      const done = progress && progress.applied ? progress.applied : 0;
+      bar.appendChild(progressBar(done, Math.max(done + 1, done + (progress && progress.hasMore ? 1 : 0) || 1)));
+      clear(text);
+      text.appendChild(el('span', {}, t('sync.pullProgress', { done: String(done) })));
+    },
+    setMessage(message) {
+      clear(text);
+      text.appendChild(el('span', {}, message));
+    },
+    close() {
+      overlay.close();
+    },
+  };
+}
+
+/* ------------------------------------------------------------- setup flow */
+
+export function openSetupFlow({ db, store, engine, session, onDone }) {
+  const state = { base: apiBase(), setupKey: '', username: '', displayName: '', pin: '', pin2: '', label: '' };
+  const overlay = createOverlay({ title: t('sync.setupTitle'), subtitle: t('sync.setupSubtitle') });
+  const errorNode = el('div', {});
+
+  overlay.body.appendChild(serverAddressCard(state));
+  const setupKeyInput = textInput({ value: '', dir: 'ltr', onInput: (value) => { state.setupKey = value; } });
+  const usernameInput = textInput({ value: '', dir: 'ltr', onInput: (value) => { state.username = value; } });
+  const displayInput = textInput({ value: '', onInput: (value) => { state.displayName = value; } });
+  const pinInput = passwordInput({ value: '', onInput: (value) => { state.pin = value; } });
+  const pinInput2 = passwordInput({ value: '', onInput: (value) => { state.pin2 = value; } });
+  const labelInput = textInput({ value: '', onInput: (value) => { state.label = value; } });
+  overlay.body.appendChild(field({ label: t('sync.setupKey'), control: setupKeyInput, hint: t('sync.setupKeyHint') }));
+  overlay.body.appendChild(field({ label: t('sync.username'), control: usernameInput, hint: t('sync.usernameHint') }));
+  overlay.body.appendChild(field({ label: t('sync.displayName'), control: displayInput }));
+  overlay.body.appendChild(field({ label: t('sync.pin'), control: pinInput, hint: t('sync.pinHint') }));
+  overlay.body.appendChild(field({ label: t('sync.pinConfirm'), control: pinInput2 }));
+  overlay.body.appendChild(field({ label: t('sync.deviceLabel'), control: labelInput, hint: t('sync.deviceLabelHint') }));
+  overlay.body.appendChild(el('p', { class: 'muted' }, t('sync.backupFirstHint')));
+  overlay.body.appendChild(errorNode);
+
+  const start = button({
+    label: t('sync.start'),
+    tone: 'primary',
+    onClick: async () => {
+      clear(errorNode);
+      const fail = (message) => errorNode.appendChild(inlineError(message));
+      if (!state.setupKey.trim()) return fail(t('sync.setupKeyRequired'));
+      if (!state.username.trim()) return fail(t('sync.usernameRequired'));
+      if (state.pin.length < 6) return fail(t('sync.pinTooShort'));
+      if (state.pin !== state.pin2) return fail(t('sync.pinMismatch'));
+      const persisted = await persistBase(db, state.base);
+      if (!persisted.ok) return fail(t('sync.serverInvalid'));
+      start.disabled = true;
+      try {
+        const health = await api.health();
+        if (!health || !health.ok) throw new api.SyncHttpError(0, 'unhealthy');
+        await snapshotBeforeSetup(db);
+        const exported = await exportBackupNow(db).catch(() => null);
+        if (exported) toast(t('sync.backupDone', { file: exported }), { tone: 'success' });
+        const response = await api.setup({
+          setupKey: state.setupKey.trim(),
+          username: state.username.trim(),
+          displayName: state.displayName.trim() || state.username.trim(),
+          pin: state.pin,
+          deviceId: (await store.getMeta('deviceId', null)) || session.deviceId,
+          deviceLabel: state.label.trim() || t('sync.deviceLabelDefault'),
+        });
+        await saveSession(db, {
+          userId: response.user.id,
+          displayName: response.user.displayName,
+          role: response.user.role || 'owner',
+          deviceId: response.device.id,
+          deviceCode: response.device.code || 'A',
+          deviceLabel: response.device.label,
+          workspaceId: response.workspaceId,
+          token: response.token,
+          expiresAt: response.expiresAt,
+          linkedAt: new Date().toISOString(),
+        });
+        await store.setMeta('deviceCode', response.device.code || 'A');
+        await store.setMeta('hasSyncedBefore', false);
+        overlay.close();
+        const panel = openPullPanel({ title: t('sync.uploadTitle'), subtitle: t('sync.uploadSubtitle') });
+        try {
+          const result = await seedDevice({
+            db,
+            store,
+            engine,
+            session: getSession(),
+            onProgress: (progress) => {
+              if (progress && progress.phase === 'push') {
+                panel.setMessage(t('sync.uploading', { done: String(progress.sent || 0), total: String(progress.total || 0) }));
+              } else if (progress && progress.phase === 'enqueue') {
+                panel.setMessage(t('sync.uploadPreparing'));
+              }
+            },
+          });
+          panel.setMessage(t('sync.verifying'));
+          if (!result.verification.ok) {
+            panel.close();
+            showSeedFailure({ db, store, engine, result, onDone });
+            return;
+          }
+          await store.setMeta('hasSyncedBefore', true);
+          panel.close();
+          if (engine) {
+            engine.start();
+            await engine.publish();
+          }
+          toast(t('sync.seedDone'), { tone: 'success' });
+          if (onDone) await onDone();
+        } catch (error) {
+          panel.close();
+          showFlowError(error, () => openSetupFlow({ db, store, engine, session, onDone }));
+        }
+      } catch (error) {
+        start.disabled = false;
+        fail(describeError(error));
+      }
+    },
+  });
+  overlay.setFooter([button({ label: t('common.cancel'), tone: 'ghost', onClick: () => overlay.close() }), start]);
+  return overlay;
+}
+
+function storeNameOf(storeName) {
+  const key = `backup.stores.${storeName}`;
+  const label = t(key);
+  return label === key ? storeName : label;
+}
+
+async function snapshotBeforeSetup(db) {
+  const database = await openBackupDatabase(globalThis.indexedDB).catch(() => null);
+  if (!database) return null;
+  const data = {};
+  for (const storeName of SYNCED_STORES) data[storeName] = await db.getAll(storeName);
+  return saveSnapshot(database, { kind: 'pre-risk', data, note: 'before linking this device' });
+}
+
+function describeError(error) {
+  if (!error) return t('sync.errorUnknown');
+  if (error instanceof api.SyncHttpError) {
+    if (error.code === 'bad-setup-key') return t('sync.errorSetupKey');
+    if (error.code === 'already-set-up') return t('sync.errorAlreadySetUp');
+    if (error.code === 'invalid-username') return t('sync.errorUsername');
+    if (error.code === 'pin-too-short') return t('sync.pinTooShort');
+    if (error.code === 'too-many-attempts') return t('sync.errorTooMany');
+    if (error.code === 'device-revoked') return t('sync.errorRevoked');
+    if (error.isNetwork) return t('sync.errorNetwork');
+    return t('sync.errorServer', { code: error.code });
+  }
+  return String((error && error.message) || error);
+}
+
+function showFlowError(error, retry) {
+  const overlay = createOverlay({ title: t('sync.errorTitle') });
+  overlay.body.appendChild(el('p', {}, describeError(error)));
+  overlay.setFooter([
+    button({ label: t('common.cancel'), tone: 'ghost', onClick: () => overlay.close() }),
+    button({ label: t('sync.retry'), tone: 'primary', onClick: () => { overlay.close(); retry(); } }),
+  ]);
+}
+
+function showSeedFailure({ db, store, engine, result, onDone }) {
+  const overlay = createOverlay({ title: t('sync.verifyFailedTitle'), subtitle: t('sync.verifyFailedHint') });
+  const list = el('ul', { class: 'error-list' });
+  for (const row of (result.missing || []).slice(0, 10)) {
+    list.appendChild(el('li', {}, t('sync.verifyMissing', { store: storeNameOf(row.store), id: String(row.id).slice(0, 8) })));
+  }
+  for (const row of (result.revMismatch || []).slice(0, 10)) {
+    list.appendChild(el('li', {}, t('sync.verifyRevMismatch', { store: storeNameOf(row.store), id: String(row.id).slice(0, 8), local: String(row.local), server: String(row.server) })));
+  }
+  if (!list.childNodes.length) {
+    const serverTotal = Object.values(result.serverCounts || {}).reduce((sum, value) => sum + value, 0);
+    list.appendChild(el('li', {}, t('sync.verifyCounts', { local: String(result.total), server: String(serverTotal) })));
+  }
+  overlay.body.appendChild(list);
+  overlay.body.appendChild(el('p', { class: 'muted' }, t('sync.verifyChecksum', { local: result.localChecksum, server: result.serverChecksum })));
+  overlay.setFooter([
+    button({ label: t('common.cancel'), tone: 'ghost', onClick: () => overlay.close() }),
+    button({
+      label: t('sync.retry'),
+      tone: 'primary',
+      onClick: async () => {
+        overlay.close();
+        const panel = openPullPanel({ title: t('sync.uploadTitle'), subtitle: t('sync.uploadSubtitle') });
+        try {
+          const again = await seedDevice({ db, store, engine, session: getSession() });
+          panel.close();
+          if (again.verification.ok) {
+            await store.setMeta('hasSyncedBefore', true);
+            if (engine) {
+              engine.start();
+              await engine.publish();
+            }
+            toast(t('sync.seedDone'), { tone: 'success' });
+            if (onDone) await onDone();
+          } else {
+            showSeedFailure({ db, store, engine, result: again, onDone });
+          }
+        } catch (error) {
+          panel.close();
+          showFlowError(error, () => showSeedFailure({ db, store, engine, result, onDone }));
+        }
+      },
+    }),
+  ]);
+}
+
+/* ------------------------------------------------------------- login flow */
+
+export function openDeviceLogin({ db, store, engine, onDone, reason }) {
+  const overlay = createOverlay({
+    title: t('sync.loginTitle'),
+    subtitle: reason === 'expired' ? t('sync.loginExpiredHint') : t('sync.loginSubtitle'),
+  });
+  const state = { username: '', pin: '', label: '' };
+  const errorNode = el('div', {});
+  const usernameInput = textInput({ value: '', dir: 'ltr', onInput: (value) => { state.username = value; } });
+  const pinInput = passwordInput({ value: '', onInput: (value) => { state.pin = value; } });
+  const labelInput = textInput({ value: '', onInput: (value) => { state.label = value; } });
+  overlay.body.appendChild(field({ label: t('sync.username'), control: usernameInput }));
+  overlay.body.appendChild(field({ label: t('sync.pin'), control: pinInput }));
+  overlay.body.appendChild(field({ label: t('sync.deviceLabel'), control: labelInput, hint: t('sync.deviceLabelHint') }));
+  overlay.body.appendChild(errorNode);
+  const serverLine = el('p', { class: 'muted' }, t('sync.serverCurrent', { base: apiBase() || t('sync.serverMissing') }));
+  overlay.body.appendChild(serverLine);
+
+  const submit = button({
+    label: t('sync.login'),
+    tone: 'primary',
+    onClick: async () => {
+      clear(errorNode);
+      if (!state.username.trim() || !state.pin) {
+        errorNode.appendChild(inlineError(t('sync.loginMissing')));
+        return;
+      }
+      submit.disabled = true;
+      try {
+        const response = await api.login({
+          username: state.username.trim(),
+          pin: state.pin,
+          deviceId: (await store.getMeta('deviceId', null)) || undefined,
+          deviceLabel: state.label.trim() || t('sync.deviceLabelDefault'),
+        });
+        await saveSession(db, {
+          userId: response.user.id,
+          displayName: response.user.displayName,
+          role: response.user.role || 'owner',
+          deviceId: response.device.id,
+          deviceCode: response.device.code,
+          deviceLabel: response.device.label,
+          workspaceId: response.workspaceId,
+          token: response.token,
+          expiresAt: response.expiresAt,
+          linkedAt: new Date().toISOString(),
+        });
+        await store.setMeta('deviceCode', response.device.code);
+        const empty = await localBusinessEmpty(store);
+        if (!empty) {
+          submit.disabled = false;
+          showNotEmptyDevice({ db, store, engine, onDone, overlay });
+          return;
+        }
+        overlay.close();
+        await runInitialPull({ db, store, engine, onDone });
+      } catch (error) {
+        submit.disabled = false;
+        errorNode.appendChild(inlineError(describeError(error)));
+      }
+    },
+  });
+  overlay.setFooter([button({ label: t('common.cancel'), tone: 'ghost', onClick: () => overlay.close() }), submit]);
+  return overlay;
+}
+
+function showNotEmptyDevice({ db, store, engine, onDone, overlay }) {
+  overlay.close();
+  const panel = createOverlay({ title: t('sync.notEmptyTitle'), subtitle: t('sync.notEmptyHint') });
+  panel.body.appendChild(el('p', { class: 'muted' }, t('sync.notEmptyBackup')));
+  const confirmInput = textInput({ value: '', placeholder: t('sync.notEmptyWord') });
+  panel.body.appendChild(field({ label: t('sync.typeToConfirm'), control: confirmInput }));
+  panel.setFooter([
+    button({ label: t('common.cancel'), tone: 'ghost', onClick: () => panel.close() }),
+    button({
+      label: t('sync.notEmptyBackupButton'),
+      tone: 'ghost',
+      onClick: async () => {
+        const name = await exportBackupNow(db).catch(() => null);
+        if (name) toast(t('sync.backupDone', { file: name }), { tone: 'success' });
+      },
+    }),
+    button({
+      label: t('sync.notEmptyClearButton'),
+      tone: 'danger',
+      onClick: async () => {
+        if (String(confirmInput.value || '').trim() !== t('sync.notEmptyWord')) {
+          toast(t('sync.typeMismatch'), { tone: 'error' });
+          return;
+        }
+        await clearLocalBusinessData(db);
+        store.invalidate();
+        panel.close();
+        await runInitialPull({ db, store, engine, onDone });
+      },
+    }),
+  ]);
+}
+
+export async function runInitialPull({ db, store, engine, onDone }) {
+  const panel = openPullPanel({ title: t('sync.pullTitle'), subtitle: t('sync.pullSubtitle') });
+  try {
+    await engine.initialPull({
+      reset: true,
+      onProgress: (progress) => panel.update(progress),
+    });
+    panel.close();
+    if (engine) {
+      engine.start();
+      await engine.publish();
+    }
+    toast(t('sync.pullDone'), { tone: 'success' });
+    if (onDone) await onDone();
+  } catch (error) {
+    panel.close();
+    showFlowError(error, () => runInitialPull({ db, store, engine, onDone }));
+  }
+}
+
+/* --------------------------------------------------------------- lock */
+
+export async function needsQuickUnlock(db) {
+  const stored = await readQuickUnlock(db);
+  return Boolean(stored && stored.enabled);
+}
+
+/** The local lock screen. Unlocking is local only: it never needs the network. */
+export function openLockScreen({ db, onUnlock }) {
+  const overlay = createOverlay({ title: t('sync.lockTitle'), subtitle: t('sync.lockHint') });
+  const state = { pin: '' };
+  const errorNode = el('div', {});
+  const input = passwordInput({ value: '', onInput: (value) => { state.pin = value; } });
+  overlay.body.appendChild(field({ label: t('sync.lockPin'), control: input }));
+  overlay.body.appendChild(errorNode);
+  const submit = button({
+    label: t('sync.unlock'),
+    tone: 'primary',
+    onClick: async () => {
+      const ok = await verifyQuickUnlock(db, state.pin);
+      if (!ok) {
+        errorNode.appendChild(inlineError(t('sync.wrongPin')));
+        return;
+      }
+      overlay.close();
+      if (onUnlock) onUnlock();
+    },
+  });
+  overlay.setFooter([submit]);
+  setTimeout(() => input.focus(), 60);
+  return overlay;
+}
+
+/* ------------------------------------------------------------ blocked */
+
+export function showBlockedScreen({ kind, details, onRestoreSource, onSignIn }) {
+  const title = kind === 'revoked' ? t('sync.blockedRevokedTitle') : t('sync.blockedMismatchTitle');
+  const hint = kind === 'revoked' ? t('sync.blockedRevokedHint') : t('sync.blockedMismatchHint');
+  const overlay = createOverlay({ title, subtitle: hint });
+  if (kind === 'workspace-mismatch') {
+    overlay.body.appendChild(el('p', { class: 'muted' }, t('sync.blockedMismatchServer', { id: String((details && details.serverWorkspaceId) || '') })));
+    const confirmInput = textInput({ value: '', placeholder: t('sync.restoreWord') });
+    overlay.body.appendChild(field({ label: t('sync.typeToConfirm'), control: confirmInput }));
+    overlay.setFooter([
+      button({ label: t('sync.blockedStay'), tone: 'ghost', onClick: () => overlay.close() }),
+      button({
+        label: t('sync.restoreSource'),
+        tone: 'danger',
+        onClick: async () => {
+          if (String(confirmInput.value || '').trim() !== t('sync.restoreWord')) {
+            toast(t('sync.typeMismatch'), { tone: 'error' });
+            return;
+          }
+          overlay.close();
+          if (onRestoreSource) await onRestoreSource();
+        },
+      }),
+    ]);
+    return overlay;
+  }
+  overlay.body.appendChild(el('p', { class: 'muted' }, t('sync.blockedRevokedData')));
+  overlay.setFooter([
+    button({
+      label: t('sync.login'),
+      tone: 'primary',
+      onClick: () => {
+        overlay.close();
+        if (onSignIn) onSignIn();
+      },
+    }),
+  ]);
+  return overlay;
+}
+
 export function needsLogin() {
-  return false;
-}
-
-/** Renders the login screen into a container. M2. */
-export function renderLogin() {
-  throw new LoginNotAvailableError('login screen');
-}
-
-/** Submits username + PIN. M2. */
-export async function submitLogin() {
-  throw new LoginNotAvailableError('login');
-}
-
-/** Local quick-unlock PIN check. M2. */
-export async function verifyQuickUnlock() {
-  throw new LoginNotAvailableError('quick unlock');
+  const session = getSession();
+  return Boolean(session && session.workspaceId && (!session.token || (session.expiresAt && Date.parse(session.expiresAt) <= Date.now())));
 }
 
 export function buildLoginPlaceholder() {
   return el('div', { class: 'stack' });
 }
+
+export { hashPin as derivePin };

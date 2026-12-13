@@ -1321,3 +1321,44 @@
     transition: none;
   }
 }
+
+/* --- sync overlays: linking, login, initial pull, blocked devices ----------------
+   Opaque and full-screen on purpose: while a device is linking, or while its token
+   needs renewing, no business write may happen behind the dialog. */
+.sync-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: grid;
+  place-items: center;
+  padding: var(--space-4);
+  background: var(--color-bg);
+  overflow: auto;
+}
+
+.sync-overlay__card {
+  width: min(460px, 100%);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-5);
+  border-radius: var(--radius-lg);
+  background: var(--color-surface);
+  box-shadow: var(--shadow-3);
+}
+
+.sync-overlay__title {
+  font-size: var(--font-size-xl);
+  font-weight: 700;
+  margin: 0;
+}
+
+.sync-overlay__card .row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.sync-progress {
+  display: block;
+}

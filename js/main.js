@@ -2,10 +2,14 @@
 
 import { DB_NAME, DEMO_DB_NAME, SCHEMA_VERSION, SYNCED_STORES, createDbAccess, currentVersion, openDatabase } from './db.js';
 import { createAppStore } from './store.js';
-import { startLocalSession, getSession } from './auth/session.js';
+import { startLocalSession, getSession, loadSession, clearSession, isLinked, needsLogin as sessionNeedsLogin } from './auth/session.js';
+import { loadApiBase } from './config/backend.js';
+import { createSyncEngine } from './sync/engine.js';
+import { syncedNow } from './sync/clock.js';
+import { needsQuickUnlock, openLockScreen, openDeviceLogin, openSetupFlow, runInitialPull, showBlockedScreen } from './ui/views/login.js';
 import { can, visibleDivisions } from './auth/permissions.js';
 import { createRouter, navigate, parseRoute, routeFor } from './router.js';
-import { setDigitStyle, digits, today, date } from './ui/format.js';
+import { setDigitStyle, digits, today, date, dateTime } from './ui/format.js';
 import { el, clear, button, iconButton } from './ui/components.js';
 import { openSheet, closeTopSheet, closeSheetSilently, sheetDepth, confirmSheet } from './ui/sheet.js';
 import { toast, showBanner, hideBanner } from './ui/toast.js';
@@ -80,10 +84,23 @@ export async function boot() {
     return next;
   })();
 
-  state.session = startLocalSession();
-  const store = createAppStore({ db, deviceId, userId: state.session.userId });
+  // The session and the server address are read before the store is created: the store
+  // needs the user id and the device code the server assigned for document numbering.
+  await loadApiBase(db);
+  state.session = await loadSession(db);
+  const store = createAppStore({
+    db,
+    deviceId,
+    userId: state.session.userId,
+    deviceCode: state.session.deviceCode,
+    clock: syncedNow,
+  });
   state.store = store;
-  await store.ensureMeta();
+  const linkedBefore = Boolean(state.session.workspaceId);
+  const syncedBefore = Boolean(await store.getMeta('hasSyncedBefore', false));
+  // A linked device does not create its own default settings before its first pull:
+  // the server's settings must land first, or the defaults would look like edits.
+  await store.ensureMeta({ deferDefaults: linkedBefore && !syncedBefore });
 
   state.settings = await store.settings();
   applySettings(state.settings);
@@ -100,6 +117,19 @@ export async function boot() {
       settings: state.settings,
       mode: state.mode,
       app: {
+        statusStore: state.statusStore,
+        get engine() {
+          return state.engine;
+        },
+        needsLogin: () => Boolean(isLinked() && sessionNeedsLogin()),
+        syncNow: () => (state.engine ? state.engine.syncNow({ reason: 'manual' }) : Promise.resolve()),
+        fullRepull: () => (state.engine ? state.engine.fullRepull() : Promise.resolve()),
+        openLogin: (reason) => openLoginOverlay(reason || 'expired'),
+        unlink: async () => {
+          if (state.engine) state.engine.stop();
+          await clearSession(state.store.db);
+          location.reload();
+        },
         reloadSettings: reloadSettings,
         setDivision: (division) => navigate(division, 'dashboard'),
         openSearch: openGlobalSearch,
@@ -114,7 +144,115 @@ export async function boot() {
   await state.router.start();
   registerServiceWorker();
   await afterBootTasks(db, store, backupDatabase);
+  await setupSync(db, store);
   return state;
+}
+
+/**
+ * Wires the sync engine and decides what this device needs first: unlock, login,
+ * the initial pull, or a normal sync. Every screen is a full-screen overlay so no
+ * business write can happen behind it.
+ */
+async function setupSync(db, store) {
+  const engine = createSyncEngine({
+    store,
+    db,
+    getSession,
+    statusStore: state.statusStore,
+    mode: state.mode,
+    onNeedsLogin: () => openLoginOverlay('expired'),
+    onBlocked: (blocked) => showBlocked(blocked),
+  });
+  state.engine = engine;
+  const session = getSession();
+  if (state.mode === 'demo' || !session || !session.workspaceId) {
+    state.statusStore.set(localStatus(await store.pendingChangeCount()));
+    return;
+  }
+  engine.start();
+  const proceed = async () => {
+    const syncedBefore = Boolean(await store.getMeta('hasSyncedBefore', false));
+    if (!syncedBefore) {
+      await runInitialPull({
+        db,
+        store,
+        engine,
+        onDone: () => {
+          state.router.refresh();
+        },
+      });
+      return;
+    }
+    if (sessionNeedsLogin()) {
+      openLoginOverlay('expired');
+      return;
+    }
+    engine.syncNow({ reason: 'open' });
+  };
+  if (await needsQuickUnlock(db)) {
+    openLockScreen({ db, onUnlock: () => { proceed(); } });
+    return;
+  }
+  await proceed();
+}
+
+function openLoginOverlay(reason) {
+  if (!state.store) return;
+  openDeviceLogin({
+    db: state.store.db,
+    store: state.store,
+    engine: state.engine,
+    reason,
+    onDone: () => {
+      state.router.refresh();
+      if (state.engine) state.engine.syncNow({ reason: 'login' });
+    },
+  });
+}
+
+function showBlocked(blocked) {
+  showBlockedScreen({
+    kind: blocked.kind,
+    details: blocked,
+    onSignIn: () => openLoginOverlay('expired'),
+    onRestoreSource: () => restoreSourceDevice(),
+  });
+}
+
+/**
+ * «اعتبر هذا الجهاز هو المصدر» — only the owner, only after a typed confirmation and an
+ * automatic snapshot. The device keeps every record, forgets the old workspace cursor,
+ * and re-links as a first device, which uploads everything again.
+ */
+async function restoreSourceDevice() {
+  const db = state.store.db;
+  const store = state.store;
+  try {
+    const backupDatabase = await openBackupDatabase(globalThis.indexedDB).catch(() => null);
+    if (backupDatabase) {
+      const data = {};
+      for (const storeName of SYNCED_STORES) data[storeName] = await db.getAll(storeName);
+      await saveSnapshot(backupDatabase, { kind: 'pre-risk', data, note: 'before re-uploading this device as the source' });
+    }
+    await db.tx([...SYNCED_STORES, 'recordSync', 'meta'], 'readwrite', async (tx) => {
+      await tx.clear('recordSync');
+      await tx.put('meta', { key: 'syncCursor', value: 0 });
+      await tx.put('meta', { key: 'hasSyncedBefore', value: false });
+    });
+  } catch (error) {
+    console.error('source snapshot failed', error);
+  }
+  await clearSession(db);
+  if (state.engine) state.engine.clearBlocked();
+  openSetupFlow({
+    db,
+    store,
+    engine: state.engine,
+    session: getSession(),
+    onDone: () => {
+      state.router.refresh();
+    },
+  });
 }
 
 function applySettings(settings) {
@@ -246,8 +384,15 @@ function renderHeader(route) {
   clear(header);
   const isLauncher = route.division === 'launcher';
   header.className = `app-header${isLauncher ? ' app-header--launcher' : ''}`;
-  const pill = el('span', { class: 'status-pill', id: 'status-pill' }, isLauncher ? t('launcher.syncLocal') : t('status.local'));
+  const current = state.statusStore ? state.statusStore.get() : null;
+  const pill = el('span', { class: 'status-pill', id: 'status-pill' },
+    state.mode === 'demo' ? t('demo.badge') : pillLabel(current));
+  pill.dataset.state = state.mode === 'demo' ? 'local' : (current ? current.state : 'local');
   if (isLauncher) pill.dataset.launcher = '1';
+  if (state.statusStore) {
+    const status = state.statusStore.get();
+    pill.onclick = () => openSyncDetailSheet(status);
+  }
   const actions = el('div', { class: 'app-header__actions' });
   if (isLauncher) {
     // the hero on the launcher IS the brand: the top bar keeps only the gear and the pill
@@ -279,6 +424,7 @@ function openSettingsSheet() {
   const options = [
     { view: 'settings', label: t('nav.settings'), permission: 'manageSettings' },
     { view: 'backup', label: t('nav.backup'), permission: 'exportData' },
+    { view: 'sync', label: t('sync.nav'), permission: 'manageSettings' },
     { view: 'users', label: t('nav.users'), permission: 'manageUsers' },
   ];
   for (const option of options) {
@@ -315,6 +461,7 @@ function navItems() {
     { view: 'accounts', label: t('nav.accounts'), glyph: '▣', permission: 'viewTreasury', global: true },
     { view: 'expenses', label: t('nav.expenses'), glyph: '◈', permission: 'directExpenses' },
     { view: 'reports', label: t('nav.reports'), glyph: '⌸', permission: 'viewReports' },
+    { view: 'sync', label: t('sync.nav'), glyph: '⟳', global: true },
     { view: 'backup', label: t('nav.backup'), glyph: '⤓', global: true },
     { view: 'settings', label: t('nav.settings'), glyph: '⚙', global: true },
   ];
@@ -425,14 +572,18 @@ window.addEventListener('resize', () => {
   resizeTimer = setTimeout(() => highlightNav(parseRoute(location.hash)), 150);
 });
 
+function pillLabel(status) {
+  if (!status) return t('status.local');
+  if (!status.linked) return t('status.local');
+  if (status.pendingChanges && status.state !== 'locked') return t('status.pending', { count: digits(status.pendingChanges) });
+  return t(`status.${status.state}`);
+}
+
 function updateStatusPill(status) {
   const pill = document.getElementById('status-pill');
   if (!pill) return;
-  // the launcher's pill reads «محلي» in every mode until M2: the demo banner
-  // directly under it already says the data is demo data
-  const label = pill.dataset.launcher === '1' ? t('launcher.syncLocal') : t('demo.badge');
   if (state.mode === 'demo') {
-    pill.textContent = label;
+    pill.textContent = t('demo.badge');
     pill.dataset.state = 'local';
     pill.onclick = () => openSheet({
       title: t('demo.title'),
@@ -440,14 +591,76 @@ function updateStatusPill(status) {
     });
     return;
   }
-  pill.textContent = status.pendingChanges ? t('status.pending', { count: digits(status.pendingChanges) }) : t(`status.${status.state}`);
+  pill.textContent = pillLabel(status);
   pill.dataset.state = status.state;
-  pill.onclick = () => openSheet({
-    title: t('status.title'),
-    content: el('div', { class: 'stack' },
-      el('p', {}, t('status.localOnlyHint')),
-      el('p', { class: 'muted' }, t('status.pendingCount', { count: digits(status.pendingChanges) }))),
-  });
+  pill.dataset.linked = status.linked ? '1' : '0';
+  pill.onclick = () => openSyncDetailSheet(status);
+}
+
+/** The pill's detail sheet: last sync, pending count, last error, and the two actions. */
+function openSyncDetailSheet(status) {
+  const content = el('div', { class: 'stack' });
+  content.appendChild(el('p', {}, t('status.title')));
+  if (!status.linked) {
+    content.appendChild(el('p', { class: 'muted' }, t('status.localOnlyHint')));
+    content.appendChild(el('p', { class: 'muted' }, t('status.pendingCount', { count: digits(status.pendingChanges) })));
+    content.appendChild(el('button', {
+      type: 'button',
+      class: 'button button--primary',
+      onClick: () => {
+        closeSheetSilently();
+        history.replaceState(null, '', routeFor('consolidated', 'sync'));
+        window.dispatchEvent(new HashChangeEvent('hashchange'));
+      },
+    }, t('status.openSync')));
+    openSheet({ title: t('status.title'), content });
+    return;
+  }
+  content.appendChild(el('p', { class: 'muted' }, t('status.lastSyncAt', { date: status.lastSyncAt ? dateTime(status.lastSyncAt) : t('sync.never') })));
+  content.appendChild(el('p', { class: 'muted' }, t('status.pendingCount', { count: digits(status.pendingChanges) })));
+  if (status.message) content.appendChild(el('p', { class: 'inline-error' }, t('status.lastError', { code: String(status.message) })));
+  const actions = el('div', { class: 'row-actions' });
+  actions.appendChild(button({
+    label: t('sync.now'),
+    tone: 'primary',
+    onClick: async () => {
+      closeSheetSilently();
+      if (state.engine) await state.engine.syncNow({ reason: 'manual' });
+      state.router.refresh();
+    },
+  }));
+  actions.appendChild(button({
+    label: t('sync.fullRepull'),
+    tone: 'ghost',
+    onClick: () => {
+      closeSheetSilently();
+      confirmSheet({
+        title: t('sync.fullRepull'),
+        message: t('sync.fullRepullConfirm'),
+        confirmLabel: t('sync.fullRepullGo'),
+        onConfirm: async () => {
+          try {
+            if (state.engine) await state.engine.fullRepull();
+            toast(t('sync.pullDone'), { tone: 'success' });
+          } catch (error) {
+            toast(String((error && error.code) || error), { tone: 'error' });
+          }
+          state.router.refresh();
+        },
+      });
+    },
+  }));
+  actions.appendChild(button({
+    label: t('status.openSync'),
+    tone: 'ghost',
+    onClick: () => {
+      closeSheetSilently();
+      history.replaceState(null, '', routeFor('consolidated', 'sync'));
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
+    },
+  }));
+  content.appendChild(actions);
+  openSheet({ title: t('status.title'), content });
 }
 
 function openQuickAdd() {
@@ -594,11 +807,14 @@ document.addEventListener('keydown', (event) => {
   }
 });
 
-window.addEventListener('online', () => state.statusStore.set({ state: 'local' }));
-window.addEventListener('offline', () => state.statusStore.set({ state: 'local' }));
+// online/offline are handled by the sync engine, which knows whether a server is linked
 
 document.addEventListener('pt:saved', () => {
   requestPersistenceOnce();
+  if (state.engine) {
+    state.engine.publish();
+    return;
+  }
   state.store.pendingChangeCount().then((count) => state.statusStore.set(localStatus(count)));
 });
 
