@@ -29,15 +29,26 @@ jobs:
       - name: Resolve Cloudflare account id
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          ACCOUNT_ID_SECRET: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           set -euo pipefail
-          acc=$(curl -sS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
-                https://api.cloudflare.com/client/v4/accounts | jq -r '.result[0].id // empty')
+          acc="${ACCOUNT_ID_SECRET:-}"
           if [ -z "$acc" ]; then
-            echo "::error::Could not read the account id from the token. Add the permission Account > Account Settings > Read to the token, or set CLOUDFLARE_ACCOUNT_ID as a second secret."
+            acc=$(curl -sS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+                  "https://api.cloudflare.com/client/v4/accounts" \
+                  | jq -r '.result[0].id // empty' 2>/dev/null || true)
+          fi
+          if [ -z "$acc" ]; then
+            acc=$(curl -sS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+                  "https://api.cloudflare.com/client/v4/memberships?per_page=50" \
+                  | jq -r '[.result[]? | .account.id // empty] | .[0] // empty' 2>/dev/null || true)
+          fi
+          if [ -z "$acc" ]; then
+            echo "::error::Could not resolve the Cloudflare account id from the token."
             exit 1
           fi
           echo "CLOUDFLARE_ACCOUNT_ID=$acc" >> "$GITHUB_ENV"
+          echo "account id resolved"
 
       - name: Deploy worker
         working-directory: backend
