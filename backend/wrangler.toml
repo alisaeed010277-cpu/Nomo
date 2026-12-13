@@ -7,7 +7,7 @@ account_id = "551d147e136c4e131e3ace784a79d703"
 [[d1_databases]]
 binding = "DB"
 database_name = "nomo"
-database_id = "0843b691-b331-4bb8-a120-e76973e6a56b"
+database_id = "0843b691-b331-4b88-a120-e76973e6a56b"
 
 [vars]
 ALLOWED_ORIGIN = "https://alisaeed010277-cpu.github.io"
