@@ -27,6 +27,7 @@ export async function startDevServer(options = {}) {
     '--no-static',
     '--quiet',
   ];
+  if (options.schemaPath) args.push('--schema', String(options.schemaPath));
   const child = spawn(process.execPath, args, { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'] });
   let stdout = '';
   let stderr = '';

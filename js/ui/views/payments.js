@@ -12,6 +12,9 @@ import {
   searchSelect, emptyState, dataTable, segmented, sectionTitle, chip, afterSave, dateInput,
 } from '../components.js';
 import { openSheet, closeTopSheet } from '../sheet.js';
+import { buildReceiptPlan } from '../../docs/documents.js';
+import { openDocumentPreview } from '../../docs/preview.js';
+import { documentFileName } from '../../docs/files.js';
 import { toast } from '../toast.js';
 
 export async function render(ctx) {
@@ -39,6 +42,7 @@ export async function render(ctx) {
       { key: 'method', label: t('payments.method') },
       { key: 'amount', label: t('common.total'), align: 'end' },
       { key: 'note', label: t('common.notes') },
+      { key: 'receipt', label: '' },
     ],
     rows: payments,
     empty: emptyState({
@@ -63,11 +67,48 @@ export async function render(ctx) {
         return label;
       }
       if (column.key === 'amount') return money(payment.amount);
+      if (column.key === 'receipt') {
+        return button({
+          label: t('payments.receipt'),
+          size: 'sm',
+          tone: 'ghost',
+          onClick: () => previewReceipt(ctx, payment, party),
+        });
+      }
       return payment.note || '—';
     },
   }));
 
   if (route.id === 'new') newPayment();
+}
+
+/** Builds the receipt plan for one payment and opens the shared preview. */
+export async function previewReceipt(ctx, payment, party) {
+  const dataset = await ctx.store.loadDataset();
+  const derived = await ctx.store.derived();
+  const settings = await ctx.store.settings();
+  const side = payment.role === 'supplier' ? 'supplier' : 'customer';
+  const entry = derived.partyBalances.get(payment.partyId);
+  const after = entry ? entry[side] : 0;
+  const signed = payment.direction === 'in' ? Math.trunc(payment.amount || 0) : -Math.trunc(payment.amount || 0);
+  const account = dataset.accounts.find((row) => row.id === (payment.accountId || (payment.cheque && payment.cheque.clearedAccountId)));
+  const plan = buildReceiptPlan({
+    payment,
+    party,
+    settings,
+    balanceBefore: after - (side === 'customer' ? -signed : signed),
+    balanceAfter: after,
+    accountName: account ? account.name : '',
+    digits: settings.private.digits,
+  });
+  return openDocumentPreview({
+    plan,
+    fileName: documentFileName(payment.direction === 'in' ? 'receipt' : 'payment', payment.id.slice(0, 8), 'pdf'),
+    title: t(payment.direction === 'in' ? 'payments.receiptIn' : 'payments.receiptOut'),
+    pdfOptions: { title: t(payment.direction === 'in' ? 'payments.receiptIn' : 'payments.receiptOut'), author: settings.public.businessName || 'Nomo' },
+    partyPhone: party ? party.phone : '',
+    shareText: `${t('common.amount')} ${money(payment.amount)} ${t('common.currency')}`,
+  });
 }
 
 export async function openPaymentSheet(ctx, { division, partyId, direction }) {

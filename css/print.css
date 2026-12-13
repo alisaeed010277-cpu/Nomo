@@ -103,3 +103,55 @@
     max-height: 70mm;
   }
 }
+
+
+/* M4: the document preview shows the exact page images that are printed and sent */
+.doc-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  align-items: center;
+  padding: 8px 0 16px;
+}
+
+.doc-preview__page {
+  width: 100%;
+  max-width: 620px;
+  border: 1px solid var(--color-border, #dde6e2);
+  border-radius: 8px;
+  background: #fff;
+  box-shadow: 0 2px 12px rgba(8, 40, 32, 0.08);
+}
+
+.doc-preview__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: center;
+}
+
+.print-document {
+  display: block;
+  margin: 0;
+  padding: 0;
+}
+
+.print-document__page {
+  display: block;
+  width: 210mm;
+  height: 297mm;
+  object-fit: contain;
+  page-break-after: always;
+  break-after: page;
+  margin: 0 auto;
+}
+
+@media print {
+  .print-document__page {
+    width: 210mm;
+    height: 297mm;
+    margin: 0;
+    border: 0;
+    box-shadow: none;
+  }
+}

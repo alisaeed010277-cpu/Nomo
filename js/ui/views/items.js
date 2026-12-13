@@ -13,12 +13,15 @@ import {
 } from '../components.js';
 import { openSheet, confirmSheet, closeTopSheet } from '../sheet.js';
 import { toast } from '../toast.js';
+import { exportExcel } from '../../docs/exports.js';
+import { reportFileName } from '../../docs/files.js';
 
 export async function renderList(ctx) {
   const { store, route, container, navigate } = ctx;
   const division = route.division;
   const dataset = await store.loadDataset();
   const derived = await store.derived();
+  const settings = await store.settings();
   const state = { search: '', page: 1, pageSize: 50 };
 
   const items = dataset.items.filter((item) => (division === 'consolidated' ? true : item.division === division));
@@ -91,7 +94,40 @@ export async function renderList(ctx) {
   container.appendChild(pageHeader({
     title: t('nav.items'),
     subtitle: division === 'consolidated' ? t('common.allDivisions') : t(`divisions.${division}`),
-    actions: button({ label: t('items.new'), onClick: () => openEditor(ctx, { division: division === 'consolidated' ? 'chicks' : division }) }),
+    actions: frag(
+      button({
+        label: t('reports.excel'),
+        tone: 'ghost',
+        onClick: () => {
+          const all = rows();
+          const withCost = can('viewCostProfit', division === 'consolidated' ? 'chicks' : division);
+          const columns = [
+            { label: t('items.name'), width: 32 },
+            { label: t('items.division'), width: 14 },
+            { label: t('items.baseUnit'), width: 12 },
+            { label: t('items.onHand'), width: 14, type: 'qty' },
+          ];
+          if (withCost) {
+            columns.push({ label: t('items.value'), width: 18, type: 'money' });
+          }
+          exportExcel({
+            settings,
+            fileName: reportFileName('items', today(), today(), 'xlsx'),
+            title: t('nav.items'),
+            period: division === 'consolidated' ? t('common.allDivisions') : t(`divisions.${division}`),
+            columns,
+            rows: all.map((item) => {
+              const line = [itemDisplayName(item), t(`divisions.${item.division}`), item.baseUnit || '', item.onHand || 0];
+              if (withCost) line.push(item.value || 0);
+              return line;
+            }),
+            totals: withCost
+              ? [t('common.total'), '', '', null, all.reduce((sum, item) => sum + (item.value || 0), 0)]
+              : [t('common.total'), '', '', null],
+          });
+        },
+      }),
+      button({ label: t('items.new'), onClick: () => openEditor(ctx, { division: division === 'consolidated' ? 'chicks' : division }) })),
   }));
   container.appendChild(el('div', { class: 'filters' },
     textInput({

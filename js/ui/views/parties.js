@@ -12,6 +12,11 @@ import {
 } from '../components.js';
 import { openSheet, confirmSheet, closeTopSheet } from '../sheet.js';
 import { toast } from '../toast.js';
+import { buildStatementPlan } from '../../docs/documents.js';
+import { buildWorkbook, statementSheet } from '../../docs/xlsx.js';
+import { openDocumentPreview } from '../../docs/preview.js';
+import { statementFileName, reportFileName } from '../../docs/files.js';
+import { exportExcel } from '../../docs/exports.js';
 
 const TYPE_LABEL = {
   sale: 'documents.types.sale',
@@ -112,10 +117,43 @@ export async function renderList(ctx, { role }) {
   container.appendChild(pageHeader({
     title: role === 'supplier' ? t('nav.suppliers') : t('nav.customers'),
     subtitle: division === 'consolidated' ? t('common.allDivisions') : t(`divisions.${division}`),
-    actions: button({
-      label: role === 'supplier' ? t('parties.newSupplier') : t('parties.newCustomer'),
-      onClick: () => openEditor(ctx, { role, division: division === 'consolidated' ? 'chicks' : division }),
-    }),
+    actions: frag(
+      button({
+        label: t('reports.excel'),
+        tone: 'ghost',
+        onClick: () => {
+          const all = rows();
+          exportExcel({
+            settings,
+            fileName: reportFileName(role === 'supplier' ? 'suppliers' : 'customers', today(), today(), 'xlsx'),
+            title: role === 'supplier' ? t('nav.suppliers') : t('nav.customers'),
+            period: division === 'consolidated' ? t('common.allDivisions') : t(`divisions.${division}`),
+            columns: [
+              { label: t('parties.name'), width: 30 },
+              { label: t('parties.phone'), width: 16 },
+              { label: t('items.division'), width: 14 },
+              { label: t('parties.balance'), width: 16, type: 'money' },
+              { label: t('parties.overdue'), width: 16, type: 'money' },
+            ],
+            rows: all.map((party) => [
+              party.name,
+              party.phone ? digits(party.phone) : '',
+              t(`divisions.${party.division}`),
+              party.balance,
+              party.overdue > 0 ? party.overdue : 0,
+            ]),
+            totals: [
+              t('common.total'), '', '',
+              all.reduce((sum, party) => sum + (party.balance || 0), 0),
+              all.reduce((sum, party) => sum + (party.overdue || 0), 0),
+            ],
+          });
+        },
+      }),
+      button({
+        label: role === 'supplier' ? t('parties.newSupplier') : t('parties.newCustomer'),
+        onClick: () => openEditor(ctx, { role, division: division === 'consolidated' ? 'chicks' : division }),
+      })),
   }));
   container.appendChild(el('div', { class: 'filters' },
     textInput({
@@ -272,7 +310,7 @@ export async function renderDetail(ctx) {
     actions: frag(
       button({ label: t('common.edit'), tone: 'ghost', onClick: () => openEditor(ctx, { role, division: party.division, party }) }),
       button({ label: t('parties.openingBalance'), tone: 'ghost', onClick: () => openOpeningBalance(ctx, party, role) }),
-      button({ label: t('common.print'), tone: 'ghost', onClick: () => printStatement(ctx, party, role, documents, payments, dataset) }),
+      button({ label: t('parties.statement'), tone: 'ghost', onClick: () => openStatement(ctx, party, role, documents, payments, dataset) }),
       button({
         label: t('common.delete'),
         tone: 'danger',
@@ -408,45 +446,105 @@ async function openOpeningBalance(ctx, party, role) {
   });
 }
 
-async function printStatement(ctx, party, role, documents, payments, dataset) {
+/** Every movement on the party's account in date order, with a running balance. */
+export function statementMovements({ party, role, documents, payments, dataset }) {
   const rows = [];
-  const opening = dataset.openingBalances.find((row) => row.partyId === party.id && row.role === role);
-  if (opening) rows.push({ date: '', label: t('parties.openingBalance'), debit: opening.amount, credit: 0 });
-  for (const document of documents.slice().reverse()) {
-    const totals = computeDocumentTotals(document);
-    const isDebit = role === 'supplier' ? ['purchaseReturn', 'purchaseCredit'].includes(document.type) : document.type === 'sale';
+  const openingRow = (dataset.openingBalances || []).find((row) => row.partyId === party.id && row.role === role);
+  const opening = openingRow ? openingRow.amount : 0;
+  if (openingRow) {
     rows.push({
-      date: fmtDate(document.date),
-      label: `${document.number} ${t(TYPE_LABEL[document.type] || document.type)}`,
+      date: openingRow.date || '', label: t('parties.openingBalance'), reference: '—',
+      debit: opening > 0 ? opening : 0, credit: opening < 0 ? -opening : 0, balance: opening,
+    });
+  }
+  const entries = [];
+  for (const document of documents) {
+    const totals = computeDocumentTotals(document);
+    const isDebit = role === 'supplier'
+      ? ['purchaseReturn', 'purchaseCredit'].includes(document.type)
+      : document.type === 'sale';
+    entries.push({
+      date: document.date,
+      label: t(TYPE_LABEL[document.type] || document.type),
+      reference: document.number || '',
       debit: isDebit ? totals.total : 0,
       credit: isDebit ? 0 : totals.total,
     });
   }
-  for (const payment of payments.slice().reverse()) {
-    rows.push({
-      date: fmtDate(payment.date),
-      label: t('parties.payment'),
+  for (const payment of payments) {
+    entries.push({
+      date: payment.date,
+      label: t(payment.direction === 'in' ? 'parties.collection' : 'parties.supplierPayment'),
+      reference: payment.number || '',
       debit: payment.direction === 'in' ? 0 : payment.amount,
       credit: payment.direction === 'in' ? payment.amount : 0,
     });
   }
-  const wrapper = el('div', { class: 'print-sheet' });
-  wrapper.appendChild(el('h2', { class: 'print-sheet__title' }, `${t('parties.statement')} · ${party.name}`));
-  const table = el('table', { class: 'print-table' });
-  table.appendChild(el('thead', {}, el('tr', {},
-    el('th', {}, t('common.date')),
-    el('th', {}, t('documents.type')),
-    el('th', {}, t('reports.columns.debit')),
-    el('th', {}, t('reports.columns.credit')))));
-  const tbody = el('tbody');
-  for (const row of rows) {
-    tbody.appendChild(el('tr', {},
-      el('td', {}, row.date),
-      el('td', {}, row.label),
-      el('td', {}, row.debit ? money(row.debit) : ''),
-      el('td', {}, row.credit ? money(row.credit) : '')));
+  entries.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+  let running = opening;
+  for (const entry of entries) {
+    running += entry.debit - entry.credit;
+    rows.push({ ...entry, balance: running });
   }
-  table.appendChild(tbody);
-  wrapper.appendChild(table);
-  printBlock(wrapper, party.name);
+  return { rows, opening, closing: running };
+}
+
+/** The statement as a document: preview it, print it, share it, or take it to Excel. */
+export async function openStatement(ctx, party, role, documents, payments, dataset) {
+  const settings = await ctx.store.settings();
+  const { rows, opening, closing } = statementMovements({ party, role, documents, payments, dataset });
+  const digitsOption = settings.private.digits;
+  const dated = rows.filter((row) => row.date);
+  const period = dated.length
+    ? t('parties.statementPeriod', { from: fmtDate(dated[0].date), to: fmtDate(dated[dated.length - 1].date) })
+    : t('parties.noMovements');
+  const ageing = computeAging({
+    partyId: party.id,
+    role,
+    documents: dataset.documents,
+    payments: dataset.payments,
+    openingBalances: dataset.openingBalances,
+    asOf: today(),
+  }, { chequeBalanceAt: settings.private.chequeBalanceAt });
+  const pendingCheques = (dataset.payments || [])
+    .filter((payment) => payment.partyId === party.id && payment.method === 'cheque' && payment.cheque
+      && (payment.cheque.status === 'pending' || payment.cheque.status === undefined))
+    .map((payment) => ({
+      number: payment.cheque.number,
+      bank: payment.cheque.bankName,
+      dueDate: payment.cheque.dueDate,
+      amount: payment.amount,
+    }));
+  const plan = buildStatementPlan({
+    party,
+    movements: rows,
+    settings,
+    period,
+    opening,
+    closing,
+    overdue: { amount: ageing.overdueTotal || 0, maxDays: ageing.maxDaysOverdue || 0 },
+    pendingCheques,
+    scope: `${t(`divisions.${party.division}`)} · ${role === 'supplier' ? t('parties.supplier') : t('parties.customer')}`,
+    digits: digitsOption,
+  });
+  const name = party.name || '';
+  return openDocumentPreview({
+    plan,
+    fileName: statementFileName(party.id, dated.length ? dated[0].date : today(), dated.length ? dated[dated.length - 1].date : today(), 'pdf'),
+    xlsxName: statementFileName(party.id, dated.length ? dated[0].date : today(), dated.length ? dated[dated.length - 1].date : today(), 'xlsx'),
+    title: `${t('parties.statement')} · ${name}`,
+    pdfOptions: { title: `${t('parties.statement')} ${name}`, author: settings.public.businessName || 'Nomo' },
+    partyPhone: party.phone || '',
+    shareText: `${t('parties.statement')} · ${name}`,
+    xlsx: () => {
+      const sheet = statementSheet({ party, movements: rows, opening, closing, digits: digitsOption });
+      sheet.titleBlock = {
+        company: settings.public.businessName || t('app.name'),
+        title: `${t('parties.statement')} · ${name}`,
+        period,
+        generated: fmtDate(today()),
+      };
+      return buildWorkbook({ sheets: [sheet], title: `${t('parties.statement')} ${name}` });
+    },
+  });
 }

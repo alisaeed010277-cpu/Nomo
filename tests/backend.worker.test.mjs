@@ -189,10 +189,17 @@ test('login throttles per username, then doubles the wait', async () => {
 });
 
 test('an unknown username costs about the same time as a known one', async () => {
+  // Measure the hashing cost, not the throttle: a locked key answers in microseconds
+  // and would make an unknown name look faster than a known one.
   const measure = async (username) => {
+    const handle = sqlite();
+    handle.exec('DELETE FROM login_attempts');
+    handle.close();
     const started = Date.now();
-    await login('device-a', 'الموبايل', username, '000000');
-    return Date.now() - started;
+    const response = await login('device-a', 'الموبايل', username, '000000');
+    const elapsed = Date.now() - started;
+    assert.equal(response.status, 401, 'a wrong PIN is a plain 401, never a 429 here');
+    return elapsed;
   };
   await measure('nobody'); // warm up
   const known = [];
@@ -201,8 +208,8 @@ test('an unknown username costs about the same time as a known one', async () =>
     known.push(await measure('ali'));
     unknown.push(await measure('nobody'));
   }
-  const average = (list) => list.reduce((sum, value) => sum + value, 0) / list.length;
-  const ratio = average(unknown) / Math.max(average(known), 1);
+  const median = (list) => list.slice().sort((a, b) => a - b)[Math.floor(list.length / 2)];
+  const ratio = median(unknown) / Math.max(median(known), 1);
   assert.ok(ratio > 0.4 && ratio < 2.5, `unknown/known time ratio ${ratio.toFixed(2)} is not close to 1`);
   const handle = sqlite();
   handle.exec('DELETE FROM login_attempts');
@@ -511,4 +518,138 @@ test('admin endpoints are owner-only', async () => {
   const handle2 = sqlite();
   handle2.prepare('DELETE FROM users WHERE id = ?').run('user_second');
   handle2.close();
+});
+
+/* ------------------------------------------------------- M4: user administration */
+
+test('GET /admin/users lists the owner with devices and last seen', async () => {
+  const response = await call(server.base, '/admin/users', { token: owner.token });
+  assert.equal(response.status, 200);
+  assert.equal(response.body.limit, 5);
+  const me = response.body.users.find((user) => user.id === owner.userId);
+  assert.ok(me, 'the owner is in the list');
+  assert.equal(me.current, true);
+  assert.equal(me.active, true);
+  assert.ok(me.deviceCount >= 1);
+  assert.equal(me.pin, undefined, 'no PIN material leaves the server');
+  assert.equal(me.pinHash, undefined);
+});
+
+test('POST /admin/users creates a full-access user and audits it', async () => {
+  const response = await call(server.base, '/admin/users', {
+    method: 'POST',
+    token: owner.token,
+    body: { username: 'mona', displayName: 'منى', pin: '135790' },
+  });
+  assert.equal(response.status, 201);
+  const created = response.body.user;
+  assert.equal(created.username, 'mona');
+  assert.equal(created.active, true);
+  const listed = await call(server.base, '/admin/users', { token: owner.token });
+  const found = listed.body.users.find((user) => user.id === created.id);
+  assert.ok(found);
+  assert.equal(found.deviceCount, 0);
+  const db = sqlite();
+  const audit = db.prepare("SELECT * FROM audit WHERE target_id = ? AND action = 'user.create'").all(created.id);
+  db.close();
+  assert.equal(audit.length, 1);
+  assert.equal(audit[0].actor_user_id, owner.userId);
+});
+
+test('POST /admin/users refuses a short PIN, a duplicate name and a sixth user', async () => {
+  const short = await call(server.base, '/admin/users', {
+    method: 'POST', token: owner.token, body: { username: 'shorty', pin: '123' },
+  });
+  assert.equal(short.status, 400);
+  assert.equal(short.body.error, 'pin-too-short');
+
+  const duplicate = await call(server.base, '/admin/users', {
+    method: 'POST', token: owner.token, body: { username: 'mona', pin: '135790' },
+  });
+  assert.equal(duplicate.status, 409);
+  assert.equal(duplicate.body.error, 'username-taken');
+
+  for (const name of ['user3', 'user4', 'user5']) {
+    const ok = await call(server.base, '/admin/users', {
+      method: 'POST', token: owner.token, body: { username: name, pin: '135790' },
+    });
+    assert.equal(ok.status, 201, `${name} created`);
+  }
+  const sixth = await call(server.base, '/admin/users', {
+    method: 'POST', token: owner.token, body: { username: 'user6', pin: '135790' },
+  });
+  assert.equal(sixth.status, 409);
+  assert.equal(sixth.body.error, 'user-limit');
+});
+
+test('PATCH /admin/users disables a user but never the last active one', async () => {
+  const listed = await call(server.base, '/admin/users', { token: owner.token });
+  const mona = listed.body.users.find((user) => user.username === 'mona');
+  const disabled = await call(server.base, `/admin/users/${mona.id}`, {
+    method: 'PATCH', token: owner.token, body: { active: false },
+  });
+  assert.equal(disabled.status, 200);
+  const after = await call(server.base, '/admin/users', { token: owner.token });
+  assert.equal(after.body.users.find((user) => user.id === mona.id).active, false);
+
+  // disable every other user, then the owner must be refused
+  for (const user of after.body.users.filter((row) => row.id !== owner.userId && row.active)) {
+    const response = await call(server.base, `/admin/users/${user.id}`, {
+      method: 'PATCH', token: owner.token, body: { active: false },
+    });
+    assert.equal(response.status, 200);
+  }
+  const last = await call(server.base, `/admin/users/${owner.userId}`, {
+    method: 'PATCH', token: owner.token, body: { active: false },
+  });
+  assert.equal(last.status, 409);
+  assert.equal(last.body.error, 'last-active-user');
+});
+
+test('PATCH /admin/users resets a PIN and marks mustChangePin', async () => {
+  const listed = await call(server.base, '/admin/users', { token: owner.token });
+  const mona = listed.body.users.find((user) => user.username === 'mona');
+  const reset = await call(server.base, `/admin/users/${mona.id}`, {
+    method: 'PATCH', token: owner.token, body: { pin: '246802' },
+  });
+  assert.equal(reset.status, 200);
+  const after = await call(server.base, '/admin/users', { token: owner.token });
+  assert.equal(after.body.users.find((user) => user.id === mona.id).mustChangePin, true);
+  const db = sqlite();
+  const audit = db.prepare("SELECT * FROM audit WHERE target_id = ? AND action = 'user.reset-pin'").all(mona.id);
+  db.close();
+  assert.equal(audit.length, 1);
+});
+
+test('a disabled user is refused everywhere, with no new login', async () => {
+  // earlier tests left mona disabled; switch her back on as the owner would
+  const list0 = await call(server.base, '/admin/users', { token: owner.token });
+  const monaRow = list0.body.users.find((user) => user.username === 'mona');
+  const on = await call(server.base, `/admin/users/${monaRow.id}`, {
+    method: 'PATCH', token: owner.token, body: { active: true },
+  });
+  assert.equal(on.status, 200);
+  const login = await call(server.base, '/auth/login', {
+    method: 'POST', body: { username: 'mona', pin: '246802', deviceId: 'device-mona', deviceLabel: 'هاتف منى' },
+  });
+  assert.equal(login.status, 200);
+  assert.equal(login.body.user.mustChangePin, true);
+  const memberToken = login.body.token;
+  const before = await call(server.base, '/me', { token: memberToken });
+  assert.equal(before.status, 200);
+
+  const listed = await call(server.base, '/admin/users', { token: owner.token });
+  const mona = listed.body.users.find((user) => user.username === 'mona');
+  const off = await call(server.base, `/admin/users/${mona.id}`, {
+    method: 'PATCH', token: owner.token, body: { active: false },
+  });
+  assert.equal(off.status, 200);
+
+  // the same token is dead the moment the user is disabled: no sign-in needed to prove it
+  const after = await call(server.base, '/me', { token: memberToken });
+  assert.equal(after.status, 401);
+  const pull = await call(server.base, '/sync/pull', {
+    method: 'POST', token: memberToken, body: { protocolVersion: 3, sinceSeq: 0 },
+  });
+  assert.equal(pull.status, 401);
 });

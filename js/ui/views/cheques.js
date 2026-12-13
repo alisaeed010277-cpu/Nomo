@@ -4,6 +4,8 @@
 
 import { applyChequeAction, isChequePayment, chequeAlerts } from '../../domain/cheques.js';
 import { t } from '../../i18n/ar.js';
+import { exportExcel } from '../../docs/exports.js';
+import { reportFileName } from '../../docs/files.js';
 import { money, date as fmtDate, today, digits } from '../format.js';
 import {
   el, clear, pageHeader, button, field, searchSelect, emptyState, dataTable, tabs, chip, dateInput, sectionTitle,
@@ -17,6 +19,7 @@ export async function render(ctx) {
   const { store, route, container } = ctx;
   const division = route.division;
   const dataset = await store.loadDataset();
+  const settings = await store.settings();
   const partyById = new Map(dataset.parties.map((party) => [party.id, party]));
   const asOf = today();
 
@@ -36,6 +39,44 @@ export async function render(ctx) {
   container.appendChild(pageHeader({
     title: t('cheque.title'),
     subtitle: division === 'consolidated' ? t('cheque.allDivisions') : t(`divisions.${division}`),
+    actions: button({
+      label: t('reports.excel'),
+      tone: 'ghost',
+      onClick: () => {
+        const all = cheques.slice().sort((a, b) => (a.date < b.date ? 1 : -1));
+        exportExcel({
+          settings,
+          fileName: reportFileName('cheques', today(), today(), 'xlsx'),
+          title: t('cheque.title'),
+          period: division === 'consolidated' ? t('cheque.allDivisions') : t(`divisions.${division}`),
+          columns: [
+            { label: t('cheque.number'), width: 16 },
+            { label: t('documents.party'), width: 28 },
+            { label: t('cheque.bank'), width: 22 },
+            { label: t('cheque.dueDate'), width: 14, type: 'date' },
+            { label: t('common.amount'), width: 16, type: 'money' },
+            { label: t('cheque.statusLabel'), width: 14 },
+            { label: t('documents.type'), width: 14 },
+          ],
+          rows: all.map((payment) => {
+            const party = partyById.get(payment.partyId);
+            return [
+              payment.cheque.number || '',
+              party ? party.name : '',
+              payment.cheque.bankName || '',
+              payment.cheque.dueDate || '',
+              payment.amount || 0,
+              t(`cheque.status.${payment.cheque.status || 'pending'}`),
+              t(payment.direction === 'in' ? 'cheque.received' : 'cheque.issued'),
+            ];
+          }),
+          totals: [
+            t('common.total'), '', '', '',
+            all.reduce((sum, payment) => sum + (payment.amount || 0), 0), '', '',
+          ],
+        });
+      },
+    }),
   }));
 
   const alertRows = [];

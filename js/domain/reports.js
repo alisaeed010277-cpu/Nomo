@@ -499,7 +499,7 @@ export function itemsWithoutCostReport({ items, division }) {
   return { id: 'items-without-cost', columns, rows, totals: {} };
 }
 
-export function auditReport({ auditLog, range, division }) {
+export function auditReport({ auditLog, range, division, userNames }) {
   const columns = [
     { key: 'at', labelKey: 'reports.columns.at', type: 'datetime' },
     { key: 'user', labelKey: 'reports.columns.user', type: 'text' },
@@ -511,7 +511,16 @@ export function auditReport({ auditLog, range, division }) {
   for (const entry of auditLog || []) {
     if (division && division !== 'consolidated' && entry.division && entry.division !== division) continue;
     if (range && !inRange(String(entry.at).slice(0, 10), range)) continue;
-    rows.push({ at: entry.at, user: entry.userId, action: entry.action, entity: entry.entity, entityId: entry.entityId, summary: entry.summary, division: entry.division });
+    const name = userNames && entry.userId ? userNames[entry.userId] : '';
+    rows.push({
+      at: entry.at,
+      user: name || entry.userId,
+      action: entry.action,
+      entity: entry.entity,
+      entityId: entry.entityId,
+      summary: entry.summary,
+      division: entry.division,
+    });
   }
   rows.sort((a, b) => (a.at < b.at ? 1 : -1));
   return { id: 'audit', columns, rows, totals: {} };

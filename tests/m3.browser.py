@@ -44,6 +44,8 @@ ROUTES = [
     "#/consolidated/reports",
     "#/consolidated/accounts",
     "#/consolidated/settings",
+    "#/consolidated/users",
+    "#/consolidated/devices",
 ]
 
 SEED_JS = """

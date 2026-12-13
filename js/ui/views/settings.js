@@ -8,11 +8,12 @@ import { t } from '../../i18n/ar.js';
 import { digits, money, today } from '../format.js';
 import { toWesternDigits } from '../../domain/money.js';
 import {
-  el, frag, clear, pageHeader, card, button, field, textInput, numberInput, segmented,
+  el, frag, clear, pageHeader, card, button, field, textInput, textArea, numberInput, segmented,
   chip, iconButton, emptyState, sectionTitle,
 } from '../components.js';
 import { openSheet, confirmSheet, closeTopSheet } from '../sheet.js';
 import { derivePinHash } from '../../auth/session.js';
+import { prepareLogo, LOGO_MAX_BYTES } from '../../docs/logo.js';
 import { toast, showBanner } from '../toast.js';
 
 const THEME_KEY = 'pt-theme';
@@ -223,6 +224,116 @@ export async function render(ctx) {
   };
   renderBehaviour();
   body.appendChild(card({ title: t('settings.behaviour'), children: negativeNode }));
+
+  // --- M4 4.1: the company profile printed on every document --------------
+  const profileNode = el('div', { class: 'stack' });
+  const profilePreview = el('div', { class: 'profile-preview' });
+  const renderProfilePreview = () => {
+    clear(profilePreview);
+    const publicSettings = settings.public;
+    profilePreview.appendChild(el('div', { class: 'profile-preview__head' },
+      el('div', { class: 'profile-preview__text' },
+        el('strong', { class: 'profile-preview__name' }, publicSettings.businessName || t('app.name')),
+        publicSettings.activity ? el('span', { class: 'profile-preview__line' }, publicSettings.activity) : null,
+        publicSettings.phone ? el('span', { class: 'profile-preview__line' }, publicSettings.phone) : null,
+        publicSettings.address ? el('span', { class: 'profile-preview__line' }, publicSettings.address) : null),
+      publicSettings.logoDataUrl
+        ? el('img', { class: 'profile-preview__logo', src: publicSettings.logoDataUrl, alt: '' })
+        : el('img', { class: 'profile-preview__logo', src: './assets/logo.png', alt: '' })));
+  };
+  const renderProfile = () => {
+    clear(profileNode);
+    const fieldFor = (key, labelKey, options = {}) => field({
+      label: t(labelKey),
+      control: options.multiline
+        ? textArea({
+          value: settings.public[key] || '',
+          onInput: (value) => { draftPublic[key] = value; },
+        })
+        : textInput({
+          value: settings.public[key] || '',
+          dir: options.ltr ? 'ltr' : null,
+          onInput: (value) => {
+            draftPublic[key] = value;
+            if (key === 'businessName' || key === 'activity') {
+              settings.public[key] = value;
+              renderProfilePreview();
+            }
+          },
+        }),
+    });
+    profileNode.appendChild(el('div', { class: 'grid-2' },
+      fieldFor('businessName', 'settings.businessName'),
+      fieldFor('activity', 'settings.activity')));
+    profileNode.appendChild(el('div', { class: 'grid-2' },
+      fieldFor('phone', 'settings.phone', { ltr: true }),
+      fieldFor('whatsapp', 'settings.whatsapp', { ltr: true })));
+    profileNode.appendChild(fieldFor('address', 'settings.address'));
+    profileNode.appendChild(el('div', { class: 'grid-2' },
+      fieldFor('commercialRegister', 'settings.commercialRegister', { ltr: true }),
+      fieldFor('taxNumber', 'settings.taxNumber', { ltr: true })));
+    profileNode.appendChild(el('div', { class: 'grid-2' },
+      fieldFor('email', 'settings.email', { ltr: true }),
+      fieldFor('footerNote', 'settings.footerNote')));
+    profileNode.appendChild(fieldFor('invoiceTerms', 'settings.invoiceTerms', { multiline: true }));
+    profileNode.appendChild(el('div', { class: 'grid-2' },
+      fieldFor('signatureReceiver', 'settings.signatureReceiver'),
+      fieldFor('signatureAccountant', 'settings.signatureAccountant')));
+    profileNode.appendChild(el('label', { class: 'checkbox' },
+      el('input', {
+        type: 'checkbox',
+        checked: settings.public.showInvoiceBalances !== false,
+        onChange: async (event) => {
+          await store.saveSettings('public', { showInvoiceBalances: event.target.checked });
+          settings = await store.settings();
+          toast(t('common.saved'), { tone: 'success' });
+        },
+      }),
+      el('span', { class: 'checkbox__label' }, t('settings.invoiceBalances'))));
+    const logoInput = el('input', {
+      type: 'file',
+      accept: 'image/png,image/jpeg,image/webp',
+      class: 'visually-hidden',
+      onChange: async (event) => {
+        const file = event.target.files && event.target.files[0];
+        if (!file) return;
+        try {
+          const logo = await prepareLogo(file);
+          await store.saveSettings('public', { logoDataUrl: logo.dataUrl });
+          settings = await store.settings();
+          renderProfilePreview();
+          toast(t('logo.saved'), { tone: 'success' });
+        } catch (error) {
+          toast(t(error && error.message ? error.message : 'logo.read'), { tone: 'error' });
+        }
+      },
+    });
+    profileNode.appendChild(field({
+      label: t('settings.logo'),
+      control: frag(
+        logoInput,
+        button({
+          label: t('settings.logo'),
+          tone: 'ghost',
+          onClick: () => logoInput.click(),
+        })),
+      hint: t('settings.logoHint'),
+    }));
+    profileNode.appendChild(profilePreview);
+    profileNode.appendChild(button({
+      label: t('common.save'),
+      onClick: async () => {
+        await store.saveSettings('public', { ...draftPublic });
+        settings = await store.settings();
+        renderProfilePreview();
+        toast(t('common.saved'), { tone: 'success' });
+      },
+    }));
+  };
+  const draftPublic = {};
+  renderProfilePreview();
+  renderProfile();
+  body.appendChild(card({ title: t('settings.companyProfile'), subtitle: t('settings.companyProfileHint'), children: profileNode }));
 
   // --- M3: credit terms, cheque timing, medicines expiry ------------------
   const m3Node = el('div', { class: 'stack' });

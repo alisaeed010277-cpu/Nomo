@@ -14,6 +14,7 @@ export const ENDPOINTS = {
   pull: '/sync/pull',
   push: '/sync/push',
   devices: '/admin/devices',
+  users: '/admin/users',
   conflicts: '/admin/conflicts',
   export: '/admin/export',
 };
@@ -119,6 +120,18 @@ export async function revokeDevice(deviceId, token) {
 
 export async function renameDevice(deviceId, label, token) {
   return request(`${ENDPOINTS.devices}/${encodeURIComponent(deviceId)}`, { method: 'PATCH', body: { label }, token });
+}
+
+export async function listUsers(token) {
+  return request(ENDPOINTS.users, { token });
+}
+
+export async function createUser(payload, token) {
+  return request(ENDPOINTS.users, { method: 'POST', body: payload, token });
+}
+
+export async function updateUser(userId, payload, token) {
+  return request(`${ENDPOINTS.users}/${encodeURIComponent(userId)}`, { method: 'PATCH', body: payload, token });
 }
 
 export async function listConflicts(token) {

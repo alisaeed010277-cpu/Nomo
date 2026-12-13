@@ -32,9 +32,20 @@ export const DEFAULT_STAMP = '1970-01-01T00:00:00.000Z';
 export const DEFAULT_SETTINGS = {
   public: {
     businessName: 'تجارة مستلزمات الدواجن',
+    activity: 'الكتاكيت والعلف والأدوية',
     logoDataUrl: '',
     phone: '',
+    phones: [],
+    whatsapp: '',
     address: '',
+    commercialRegister: '',
+    taxNumber: '',
+    email: '',
+    footerNote: 'شكراً لتعاملكم معنا',
+    invoiceTerms: '',
+    showInvoiceBalances: true,
+    signatureReceiver: 'المستلم',
+    signatureAccountant: 'المحاسب',
   },
   private: {
     digits: 'western',
@@ -49,6 +60,8 @@ export const DEFAULT_SETTINGS = {
     // 'clearing' = only once it is cleared. Switching only changes how balances are
     // computed from the stored cheque records; it never rewrites a record.
     chequeBalanceAt: 'receipt',
+    // M4: userId -> display name, so documents and the audit trail show a person, not an id
+    userNames: {},
     // Medicines: an expiry month/year is required on purchases (and purchase returns)
     // unless the owner turns this off.
     medsExpiryRequired: true,

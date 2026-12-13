@@ -48,10 +48,11 @@ for (const file of [...jsFiles, ...mjsFiles]) {
   }
 }
 
-// 3. No remote URLs at runtime except the configured API base and the one documented
-//    placeholder host used as example text on the link screen (never fetched).
+// 3. No remote URLs at runtime except the configured API base, the placeholder host used
+//    as example text on the link screen, and wa.me (the WhatsApp button the user presses;
+//    nothing is fetched).
 const allowedRemote = new Set(['js/config/backend.js']);
-const allowedPlaceholders = new Set(['nomo.example.workers.dev']);
+const allowedPlaceholders = new Set(['nomo.example.workers.dev', 'wa.me']);
 for (const file of jsFiles.concat(allFiles.filter((path) => path.endsWith('.html')))) {
   const rel = relative(ROOT, file);
   if (allowedRemote.has(rel)) continue;
@@ -59,6 +60,8 @@ for (const file of jsFiles.concat(allFiles.filter((path) => path.endsWith('.html
   for (const match of source.matchAll(/https?:\/\/[^\s'"`)>]+/g)) {
     const url = match[0];
     if (url.startsWith('http://www.w3.org/')) continue; // SVG namespaces are not requests
+    // OOXML part namespaces inside a generated .xlsx are identifiers, never requests
+    if (/^http:\/\/(schemas\.openxmlformats\.org|schemas\.microsoft\.com|purl\.org)\//.test(url)) continue;
     const host = url.replace(/^https?:\/\//, '').split(/[/?#]/)[0];
     if (allowedPlaceholders.has(host)) continue; // example text, never requested
     problems.push(`REMOTE ${rel}: ${url}`);

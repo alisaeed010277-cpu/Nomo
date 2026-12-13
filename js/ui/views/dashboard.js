@@ -10,7 +10,11 @@ import { chequeAlerts } from '../../domain/cheques.js';
 import { accountTotals, todayFigures } from '../../domain/treasury.js';
 import { t } from '../../i18n/ar.js';
 import { money, date as fmtDate, today, digits, addDays, startOfMonth, monthLabel } from '../format.js';
-import { el, frag, pageHeader, card, kpiCard, segmented, emptyState, sectionTitle, dateInput } from '../components.js';
+import { el, frag, pageHeader, card, kpiCard, segmented, emptyState, sectionTitle, dateInput, button } from '../components.js';
+import { todaySummaryReport } from '../../domain/reports.js';
+import { buildLinesPlan } from '../../docs/documents.js';
+import { openDocumentPreview } from '../../docs/preview.js';
+import { reportFileName } from '../../docs/files.js';
 import { lineChart } from '../charts.js';
 import { navigate } from '../../router.js';
 
@@ -67,6 +71,11 @@ export async function render(ctx) {
   container.appendChild(pageHeader({
     title: division === 'consolidated' ? t('nav.dashboard') : t('dashboard.title', { division: t(`divisions.${division}`) }),
     subtitle: division === 'consolidated' ? t('common.allDivisions') : t(`divisions.${division}`),
+    actions: frag(button({
+      label: t('reports.titles.todaySummary'),
+      tone: 'ghost',
+      onClick: () => openTodaySummary({ store, division, dataset, settings }),
+    })),
   }));
   const periodNode = el('div');
   const body = el('div', { class: 'stack' });
@@ -424,4 +433,66 @@ function salesChartCard(dataset, division) {
     title: t('dashboard.salesChart'),
     children: lineChart({ points, formatValue: (value) => money(value) }),
   });
+}
+
+
+/** «ملخص اليوم» as a document: the same lines the report shows, on paper. */
+export async function openTodaySummary({ store, division, dataset, settings }) {
+  const data = dataset || await store.loadDataset();
+  const balances = await store.derived();
+  const report = todaySummaryReport({
+    documents: data.documents,
+    payments: data.payments,
+    accounts: data.accounts,
+    accountBalances: balances,
+    asOf: today(),
+    division,
+  });
+  const rows = report.rows.map((row) => ({ label: t(row.label), amount: row.amount }));
+  const scoped = (row) => !division || division === 'consolidated' || row.division === division || row.division === 'shared';
+  const figures = todayFigures({
+    documents: (data.documents || []).filter((row) => scoped(row) && row.date === today()),
+    payments: (data.payments || []).filter((row) => scoped(row) && row.date === today()),
+    asOf: today(),
+  });
+  const alerts = [];
+  const chequeState = chequeAlerts((data.payments || []).filter(scoped), today());
+  if (chequeState.received.overdue.length) {
+    alerts.push(`${t('cheque.overdue')}: ${digits(chequeState.received.overdue.length)}`);
+  }
+  if (chequeState.issued.overdue.length) {
+    alerts.push(`${t('cheque.issuedOverdue')}: ${digits(chequeState.issued.overdue.length)}`);
+  }
+  const overdueCustomers = computeOverdueList({
+    parties: (data.parties || []).filter((party) => scoped(party)),
+    documents: data.documents,
+    payments: data.payments,
+    openingBalances: data.openingBalances,
+    role: 'customer',
+    asOf: today(),
+  }, { chequeBalanceAt: settings.private.chequeBalanceAt });
+  if (overdueCustomers.length) {
+    alerts.push(`${t('credit.overdueCustomers')}: ${digits(overdueCustomers.length)}`);
+  }
+  const plan = buildLinesPlan({
+    settings,
+    title: t('reports.titles.todaySummary'),
+    subtitle: `${fmtToday()} · ${division === 'consolidated' ? t('common.allDivisions') : t(`divisions.${division}`)}`,
+    rows,
+    // the day's cheques are already rows in the report; the alerts go under the table
+    notes: alerts.length ? [`${t('reports.alerts')}: ${alerts.join(' · ')}`] : [],
+    digits: settings.private.digits,
+  });
+  return openDocumentPreview({
+    plan,
+    fileName: reportFileName('today-summary', today(), today(), 'pdf'),
+    title: t('reports.titles.todaySummary'),
+    pdfOptions: { title: t('reports.titles.todaySummary'), author: settings.public.businessName || 'Nomo' },
+    shareText: `${t('reports.titles.todaySummary')} · ${fmtToday()}`,
+  });
+}
+
+function fmtToday() {
+  const [year, month, day] = String(today()).split('-');
+  return `${day}/${month}/${year}`;
 }

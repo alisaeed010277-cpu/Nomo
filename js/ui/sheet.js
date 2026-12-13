@@ -156,7 +156,7 @@ export function openSheet(options) {
 }
 
 /** Confirmation sheet with an optional typed confirmation. Resolves true when confirmed. */
-export function confirmSheet({ title, message, confirmLabel, cancelLabel, tone, requireText, expected, expectedLabel }) {
+export function confirmSheet({ title, message, confirmLabel, cancelLabel, tone, requireText, expected, expectedLabel, onConfirm }) {
   return new Promise((resolve) => {
     const content = document.createElement('div');
     const text = document.createElement('p');
@@ -198,6 +198,13 @@ export function confirmSheet({ title, message, confirmLabel, cancelLabel, tone, 
             }
             confirmed = true;
             closeTopSheet();
+            // callers may pass onConfirm (fire and forget) or await the returned promise;
+            // both paths run exactly once.
+            if (typeof onConfirm === 'function') {
+              Promise.resolve()
+                .then(() => onConfirm())
+                .catch(() => {});
+            }
           },
         },
       ],

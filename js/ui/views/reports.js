@@ -8,6 +8,10 @@ import {
 } from '../../domain/reports.js';
 import { can } from '../../auth/permissions.js';
 import { t } from '../../i18n/ar.js';
+import { buildLinesPlan } from '../../docs/documents.js';
+import { openDocumentPreview } from '../../docs/preview.js';
+import { reportFileName } from '../../docs/files.js';
+import { buildWorkbook } from '../../docs/xlsx.js';
 import { money, qty, date as fmtDate, dateTime, digits, today, startOfMonth, endOfMonth, monthLabel } from '../format.js';
 import { el, frag, clear, pageHeader, card, button, field, textInput, emptyState, accordion, dataTable, periodRange, printBlock, segmented, dateInput } from '../components.js';
 import { toast } from '../toast.js';
@@ -96,7 +100,9 @@ export async function render(ctx) {
       case 'incomeStatement':
         return buildIncomeStatement({ documents: dataset.documents, docCosts: derived.stock.docCosts, expenses: dataset.expenses, range: r, division });
       case 'audit':
-        return auditReport({ auditLog: dataset.auditLog, range: r, division });
+        return auditReport({
+          auditLog: dataset.auditLog, range: r, division, userNames: settings.private.userNames || {},
+        });
       default:
         return { id, columns: [], rows: [], totals: {} };
     }
@@ -160,11 +166,85 @@ export async function render(ctx) {
         onClick: () => exportCsv(report, `${id}-${range().from}-${range().to}.csv`),
       }),
       button({
+        label: t('reports.document'),
+        tone: 'ghost',
+        onClick: () => openReportDocument(id, report),
+      }),
+      button({
         label: t('common.print'),
         tone: 'ghost',
         onClick: () => printReport(report, t(`reports.titles.${id === 'incomeStatement' ? 'incomeStatement' : id}`), range()),
       })));
     return wrapper;
+  }
+
+  /**
+   * Any report as a document: the same lines the screen shows, on A4, ready to print,
+   * share or send on WhatsApp. Values are formatted exactly as the table formats them.
+   */
+  function openReportDocument(id, report) {
+    const title = t(`reports.titles.${id === 'incomeStatement' ? 'incomeStatement' : id}`);
+    const columns = report.columns.map((column) => ({
+      key: column.key,
+      label: t(column.labelKey),
+      width: column.type === 'money' || column.type === 'number' || column.type === 'qty' ? 1.6 : 2.4,
+      align: column.type === 'text' ? 'left' : 'right',
+    }));
+    const rows = report.rows.map((row) => {
+      const cells = {};
+      for (const column of report.columns) cells[column.key] = formatCell(row[column.key], column.type, row, column);
+      return cells;
+    });
+    const plan = buildLinesPlan({
+      settings,
+      title,
+      subtitle: `${division === 'consolidated' ? t('common.allDivisions') : t(`divisions.${division}`)} · ${range().from} - ${range().to}`,
+      columns,
+      rows,
+      digits: settings.private.digits,
+      notes: report.meta && report.meta.basis ? [t(`reports.basis.${report.meta.basis}`)] : [],
+    });
+    return openDocumentPreview({
+      plan,
+      fileName: reportFileName(id, range().from, range().to, 'pdf'),
+      xlsxName: reportFileName(id, range().from, range().to, 'xlsx'),
+      title,
+      pdfOptions: { title, author: settings.public.businessName || 'Nomo' },
+      shareText: `${title} · ${range().from} - ${range().to}`,
+      xlsx: () => {
+        const sheet = {
+          name: (title || t('reports.document')).slice(0, 31),
+          titleBlock: {
+            company: settings.public.businessName || t('app.name'),
+            title,
+            period: `${range().from} - ${range().to}`,
+            generated: fmtDate(today()),
+          },
+          columns: report.columns.map((column) => ({
+            label: t(column.labelKey),
+            width: column.type === 'money' || column.type === 'number' || column.type === 'qty' ? 15 : 24,
+            type: column.type === 'money' || column.type === 'number' || column.type === 'qty' ? 'number' : 'text',
+          })),
+          rows: report.rows.map((row) => report.columns.map((column) => {
+            const value = row[column.key];
+            if (column.type === 'money' || column.type === 'number') {
+              return { value: Number(value || 0), type: 'number' };
+            }
+            if (column.type === 'qty') return { value: Number(value || 0) / 1000, type: 'number' };
+            return { value: value === null || value === undefined ? '' : String(value), type: 'text' };
+          })),
+          totals: report.totals && Object.keys(report.totals).length
+            ? report.columns.map((column, index) => {
+              if (index === 0) return t('common.total');
+              if (!column.total) return '';
+              const value = report.totals[column.key];
+              return { value: Number(value || 0), type: 'number' };
+            })
+            : null,
+        };
+        return buildWorkbook({ sheets: [sheet], title });
+      },
+    });
   }
 
   function formatCell(value, type, row, column) {

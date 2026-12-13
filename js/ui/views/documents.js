@@ -1,7 +1,9 @@
 // Sales, purchases, returns, compensations: list, editor sheet, detail, print.
 
 import { DIVISIONS, PURCHASE_TYPES, DIVISION_IDS, itemDisplayName } from '../../config/divisions.js';
-import { computeDocumentTotals } from '../../domain/ledger.js';
+import { computePartyBalances, computeDocumentTotals } from '../../domain/ledger.js';
+import { exportExcel } from '../../docs/exports.js';
+import { reportFileName } from '../../docs/files.js';
 import { nearestExpiry } from '../../domain/stock.js';
 import { unitsForItem } from '../../domain/qty.js';
 import { creditDaysFor, dueDateFor } from '../../domain/credit.js';
@@ -14,6 +16,9 @@ import {
   dateInput, monthInput,
 } from '../components.js';
 import { openSheet, confirmSheet, closeTopSheet } from '../sheet.js';
+import { buildInvoicePlan, documentTitle } from '../../docs/documents.js';
+import { openDocumentPreview } from '../../docs/preview.js';
+import { documentFileName } from '../../docs/files.js';
 import { toast } from '../toast.js';
 
 const TYPE_LABEL = {
@@ -34,6 +39,7 @@ function documentSignForBalance(document) {
 }
 
 export async function renderList(ctx, { types, titleKey }) {
+  const settings = await ctx.store.settings();
   const { store, route, container, navigate } = ctx;
   const division = route.division;
   const dataset = await store.loadDataset();
@@ -167,10 +173,51 @@ export async function renderList(ctx, { types, titleKey }) {
   const header = pageHeader({
     title: t(titleKey),
     subtitle: division === 'consolidated' ? t('common.allDivisions') : t(`divisions.${division}`),
-    actions: button({
-      label: t('documents.new'),
-      onClick: () => openEditor(ctx, { type: types[0] }),
-    }),
+    actions: frag(
+      button({
+        label: t('reports.excel'),
+        tone: 'ghost',
+        onClick: () => {
+          const all = filtered();
+          const totalsOf = (document) => computeDocumentTotals(document);
+          exportExcel({
+            settings,
+            fileName: reportFileName(types[0], today(), today(), 'xlsx'),
+            title: t(titleKey),
+            period: division === 'consolidated' ? t('common.allDivisions') : t(`divisions.${division}`),
+            columns: [
+              { label: t('documents.number'), width: 18 },
+              { label: t('common.date'), width: 14, type: 'date' },
+              { label: t('documents.party'), width: 30 },
+              { label: t('common.total'), width: 16, type: 'money' },
+              { label: t('documents.paidNow'), width: 16, type: 'money' },
+              { label: t('documents.remaining'), width: 16, type: 'money' },
+            ],
+            rows: all.map((document) => {
+              const party = partyById.get(document.partyId);
+              const totals = totalsOf(document);
+              return [
+                document.number,
+                document.date,
+                party ? party.name : '',
+                totals.total,
+                document.paidNow || 0,
+                totals.total - (document.paidNow || 0),
+              ];
+            }),
+            totals: [
+              t('common.total'), '', '',
+              all.reduce((sum, document) => sum + totalsOf(document).total, 0),
+              all.reduce((sum, document) => sum + (document.paidNow || 0), 0),
+              all.reduce((sum, document) => sum + totalsOf(document).total - (document.paidNow || 0), 0),
+            ],
+          });
+        },
+      }),
+      button({
+        label: t('documents.new'),
+        onClick: () => openEditor(ctx, { type: types[0] }),
+      })),
   });
 
   container.appendChild(header);
@@ -597,14 +644,8 @@ export async function renderDetail(ctx) {
         onClick: () => openEditor(ctx, { type: document.type, existing: document }),
       }),
       button({
-        label: t('common.print'),
-        tone: 'ghost',
-        onClick: () => printDocument(ctx, document, party),
-      }),
-      button({
-        label: t('common.share'),
-        tone: 'ghost',
-        onClick: () => shareDocument(document, party),
+        label: t('documents.preview'),
+        onClick: () => previewDocument(ctx, document, party),
       }),
       button({
         label: t('common.delete'),
@@ -706,10 +747,53 @@ function documentPrintNode(document, party, itemById) {
   return wrapper;
 }
 
-async function printDocument(ctx, document, party) {
+/** Builds the document plan and opens the shared preview (PDF, print, share, WhatsApp). */
+/**
+ * The two balance lines printed on a document. «الرصيد السابق» is the party ledger
+ * recomputed without this document and without the payments it created, so
+ * previous + this document's lines − what was paid on it = current, always.
+ */
+export async function documentBalance(ctx, document, party) {
+  if (!party) return null;
   const dataset = await ctx.store.loadDataset();
-  const itemById = new Map(dataset.items.map((item) => [item.id, item]));
-  printBlock(documentPrintNode(document, party, itemById), document.number);
+  const derived = await ctx.store.derived();
+  const settings = await ctx.store.settings();
+  const side = ['sale', 'saleReturn', 'compensation'].includes(document.type) ? 'customer' : 'supplier';
+  const balanceEntry = derived.partyBalances.get(party.id);
+  const current = balanceEntry ? balanceEntry[side] : 0;
+  const without = computePartyBalances({
+    parties: [party],
+    openingBalances: dataset.openingBalances,
+    documents: dataset.documents.filter((row) => row.id !== document.id),
+    payments: dataset.payments.filter((row) => row.documentId !== document.id),
+  }, { chequeBalanceAt: settings.private.chequeBalanceAt });
+  const entry = without.get(party.id);
+  const previous = entry ? entry[side] : 0;
+  return { previous, current, side };
+}
+
+export async function previewDocument(ctx, document, party) {
+  const dataset = await ctx.store.loadDataset();
+  const settings = await ctx.store.settings();
+  const totals = computeDocumentTotals(document);
+  const balance = await documentBalance(ctx, document, party);
+  const plan = buildInvoicePlan({
+    document,
+    party,
+    items: dataset.items,
+    settings,
+    balance,
+    digits: settings.private.digits,
+    creatorName: (settings.private.userNames || {})[document.createdBy] || '',
+  });
+  return openDocumentPreview({
+    plan,
+    fileName: documentFileName('invoice', document.number, 'pdf'),
+    title: `${documentTitle(document.type)} ${document.number}`,
+    pdfOptions: { title: `${documentTitle(document.type)} ${document.number}`, author: settings.public.businessName || 'Nomo' },
+    partyPhone: party ? party.phone : '',
+    shareText: `${documentTitle(document.type)} ${document.number} · ${money(totals.total)} ${t('common.currency')}`,
+  });
 }
 
 async function shareDocument(document, party) {

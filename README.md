@@ -2,13 +2,13 @@
 
 تطبيق ويب يعمل بدون إنترنت لإدارة تجارة مستلزمات الدواجن بثلاثة أقسام: **الكتاكيت** و**العلف** و**الأدوية**.
 كل البيانات تُخزَّن على الجهاز نفسه (IndexedDB)، والتطبيق يصلح للعمل على أكثر من موبايل وكمبيوتر.
-**الحالة:** المرحلة الثانية (M2) مكتملة: التطبيق يعمل محلياً بالكامل كما في M1، ويستطيع ربط حتى ٤ أجهزة بمساحة عمل واحدة عبر Cloudflare Worker + D1 (مجلد `backend/`). المستخدمون والصلاحيات (M3) والتقوية (M4) لاحقاً.
+**الحالة:** المراحل M1–M4 مكتملة: التطبيق يعمل محلياً، ويربط حتى ٤ أجهزة بمساحة عمل واحدة عبر Cloudflare Worker + D1 (مجلد `backend/`)، وفيه نموذج الربح والآجل والشيكات (M3)، والمستندات بملف PDF وExcel والمستخدمون وسجل التدقيق (M4).
 
 بلا خادم مضبوط، التطبيق محلي ١٠٠٪ ولا يرسل أي طلب. بعد ضبط عنوان الخادم من شاشة «المزامنة» فقط تبدأ المزامنة.
 
 ---
 
-## 1. ما الذي يفعله التطبيق (المرحلة الأولى)
+## 1. ما الذي يفعله التطبيق (حتى المرحلة الرابعة)
 
 - ثلاثة أقسام منفصلة، وكل قسم له عملاؤه وموردوه وأصنافه ومستنداته، وشاشة **المجمّع** تجمع الثلاثة.
 - فواتير بيع وشراء، مرتجعات، تعويضات، وإشعار خصم من مورد — بترقيم تلقائي غير قابل للتعديل (`CH-S-A-0001`).
@@ -20,6 +20,8 @@
 - نسخ احتياطي: ملف تصدير + لقطات داخلية في قاعدة منفصلة، واستيراد مع تحقق وتأكيد كتابي. النسخ **محلي فقط** ولا يُرفع للسحابة.
 - **مزامنة (M2)**: ربط الأجهزة بمساحة عمل واحدة عبر Worker + D1، عمل بلا إنترنت أولاً، رفع/سحب بمؤشر واحد، تعارضات محفوظة للمالك، أجهزة قابلة للإلغاء، وحماية من المسح ومن مساحة عمل مختلفة.
 - وضع بيانات تجريبية في قاعدة منفصلة (`ptDemo`) للعرض على العميل.
+- **مستندات (M4)**: فاتورة بيع/شراء/مرتجع، إيصال تحصيل/سداد، كشف حساب، «ملخص اليوم»، ومستند لكل تقرير — تُرسم على A4 وتُكتب ملف PDF بلا مكتبات، مع معاينة، تنزيل، مشاركة، طباعة، واتساب، وتصدير Excel من الورقة نفسها. ترويسة الشركة وشعارها من الإعدادات، واسم من أنشأ المستند يُطبع عليه.
+- **مستخدمون (M4)**: حتى ٥ مستخدمين بصلاحية كاملة من شاشة «المستخدمون» (إضافة، تعطيل، إعادة تعيين الرمز، أجهزة كل مستخدم، إلغاء جهاز)، وسجل تدقيق لكل تغيير. العامل ينشئ جدول التدقيق بنفسه عند أول استخدام.
 
 ## 2. النشر على GitHub Pages
 
@@ -50,7 +52,7 @@
 # فحص ساكن: صياغة كل ملف، وجود كل استيراد، عدم وجود أي رابط خارجي، اكتمال قائمة الكاش
 node tests/qa.check.mjs
 
-# اختبارات الوحدة + الخادم + المزامنة (١١٩ اختباراً)
+# اختبارات الوحدة + الخادم + المزامنة + المستندات والمستخدمين (١٦٢ اختباراً)
 node --test 'tests/*.test.mjs'
 
 # الخادم محلياً على node:sqlite مع خدمة التطبيق على نفس الأصل
@@ -63,6 +65,9 @@ python3 tests/sync.browser.py
 # اختبارات المتصفح (اختيارية، تحتاج python3 + playwright + Chrome)
 python3 tests/qa.browser.py --viewport 390x844 --viewport 1440x900 --themes light,dark --shots
 python3 tests/qa.flow.py
+python3 tests/m4.docs.py        # فاتورة: بناء المستند، الـPDF، والمعاينة في الواجهة
+python3 tests/m4.statement.py   # كشف حساب + تنزيل Excel من المعاينة
+python3 tests/m4.users.py       # المستخدمون على قاعدة بالمخطط القديم (M2) بلا جدول تدقيق
 ```
 
 نتائج آخر تشغيل موجودة في `tests/qa-report.json` والصور في `tests/qa-shots/`.
@@ -92,8 +97,10 @@ js/     main.js router.js db.js store.js backup.js audit.js demo.js
         sync/     api.js outbox.js engine.js status.js rules.js clock.js seed.js
         auth/     session.js permissions.js                  (permissions تُملأ في M3)
         ui/       components.js sheet.js toast.js charts.js format.js
+        docs/     renderer.js pdf.js canvas.js documents.js preview.js xlsx.js files.js
+                  amount-words.js logo.js
         ui/views/ dashboard parties items documents payments accounts expenses reports
-                  settings backup-view users conflicts login
+                  settings backup-view users conflicts login devices
 backend/  worker.js schema.sql README-backend.md smoke-test.md dev-server.mjs wrangler.toml
 tests/    domain.*.test.mjs store.boot.test.mjs db.migration.test.mjs
           backup.roundtrip.test.mjs i18n.test.mjs qa.check.mjs qa.browser.py qa.flow.py
@@ -159,5 +166,5 @@ Offline-first Arabic (RTL) PWA for a poultry-supply trading business with three 
 - Shared expenses allocated to divisions with versioned policies and largest-remainder splits, so company net profit never depends on the allocation method.
 - Versioned, non-destructive migrations with a snapshot taken before any upgrade.
 - Backup/restore with checksum, typed confirmation, empty-write guard and rolling snapshots in a separate database (`ptBackup`).
-- Milestone 1 only: local app for the owner. Sync, users/permissions and hardening are M2–M4; their files exist with named interfaces and no logic.
+- Milestones M1–M4 are done: local app, cloud sync over a Cloudflare Worker + D1, the profit/credit/cheque model, printable documents (PDF and Excel, no libraries), and up to five full-access users with an audit trail the Worker creates for itself.
 - Verify with `node tests/qa.check.mjs`, `node --test 'tests/*.test.mjs'`, and the optional browser QA scripts in `tests/`.

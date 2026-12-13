@@ -1,0 +1,302 @@
+// A small, dependency-free .xlsx writer: a ZIP of XML parts written with STORE (no
+// compression), so the file needs no library and no build step. Cells are typed
+// (text, number, date), the sheet is right-to-left with a frozen header row and an
+// auto-filter, and the numbers carry the Egyptian pound format used in the app.
+
+const CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let index = 0; index < 256; index += 1) {
+    let value = index;
+    for (let bit = 0; bit < 8; bit += 1) {
+      value = value & 1 ? 0xedb88320 ^ (value >>> 1) : value >>> 1;
+    }
+    table[index] = value >>> 0;
+  }
+  return table;
+})();
+
+export function crc32(bytes) {
+  let crc = 0xffffffff;
+  for (let index = 0; index < bytes.length; index += 1) {
+    crc = CRC_TABLE[(crc ^ bytes[index]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function encodeText(text) {
+  return new TextEncoder().encode(text);
+}
+
+/** A ZIP archive with STORE compression: [{ name, bytes }] -> Uint8Array */
+export function zipStore(files) {
+  const chunks = [];
+  const central = [];
+  let offset = 0;
+  const now = new Date();
+  const dosTime = ((now.getHours() << 11) | (now.getMinutes() << 5) | Math.floor(now.getSeconds() / 2)) & 0xffff;
+  const dosDate = (((now.getFullYear() - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate()) & 0xffff;
+
+  const push = (bytes) => {
+    chunks.push(bytes);
+    offset += bytes.length;
+  };
+  const u16 = (value) => [value & 0xff, (value >>> 8) & 0xff];
+  const u32 = (value) => [value & 0xff, (value >>> 8) & 0xff, (value >>> 16) & 0xff, (value >>> 24) & 0xff];
+
+  files.forEach((file) => {
+    const nameBytes = encodeText(file.name);
+    const crc = crc32(file.bytes);
+    const local = offset;
+    push(new Uint8Array([
+      ...u32(0x04034b50), ...u16(20), ...u16(0x0800), ...u16(0),
+      ...u16(dosTime), ...u16(dosDate), ...u32(crc),
+      ...u32(file.bytes.length), ...u32(file.bytes.length),
+      ...u16(nameBytes.length), ...u16(0),
+    ]));
+    push(nameBytes);
+    push(file.bytes);
+    central.push(new Uint8Array([
+      ...u32(0x02014b50), ...u16(20), ...u16(20), ...u16(0x0800), ...u16(0),
+      ...u16(dosTime), ...u16(dosDate), ...u32(crc),
+      ...u32(file.bytes.length), ...u32(file.bytes.length),
+      ...u16(nameBytes.length), ...u16(0), ...u16(0), ...u16(0), ...u16(0),
+      ...u32(0), ...u32(local), ...nameBytes,
+    ]));
+  });
+
+  const centralStart = offset;
+  central.forEach(push);
+  const centralSize = offset - centralStart;
+  push(new Uint8Array([
+    ...u32(0x06054b50), ...u16(0), ...u16(0),
+    ...u16(files.length), ...u16(files.length),
+    ...u32(centralSize), ...u32(centralStart), ...u16(0),
+  ]));
+
+  const total = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+  const out = new Uint8Array(total);
+  let cursor = 0;
+  chunks.forEach((chunk) => {
+    out.set(chunk, cursor);
+    cursor += chunk.length;
+  });
+  return out;
+}
+
+function escapeXml(value) {
+  return String(value === null || value === undefined ? '' : value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function columnName(index) {
+  let name = '';
+  let value = index + 1;
+  while (value > 0) {
+    const remainder = (value - 1) % 26;
+    name = String.fromCharCode(65 + remainder) + name;
+    value = Math.floor((value - 1) / 26);
+  }
+  return name;
+}
+
+// Excel serial day number for a yyyy-mm-dd date (1900 date system).
+export function excelDate(iso) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(iso || ''));
+  if (!match) return null;
+  const utc = Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+  return Math.round((utc - Date.UTC(1899, 11, 30)) / 86400000);
+}
+
+const STYLE = {
+  header: 1,
+  text: 2,
+  money: 3,
+  date: 4,
+  total: 5,
+  title: 6,
+  subtitle: 7,
+  zebraText: 8,
+  zebraMoney: 9,
+};
+
+function stylesXml() {
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+<numFmts count="2"><numFmt numFmtId="164" formatCode="#,##0.00"/><numFmt numFmtId="165" formatCode="dd/mm/yyyy"/></numFmts>
+<fonts count="5">
+<font><sz val="12"/><name val="Arial"/></font>
+<font><b/><sz val="13"/><name val="Arial"/></font>
+<font><b/><sz val="12"/><color rgb="FF082820"/><name val="Arial"/></font>
+<font><b/><sz val="16"/><color rgb="FF082820"/><name val="Arial"/></font>
+<font><sz val="11"/><color rgb="FF586860"/><name val="Arial"/></font>
+</fonts>
+<fills count="4"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>
+<fill><patternFill patternType="solid"><fgColor rgb="FFE8F1ED"/><bgColor indexed="64"/></patternFill></fill>
+<fill><patternFill patternType="solid"><fgColor rgb="FFF7FAF9"/><bgColor indexed="64"/></patternFill></fill></fills>
+<borders count="2"><border><left/><right/><top/><bottom/><diagonal/></border>
+<border><left style="thin"><color rgb="FFDDE6E2"/></left><right style="thin"><color rgb="FFDDE6E2"/></right><top style="thin"><color rgb="FFDDE6E2"/></top><bottom style="thin"><color rgb="FFDDE6E2"/></bottom><diagonal/></border></borders>
+<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+<cellXfs count="10">
+<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
+<xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>
+<xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1"/>
+<xf numFmtId="164" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyBorder="1"/>
+<xf numFmtId="165" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyBorder="1"/>
+<xf numFmtId="164" fontId="2" fillId="2" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1"/>
+<xf numFmtId="0" fontId="3" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>
+<xf numFmtId="0" fontId="4" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>
+<xf numFmtId="0" fontId="0" fillId="3" borderId="1" xfId="0" applyFill="1" applyBorder="1"/>
+<xf numFmtId="164" fontId="0" fillId="3" borderId="1" xfId="0" applyNumberFormat="1" applyFill="1" applyBorder="1"/>
+</cellXfs>
+<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
+</styleSheet>`;
+}
+
+function cellXml(reference, cell) {
+  const style = cell.style ? ` s="${cell.style}"` : '';
+  const empty = cell.value === '' || cell.value === null || cell.value === undefined;
+  if (cell.type === 'number') {
+    return empty ? `<c r="${reference}"${style}/>` : `<c r="${reference}"${style}><v>${Number(cell.value) || 0}</v></c>`;
+  }
+  if (cell.type === 'date') {
+    return empty ? `<c r="${reference}"${style}/>` : `<c r="${reference}"${style}><v>${cell.value}</v></c>`;
+  }
+  if (empty) return `<c r="${reference}"${style}/>`;
+  return `<c r="${reference}"${style} t="inlineStr"><is><t xml:space="preserve">${escapeXml(cell.value)}</t></is></c>`;
+}
+
+/**
+ * Build a workbook. sheets: [{ name, columns: [{ label, width, type }], rows: [[cell]],
+ * totals: [cell] }] where a cell is a value or { value, type, style }.
+ */
+export function buildWorkbook({ sheets, title = 'تقرير', rightToLeft = true }) {
+  const sheetXml = sheets.map((sheet, sheetIndex) => {
+    const titleRows = [];
+    if (sheet.titleBlock) {
+      const { company, title, period, generated } = sheet.titleBlock;
+      if (company) titleRows.push(`<row r="1" ht="26" customHeight="1">${cellXml('A1', { value: company, style: STYLE.title })}</row>`);
+      if (title) titleRows.push(`<row r="2" ht="22" customHeight="1">${cellXml('A2', { value: title, style: STYLE.subtitle })}</row>`);
+      const meta = [period, generated].filter(Boolean).join('  ·  ');
+      if (meta) titleRows.push(`<row r="3" ht="18" customHeight="1">${cellXml('A3', { value: meta, style: STYLE.subtitle })}</row>`);
+    }
+    const offset = titleRows.length;
+    const columns = sheet.columns || [];
+    const widths = columns.map((column) => `<col min="${columns.indexOf(column) + 1}" max="${columns.indexOf(column) + 1}" width="${column.width || 16}" customWidth="1"/>`).join('');
+    const headerRow = offset + 1;
+    const header = `<row r="${headerRow}" ht="30" customHeight="1">${columns.map((column, index) => cellXml(`${columnName(index)}${headerRow}`, { value: column.label, style: STYLE.header })).join('')}</row>`;
+    const body = sheet.rows.map((row, rowIndex) => {
+      const number = rowIndex + 2 + offset;
+      const zebra = rowIndex % 2 === 1;
+      const cells = row.map((cell, index) => {
+        const value = cell && typeof cell === 'object' && 'value' in cell ? cell : { value: cell };
+        const type = value.type || (columns[index] && columns[index].type) || 'text';
+        const base = type === 'number' ? STYLE.money : type === 'date' ? STYLE.date : STYLE.text;
+        const style = value.style || (zebra ? (type === 'number' ? STYLE.zebraMoney : STYLE.zebraText) : base);
+        return cellXml(`${columnName(index)}${number}`, { ...value, type, style });
+      }).join('');
+      return `<row r="${number}" ht="20" customHeight="1">${cells}</row>`;
+    }).join('');
+    const totalsRowNumber = sheet.rows.length + 2 + offset;
+    const totalRow = sheet.totals && sheet.totals.length
+      ? `<row r="${totalsRowNumber}" ht="22" customHeight="1">${sheet.totals.map((cell, index) => {
+        const value = cell && typeof cell === 'object' && 'value' in cell ? cell : { value: cell };
+        const type = value.type || (columns[index] && columns[index].type) || 'text';
+        return cellXml(`${columnName(index)}${totalsRowNumber}`, { ...value, type, style: STYLE.total });
+      }).join('')}</row>`
+      : '';
+    const lastColumn = columnName(Math.max(columns.length - 1, 0));
+    const lastRow = sheet.rows.length + offset + 1 + (sheet.totals && sheet.totals.length ? 1 : 0);
+    return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+<sheetViews><sheetView${rightToLeft ? ' rightToLeft="1"' : ''} workbookViewId="0"><pane ySplit="${offset + 1}" topLeftCell="A${offset + 2}" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>
+<sheetFormatPr defaultRowHeight="20"/>
+<cols>${widths}</cols>
+<sheetData>${titleRows.join('')}${header}${body}${totalRow}</sheetData>
+<autoFilter ref="A${offset + 1}:${lastColumn}${Math.max(sheet.rows.length + offset + 1, 1)}"/>
+<pageMargins left="0.4" right="0.4" top="0.5" bottom="0.5" header="0.3" footer="0.3"/>
+<pageSetup orientation="landscape" paperSize="9" fitToWidth="1" fitToHeight="0"/>
+<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>
+</worksheet>`;
+  });
+
+  const workbook = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+<sheets>${sheets.map((sheet, index) => `<sheet name="${escapeXml(sheet.name || `ورقة${index + 1}`)}" sheetId="${index + 1}" r:id="rId${index + 1}"/>`).join('')}</sheets>
+</workbook>`;
+
+  const workbookRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+${sheets.map((sheet, index) => `<Relationship Id="rId${index + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${index + 1}.xml"/>`).join('')}
+<Relationship Id="rId${sheets.length + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+</Relationships>`;
+
+  const contentTypes = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+<Default Extension="xml" ContentType="application/xml"/>
+<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>
+<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+${sheets.map((sheet, index) => `<Override PartName="/xl/worksheets/sheet${index + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join('')}
+<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+</Types>`;
+
+  const rootRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>
+</Relationships>`;
+
+  const docPropsCore = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+<dc:title>${escapeXml(title)}</dc:title>
+<dc:creator>${escapeXml(sheets[0] && sheets[0].titleBlock ? sheets[0].titleBlock.company || 'Nomo' : 'Nomo')}</dc:creator>
+<cp:lastModifiedBy>${escapeXml(sheets[0] && sheets[0].titleBlock ? sheets[0].titleBlock.company || 'Nomo' : 'Nomo')}</cp:lastModifiedBy>
+<dcterms:created xsi:type="dcterms:W3CDTF">${new Date().toISOString().slice(0, 19)}Z</dcterms:created>
+</cp:coreProperties>`;
+
+  const files = [
+    { name: 'docProps/core.xml', bytes: encodeText(docPropsCore) },
+    { name: '[Content_Types].xml', bytes: encodeText(contentTypes) },
+    { name: '_rels/.rels', bytes: encodeText(rootRels) },
+    { name: 'xl/workbook.xml', bytes: encodeText(workbook) },
+    { name: 'xl/_rels/workbook.xml.rels', bytes: encodeText(workbookRels) },
+    { name: 'xl/styles.xml', bytes: encodeText(stylesXml()) },
+    ...sheets.map((sheet, index) => ({ name: `xl/worksheets/sheet${index + 1}.xml`, bytes: encodeText(sheetXml[index]) })),
+  ];
+  return zipStore(files);
+}
+
+/** A statement sheet ready for Excel: one row per movement with a running balance. */
+export function statementSheet({ party, movements = [], opening = 0, closing = 0, digits = 'western' }) {
+  const rows = movements.map((movement, index) => ([
+    { value: index + 1, type: 'number' },
+    { value: excelDate(movement.date), type: 'date' },
+    movement.label || '',
+    movement.reference || '',
+    { value: (movement.debit || 0) / 100, type: 'number' },
+    { value: (movement.credit || 0) / 100, type: 'number' },
+    { value: (movement.balance || 0) / 100, type: 'number' },
+  ]));
+  return {
+    name: 'كشف حساب',
+    columns: [
+      { label: 'م', width: 6 },
+      { label: 'التاريخ', width: 14, type: 'date' },
+      { label: 'البيان', width: 34 },
+      { label: 'المستند', width: 18 },
+      { label: 'مدين', width: 14, type: 'number' },
+      { label: 'دائن', width: 14, type: 'number' },
+      { label: 'الرصيد', width: 16, type: 'number' },
+    ],
+    rows,
+    totals: [
+      'الإجمالي', '', party ? party.name : '', '',
+      { value: movements.reduce((sum, movement) => sum + (movement.debit || 0), 0) / 100, type: 'number' },
+      { value: movements.reduce((sum, movement) => sum + (movement.credit || 0), 0) / 100, type: 'number' },
+      { value: closing / 100, type: 'number' },
+    ],
+  };
+}
