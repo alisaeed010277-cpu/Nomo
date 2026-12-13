@@ -66,7 +66,8 @@ test('no Arabic literals are hard-coded in views', () => {
 });
 
 test('placeholders are replaced and unknown keys fall back to the key', () => {
-  assert.equal(t('documents.summary', { count: '3', total: '100' }), '3 مستند · الإجمالي 100');
+  assert.equal(t('documents.summary', { plural: 'الفواتير', count: '3', total: '100' }), 'عدد الفواتير: 3 · الإجمالي 100');
+  assert.equal(t('documents.deleteTitle', { noun: 'المرتجع' }), 'حذف المرتجع');
   assert.equal(t('nope.nothing'), 'nope.nothing');
   assert.equal(typeof messages.app.name, 'string');
 });

@@ -61,7 +61,7 @@ const CASES = {
   report: () => buildLinesPlan({
     settings, title: 'المبيعات حسب الفترة', subtitle: 'كل الأقسام · 2026-12-01 - 2026-12-31',
     columns: [
-      { key: 'number', label: 'المستند', width: 2.2, align: 'left' },
+      { key: 'number', label: 'المرجع', width: 2.2, align: 'left' },
       { key: 'date', label: 'التاريخ', width: 1.6 },
       { key: 'party', label: 'الطرف', width: 2.6, align: 'left' },
       { key: 'total', label: 'الإجمالي', width: 1.8 },

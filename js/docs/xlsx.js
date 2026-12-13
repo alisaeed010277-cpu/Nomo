@@ -286,7 +286,7 @@ export function statementSheet({ party, movements = [], opening = 0, closing = 0
       { label: 'م', width: 6 },
       { label: 'التاريخ', width: 14, type: 'date' },
       { label: 'البيان', width: 34 },
-      { label: 'المستند', width: 18 },
+      { label: 'المرجع', width: 18 },
       { label: 'مدين', width: 14, type: 'number' },
       { label: 'دائن', width: 14, type: 'number' },
       { label: 'الرصيد', width: 16, type: 'number' },

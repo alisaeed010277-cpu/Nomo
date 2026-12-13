@@ -15,10 +15,10 @@ const METHOD_LABEL = {
 };
 
 const TYPE_LABEL = {
-  sale: 'فاتورة بيع',
-  purchase: 'فاتورة شراء',
-  saleReturn: 'مرتجع بيع',
-  purchaseReturn: 'مرتجع شراء',
+  sale: 'فاتورة مبيعات',
+  purchase: 'فاتورة مشتريات',
+  saleReturn: 'مرتجع مبيعات',
+  purchaseReturn: 'مرتجع مشتريات',
   compensation: 'تعويض',
   purchaseCredit: 'إشعار خصم من مورد',
 };
@@ -118,7 +118,7 @@ export function buildInvoicePlan({ document, party, items, settings, balance, di
   drawHeader(layout, { profile, title, subtitle: divisionNameAr(division), division });
 
   infoGrid(layout, [
-    { label: 'رقم المستند', value: document.number },
+    { label: 'رقم الفاتورة', value: document.number },
     { label: 'التاريخ', value: formatDate(document.date) },
     { label: 'الطرف', value: party ? party.name : '—' },
     { label: 'تاريخ الاستحقاق', value: document.dueDate ? formatDate(document.dueDate) : '—' },
@@ -181,13 +181,13 @@ export function buildReceiptPlan({ payment, party, settings, balanceBefore, bala
   const isCollection = payment.direction === 'in';
   drawHeader(layout, {
     profile,
-    title: isCollection ? 'إيصال تحصيل' : 'إيصال سداد',
+    title: isCollection ? 'سند تحصيل' : 'سند سداد',
     subtitle: divisionNameAr(division),
     division,
   });
 
   infoGrid(layout, [
-    { label: 'رقم الإيصال', value: payment.number || payment.id.slice(0, 8) },
+    { label: 'رقم السند', value: payment.number || payment.id.slice(0, 8) },
     { label: 'التاريخ', value: formatDate(payment.date) },
     { label: 'الطرف', value: party ? party.name : '—' },
     { label: 'طريقة الدفع', value: METHOD_LABEL[payment.method || 'cash'] || '' },
@@ -268,7 +268,7 @@ export function buildStatementPlan({
         { key: 'index', label: 'م', width: 0.5, render: (row) => toWesternDigits(row.index + 1) },
         { key: 'date', label: 'التاريخ', width: 1.5, render: (row) => row.date },
         { key: 'label', label: 'البيان', width: 3.4, align: 'left', render: (row) => row.label },
-        { key: 'reference', label: 'المستند', width: 1.5, render: (row) => row.reference },
+        { key: 'reference', label: 'المرجع', width: 1.5, render: (row) => row.reference },
         { key: 'debit', label: 'مدين', width: 1.6, render: (row) => row.debit },
         { key: 'credit', label: 'دائن', width: 1.6, render: (row) => row.credit },
         { key: 'balance', label: 'الرصيد', width: 1.8, render: (row) => row.balance },

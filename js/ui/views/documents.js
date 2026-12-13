@@ -38,7 +38,39 @@ function documentSignForBalance(document) {
   return ['sale', 'purchase'].includes(document.type) ? 1 : -1;
 }
 
-export async function renderList(ctx, { types, titleKey }) {
+/** The button names what it creates: a sales list makes a sales invoice, not a «مستند». */
+const NEW_DOCUMENT_KEY = {
+  sale: 'documents.newSale',
+  purchase: 'documents.newPurchase',
+  saleReturn: 'documents.newSaleReturn',
+  purchaseReturn: 'documents.newPurchaseReturn',
+  compensation: 'documents.newCompensation',
+  purchaseCredit: 'documents.newPurchaseCredit',
+};
+
+function newDocumentKey(type) {
+  return NEW_DOCUMENT_KEY[type] || 'documents.new';
+}
+
+/** What the confirmation sentences call the record: «الفاتورة»، «المرتجع»، «إشعار الخصم». */
+const NOUN_BY_TYPE = {
+  sale: 'invoice',
+  purchase: 'invoice',
+  saleReturn: 'return',
+  purchaseReturn: 'return',
+  compensation: 'compensation',
+  purchaseCredit: 'creditNote',
+};
+
+function noun(type) {
+  return t(`documents.nouns.${NOUN_BY_TYPE[type] || 'invoice'}`);
+}
+
+function nounOne(type) {
+  return t(`documents.nounsOne.${NOUN_BY_TYPE[type] || 'invoice'}`);
+}
+
+export async function renderList(ctx, { types, listKey = 'sales' }) {
   const settings = await ctx.store.settings();
   const { store, route, container, navigate } = ctx;
   const division = route.division;
@@ -81,9 +113,9 @@ export async function renderList(ctx, { types, titleKey }) {
     const rows = filtered();
     if (rows.length === 0) {
       listNode.appendChild(emptyState({
-        title: t('documents.emptyTitle'),
-        hint: t('documents.emptyHint'),
-        actionLabel: t('documents.new'),
+        title: t(`documents.list.${listKey}.empty`),
+        hint: t('documents.emptyHint', { noun: nounOne(types[0]) }),
+        actionLabel: t(newDocumentKey(types[0])),
         onAction: () => openEditor(ctx, { type: types[0] }),
       }));
       return;
@@ -138,7 +170,7 @@ export async function renderList(ctx, { types, titleKey }) {
       return acc;
     }, { total: 0, count: 0 });
     listNode.appendChild(el('p', { class: 'muted' },
-      t('documents.summary', { count: digits(totals.count), total: money(totals.total) })));
+      t('documents.summary', { plural: t(`documents.list.${listKey}.plural`), count: digits(totals.count), total: money(totals.total) })));
   }
 
   const filters = el('div', { class: 'filters' },
@@ -171,7 +203,7 @@ export async function renderList(ctx, { types, titleKey }) {
       }))));
 
   const header = pageHeader({
-    title: t(titleKey),
+    title: t(`documents.list.${listKey}.title`),
     subtitle: division === 'consolidated' ? t('common.allDivisions') : t(`divisions.${division}`),
     actions: frag(
       button({
@@ -183,7 +215,7 @@ export async function renderList(ctx, { types, titleKey }) {
           exportExcel({
             settings,
             fileName: reportFileName(types[0], today(), today(), 'xlsx'),
-            title: t(titleKey),
+            title: t(`documents.list.${listKey}.title`),
             period: division === 'consolidated' ? t('common.allDivisions') : t(`divisions.${division}`),
             columns: [
               { label: t('documents.number'), width: 18 },
@@ -215,7 +247,7 @@ export async function renderList(ctx, { types, titleKey }) {
         },
       }),
       button({
-        label: t('documents.new'),
+        label: t(newDocumentKey(types[0])),
         onClick: () => openEditor(ctx, { type: types[0] }),
       })),
   });
@@ -546,7 +578,7 @@ export async function openEditor(ctx, { type, existing, division }) {
       } else {
         const result = await store.createDocument(payload);
         showWarnings(result.warnings);
-        toast(t('documents.saved', { number: result.record.number }), { tone: 'success' });
+        toast(t('documents.saved', { noun: noun(docType), number: result.record.number }), { tone: 'success' });
       }
       globalThis.document.dispatchEvent(new CustomEvent('pt:saved'));
       if (andNew) {
@@ -569,7 +601,9 @@ export async function openEditor(ctx, { type, existing, division }) {
   };
 
   const sheet = openSheet({
-    title: isEdit ? t('documents.editTitle', { number: existing.number }) : t('documents.newTitle', { type: typeLabel(docType) }),
+    title: isEdit
+      ? t('documents.editTitle', { type: typeLabel(docType), number: existing.number })
+      : t('documents.newTitle', { type: typeLabel(docType) }),
     subtitle: t(`divisions.${draft.division}`),
     size: 'full',
     content: body,
@@ -653,7 +687,7 @@ export async function renderDetail(ctx) {
         onClick: () => openEditor(ctx, { type: document.type, existing: document }),
       }),
       button({
-        label: t('documents.preview'),
+        label: t('documents.print'),
         onClick: () => previewDocument(ctx, document, party),
       }),
       button({
@@ -661,17 +695,17 @@ export async function renderDetail(ctx) {
         tone: 'danger',
         onClick: async () => {
           const confirmed = await confirmSheet({
-            title: t('documents.deleteTitle'),
-            message: t('documents.deleteMessage', { number: document.number }),
+            title: t('documents.deleteTitle', { noun: noun(document.type) }),
+            message: t('documents.deleteMessage', { noun: noun(document.type), number: document.number }),
             confirmLabel: t('common.delete'),
             requireText: true,
             expected: document.number,
-            expectedLabel: t('documents.typeNumberToConfirm'),
+            expectedLabel: t('documents.typeNumberToConfirm', { noun: noun(document.type) }),
             tone: 'danger',
           });
           if (!confirmed) return;
           await store.deleteDocument(document.id, document.number);
-          toast(t('documents.deleted'), { tone: 'success' });
+          toast(t('documents.deleted', { noun: noun(document.type) }), { tone: 'success' });
           navigate('sales');
         },
       }),
