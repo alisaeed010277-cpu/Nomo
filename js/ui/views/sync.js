@@ -7,6 +7,9 @@
 import { el, clear, card, field, textInput, button, listRow, pageHeader, emptyState, inlineError } from '../components.js';
 import { t } from '../../i18n/ar.js';
 import { navigate } from '../../router.js';
+import { requestStatsSnapshot } from '../../sync/api.js';
+import { downloadText } from '../../backup.js';
+import { today, date as fmtDate } from '../format.js';
 import * as api from '../../sync/api.js';
 import { apiBase, validateBase, setApiBase } from '../../config/backend.js';
 import { getSession, clearSession } from '../../auth/session.js';
@@ -173,6 +176,32 @@ export async function render(ctx) {
   adminRows.appendChild(listRow({ title: t('sync.devicesTitle'), subtitle: t('sync.devicesSubtitle'), onClick: () => navigate('consolidated', 'devices') }));
   adminRows.appendChild(listRow({ title: t('nav.conflicts'), subtitle: t('sync.conflictsSubtitle'), onClick: () => navigate('consolidated', 'conflicts') }));
   if (rejected > 0) adminRows.appendChild(listRow({ title: t('sync.rejectedTitle'), subtitle: t('sync.rejectedCount', { count: digits(rejected) }), onClick: () => navigate('consolidated', 'conflicts', 'rejected') }));
+  // The owner's own copy of what the server holds, and a nudge once a week.
+  const lastServerExport = await store.getMeta('lastServerExportAt', null);
+  const daysSinceExport = lastServerExport ? Math.floor((Date.now() - Date.parse(lastServerExport)) / 86400000) : null;
+  const dueExport = daysSinceExport === null || daysSinceExport >= 7;
+  adminRows.appendChild(listRow({
+    title: t('sync.serverExport'),
+    subtitle: daysSinceExport === null
+      ? t('sync.serverExportNever')
+      : dueExport
+        ? t('sync.serverExportDue', { days: digits(String(daysSinceExport)) })
+        : t('sync.serverExportLast', { date: fmtDate(String(lastServerExport).slice(0, 10)) }),
+    onClick: () => exportServerCopy(ctx),
+  }));
+  const stats = requestStatsSnapshot();
+  const estimate = requestEstimate();
+  adminRows.appendChild(listRow({
+    title: t('sync.requestCount'),
+    subtitle: t('sync.requestCountHint', {
+      count: digits(String(stats.count)),
+      pulls: digits(String(stats.byPath['/sync/pull'] || 0)),
+      pushes: digits(String(stats.byPath['/sync/push'] || 0)),
+      daily: digits(String(estimate.daily)),
+      limit: digits(String(estimate.limit)),
+      percent: digits(String(estimate.percent)),
+    }),
+  }));
   container.appendChild(card({ title: t('sync.adminCard'), children: adminRows }));
 
   const danger = el('div', { class: 'stack' });
@@ -209,3 +238,31 @@ async function persistAddress(store, value) {
 }
 
 export { stateLabel };
+
+
+/** The owner's copy of what the server holds, named so it is recognisable outside the app. */
+async function exportServerCopy(ctx) {
+  try {
+    const session = getSession();
+    if (!session || !session.token) throw new Error('login-required');
+    const payload = await api.exportAll(session.token);
+    const name = `nomo-server-export-${today()}.json`;
+    downloadText(name, JSON.stringify(payload));
+    await ctx.store.setMeta('lastServerExportAt', new Date().toISOString());
+    toast(t('sync.serverExportSaved', { file: name }), { tone: 'success' });
+  } catch (error) {
+    toast(t('sync.serverExportFailed'), { tone: 'error' });
+  }
+  ctx.rerender();
+}
+
+/** Pulls every 2 minutes per visible device, plus one push per save. 4 devices, 8h a day. */
+function requestEstimate() {
+  const devices = 4;
+  const hours = 8;
+  const pulls = devices * hours * 30;
+  const pushes = devices * 50;
+  const daily = pulls + pushes;
+  const limit = 100000;
+  return { daily, limit, percent: Math.max(1, Math.round((daily / limit) * 100)) };
+}

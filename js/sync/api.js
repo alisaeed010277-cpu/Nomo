@@ -41,6 +41,20 @@ export class SyncHttpError extends Error {
   }
 }
 
+// How many requests this app has made since it started, and to which endpoint. The sync
+// sheet shows it so the owner can see what four devices cost him against Cloudflare's limit.
+const requestStats = { count: 0, byPath: Object.create(null), lastAt: null };
+
+export function requestStatsSnapshot() {
+  return { count: requestStats.count, byPath: { ...requestStats.byPath }, lastAt: requestStats.lastAt };
+}
+
+export function resetRequestStats() {
+  requestStats.count = 0;
+  requestStats.byPath = Object.create(null);
+  requestStats.lastAt = null;
+}
+
 export function configuredBase() {
   return apiBase();
 }
@@ -64,6 +78,9 @@ async function request(path, { method = 'GET', body, token, timeoutMs = SYNC_TIM
       credentials: 'omit',
       redirect: 'follow',
     });
+    requestStats.count += 1;
+    requestStats.byPath[path] = (requestStats.byPath[path] || 0) + 1;
+    requestStats.lastAt = new Date().toISOString();
     const text = await response.text();
     let payload = null;
     if (text) {
