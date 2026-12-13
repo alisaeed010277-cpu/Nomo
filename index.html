@@ -36,6 +36,15 @@
     window.__nomoBooted = false;
     window.setTimeout(function () {
       if (window.__nomoBooted) return;
+      // one automatic retry first: by now a newly installed worker has usually
+      // taken over, so the reload lands on the new release and heals by itself
+      try {
+        if (!window.sessionStorage.getItem('nomo-boot-retry')) {
+          window.sessionStorage.setItem('nomo-boot-retry', '1');
+          location.reload();
+          return;
+        }
+      } catch (error) { /* private mode: fall through to the message */ }
       var view = document.getElementById('view');
       if (!view) return;
       view.textContent = '';

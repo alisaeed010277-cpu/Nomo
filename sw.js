@@ -1,14 +1,17 @@
 /* Service worker.
  * - versioned cache name: pt-cache-vN (bump on every release)
- * - precache the whole app shell at install
- * - cache-first for static assets, network-first with a 4s timeout for navigations
+ * - precache the whole app shell at install, all of it or nothing
+ * - cache-first for everything, navigations included: one release is always served
+ *   whole. Fetching the page from the network while the modules came from the cache
+ *   is what mixed two releases and left a phone stuck on the loading screen.
+ * - a new release is installed whole, then waits: it takes over only when the app
+ *   offers the update and the user accepts it, and that reload lands on the new cache
  * - never cache 404 or 5xx, never touch the backend API
  * - activate deletes only caches whose name starts with pt-cache- and is not current
  */
 
-const CACHE_NAME = 'pt-cache-v4';
+const CACHE_NAME = 'pt-cache-v5';
 const CACHE_PREFIX = 'pt-cache-';
-const NETWORK_TIMEOUT_MS = 4000;
 
 const APP_SHELL = [
   './',
@@ -73,9 +76,9 @@ const APP_SHELL = [
 ];
 
 self.addEventListener('install', (event) => {
-  event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(APP_SHELL)).then(() => self.skipWaiting()),
-  );
+  // No skipWaiting here: a new release must not take over underneath a running page.
+  // The app shows its update banner and the user's tap posts SKIP_WAITING.
+  event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.addAll(APP_SHELL)));
 });
 
 self.addEventListener('activate', (event) => {
@@ -102,23 +105,15 @@ function isCacheable(response) {
   return response && response.status === 200 && response.type !== 'opaque' && response.type !== 'error';
 }
 
-async function networkFirstNavigation(request) {
+async function cacheFirstNavigation(request) {
   const cache = await caches.open(CACHE_NAME);
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), NETWORK_TIMEOUT_MS);
-  try {
-    const response = await fetch(request, { signal: controller.signal });
-    clearTimeout(timer);
-    if (isCacheable(response)) cache.put(request, response.clone());
-    return response;
-  } catch (error) {
-    clearTimeout(timer);
-    const cached = await cache.match(request);
-    if (cached) return cached;
-    const shell = await cache.match('./index.html');
-    if (shell) return shell;
-    throw error;
-  }
+  const cached = (await cache.match(request))
+    || (await cache.match('./index.html'))
+    || (await cache.match('./'));
+  if (cached) return cached;
+  const response = await fetch(request);
+  if (isCacheable(response)) cache.put(request, response.clone());
+  return response;
 }
 
 async function cacheFirst(request) {
@@ -136,7 +131,7 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(request.url);
   if (isApiRequest(url)) return;
   if (request.mode === 'navigate') {
-    event.respondWith(networkFirstNavigation(request));
+    event.respondWith(cacheFirstNavigation(request));
     return;
   }
   event.respondWith(cacheFirst(request));
