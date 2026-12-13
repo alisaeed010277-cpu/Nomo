@@ -1,0 +1,51 @@
+name: Deploy Nomo Worker
+
+# ينشر الخادم (backend/worker.js) تلقائياً على Cloudflare عند كل تحديث.
+# يحتاج سراً واحداً في المستودع: CLOUDFLARE_API_TOKEN
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'backend/worker.js'
+      - 'backend/wrangler.toml'
+      - '.github/workflows/deploy-worker.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-worker
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Resolve Cloudflare account id
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          acc=$(curl -sS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+                https://api.cloudflare.com/client/v4/accounts | jq -r '.result[0].id // empty')
+          if [ -z "$acc" ]; then
+            echo "::error::Could not read the account id from the token. Add the permission Account > Account Settings > Read to the token, or set CLOUDFLARE_ACCOUNT_ID as a second secret."
+            exit 1
+          fi
+          echo "CLOUDFLARE_ACCOUNT_ID=$acc" >> "$GITHUB_ENV"
+
+      - name: Deploy worker
+        working-directory: backend
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          npx --yes wrangler@3 deploy --keep-vars
+          echo "--- deployed version check ---"
+          sleep 5
+          curl -sS "https://nomo-sync.alisalem010277.workers.dev/health" || true

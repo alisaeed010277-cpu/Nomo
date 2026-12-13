@@ -1,7 +1,4 @@
-# مرجع اختياري فقط — لا تحتاجه لنشر M2.
-# النشر الفعلي يتم بلصق worker.js و schema.sql من متصفح الموبايل كما في README-backend.md.
-# هذا الملف لمن يريد لاحقاً النشر من كمبيوتر بـ wrangler.
-
+# نشر تلقائي من GitHub Actions — لا تلصق هذا الملف في لوحة Cloudflare.
 name = "nomo-sync"
 main = "worker.js"
 compatibility_date = "2026-12-01"
@@ -9,12 +6,7 @@ compatibility_date = "2026-12-01"
 [[d1_databases]]
 binding = "DB"
 database_name = "nomo"
-database_id = "<ضع معرّف القاعدة من لوحة Cloudflare>"
+database_id = "0843b691-b331-4bb8-a120-e76973e6a56b"
 
 [vars]
 ALLOWED_ORIGIN = "https://alisaeed010277-cpu.github.io"
-# PIN_ITERATIONS = "100000"
-
-# الأسرار لا تُكتب هنا. استخدم:
-#   wrangler secret put SETUP_KEY
-#   wrangler secret put TOKEN_SECRET
