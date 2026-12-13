@@ -16,6 +16,10 @@ function ensureContainer() {
 export function toast(message, options = {}) {
   const host = ensureContainer();
   if (!host) return null;
+  // The same sentence, already on screen, is not said twice: the route guard and the
+  // sheet guard can both fire for one navigation.
+  const duplicate = [...host.children].find((child) => child.textContent === message && !child.classList.contains('toast--out'));
+  if (duplicate) return duplicate;
   const node = document.createElement('div');
   node.className = `toast toast--${options.tone || 'info'}`;
   node.textContent = message;
