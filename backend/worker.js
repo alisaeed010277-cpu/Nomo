@@ -1,0 +1,1302 @@
+/* نمو (Nomo) — sync backend: ONE dependency-free ES module Worker.
+ *
+ * Paste this whole file into the Cloudflare dashboard editor (Workers & Pages → the
+ * worker → Edit code), then add the D1 binding `DB`, the secrets `SETUP_KEY` and
+ * `TOKEN_SECRET`, and the variable `ALLOWED_ORIGIN`. The step-by-step version, written
+ * for a phone browser, is backend/README-backend.md.
+ *
+ * No npm, no wrangler, no build step, no import: the file runs as it is.
+ *
+ * Endpoints
+ *   GET    /health
+ *   POST   /setup                       once, while no user exists
+ *   POST   /auth/login                  username + PIN, registers unknown devices
+ *   GET    /me
+ *   POST   /sync/pull                   cursor-based, visibleTo/redact applied
+ *   POST   /sync/push                   idempotent batches, last-writer-wins
+ *   GET    /admin/devices               owner only
+ *   POST   /admin/devices/:id/revoke    owner only
+ *   PATCH  /admin/devices/:id           owner only (label)
+ *   GET    /admin/conflicts             owner only
+ *   POST   /admin/conflicts/:id/dismiss owner only
+ *   GET    /admin/export                owner only (full JSON dump)
+ *
+ * Every response carries serverTime so a device can measure its clock offset.
+ */
+
+const WORKER_VERSION = '2.0.0';
+
+// ===== RULES-DATA BEGIN =====
+export const SYNC_LIMITS = {
+  maxChangesPerPush: 200,
+  maxPushBytes: 1048576,
+  maxPullLimit: 500,
+  defaultPullLimit: 200,
+  clockSkewMs: 300000,
+  tokenTtlSeconds: 86400,
+  pinMinLength: 6,
+  pinMaxLength: 128,
+  // Workers rejects PBKDF2 above 100000 iterations (NotSupportedError). Never raise it
+  // without checking the runtime again; never lower it without saying so.
+  pinIterations: 100000,
+  maxStringLength: 4000,
+  maxTextLength: 40000,
+  maxLinesPerDocument: 300,
+  maxMoney: 1000000000000,
+  maxDevicesPerWorkspace: 26 * 27,
+};
+
+export const DIVISION_VALUES = ['chicks', 'feed', 'meds', 'shared'];
+
+export const DOCUMENT_TYPE_VALUES = ['sale', 'purchase', 'saleReturn', 'purchaseReturn', 'compensation', 'purchaseCredit'];
+
+export const BASE_FIELDS = {
+  id: 'id',
+  createdAt: 'date',
+  updatedAt: 'date',
+  createdBy: 'string',
+  updatedBy: 'string',
+  deviceId: 'string',
+  deletedAt: 'date|null',
+  rev: 'int',
+};
+
+// Immutable on every store: the identity of a document, and who created it when.
+export const IMMUTABLE_FIELDS = ['division', 'type', 'number', 'createdAt', 'createdBy'];
+
+export const STORE_RULES = {
+  parties: {
+    scope: 'division',
+    fields: {
+      division: 'division',
+      name: 'string',
+      nameNormalized: 'string',
+      phone: 'string',
+      address: 'string',
+      notes: 'text',
+      creditLimit: 'money|null',
+      isCustomer: 'bool',
+      isSupplier: 'bool',
+      linkGroupId: 'id|null',
+    },
+    required: ['division', 'name'],
+  },
+  openingBalances: {
+    scope: 'division',
+    fields: {
+      division: 'division',
+      partyId: 'id',
+      role: 'role',
+      amount: 'money',
+    },
+    required: ['partyId', 'role'],
+  },
+  items: {
+    scope: 'division',
+    fields: {
+      division: 'division',
+      name: 'string',
+      nameNormalized: 'string',
+      baseUnit: 'string',
+      altUnits: 'altUnits',
+      defaultSalePrice: 'money|null',
+      defaultCost: 'money|null',
+      minStock: 'int|null',
+      tracksStock: 'bool',
+      active: 'bool',
+      attrs: 'attrs',
+    },
+    required: ['division', 'name', 'baseUnit'],
+  },
+  documents: {
+    scope: 'division',
+    fields: {
+      division: 'division',
+      type: 'docType',
+      number: 'string',
+      date: 'date',
+      dueDate: 'date|null',
+      partyId: 'id',
+      lines: 'lines',
+      invoiceDiscount: 'invoiceDiscount',
+      paidNow: 'money|null',
+      paidAccountId: 'id|null',
+      notes: 'text',
+      sourceDocumentId: 'id|null',
+      status: 'string',
+    },
+    required: ['division', 'type', 'number', 'date'],
+    // Extracted into real columns so the database itself refuses a duplicate number.
+    extract: { type: 'type', number: 'number' },
+    unique: ['division', 'type', 'number'],
+  },
+  payments: {
+    scope: 'division',
+    fields: {
+      division: 'division',
+      partyId: 'id',
+      role: 'role',
+      direction: 'direction',
+      amount: 'money',
+      discount: 'money|null',
+      accountId: 'id',
+      method: 'string',
+      date: 'date',
+      note: 'text',
+      allocations: 'allocations',
+    },
+    required: ['partyId', 'direction', 'amount', 'accountId', 'date'],
+  },
+  accounts: {
+    scope: 'division',
+    fields: {
+      division: 'division',
+      scope: 'string',
+      name: 'string',
+      kind: 'accountKind',
+      openingBalance: 'money',
+      active: 'bool',
+    },
+    required: ['name', 'kind'],
+  },
+  transfers: {
+    scope: 'shared',
+    fields: {
+      fromAccountId: 'id',
+      toAccountId: 'id',
+      amount: 'money',
+      date: 'date',
+      note: 'text',
+    },
+    required: ['fromAccountId', 'toAccountId', 'amount', 'date'],
+  },
+  expenses: {
+    scope: 'division',
+    scopeField: 'scope',
+    fields: {
+      scope: 'scopeValue',
+      category: 'string',
+      amount: 'money',
+      date: 'date',
+      accountId: 'id',
+      note: 'text',
+      recurringTemplateId: 'id|null',
+    },
+    required: ['scope', 'amount', 'date', 'accountId'],
+  },
+  recurringExpenseTemplates: {
+    scope: 'division',
+    scopeField: 'scope',
+    fields: {
+      scope: 'scopeValue',
+      category: 'string',
+      amount: 'money',
+      dayOfMonth: 'int',
+      accountId: 'id',
+      active: 'bool',
+    },
+    required: ['scope', 'amount', 'accountId'],
+  },
+  allocationPolicies: {
+    scope: 'shared',
+    fields: {
+      scope: 'string',
+      method: 'allocationMethod',
+      basisPoints: 'basisPoints',
+      effectiveFrom: 'date',
+    },
+    required: ['scope', 'method', 'effectiveFrom'],
+  },
+  auditLog: {
+    scope: 'division',
+    fields: {
+      at: 'date',
+      userId: 'string',
+      deviceId: 'string',
+      action: 'string',
+      entity: 'string',
+      entityId: 'string',
+      division: 'division|null',
+      summary: 'text',
+      before: 'json',
+    },
+    required: ['at', 'action', 'entity', 'entityId'],
+  },
+  settings: {
+    scope: 'by-record',
+    scopes: { public: 'public', private: 'owner' },
+    fields: {
+      businessName: 'string',
+      logoDataUrl: 'text',
+      phone: 'string',
+      address: 'string',
+      digits: 'string',
+      theme: 'string',
+      negativeStockAllowed: 'bool',
+      chicksDefaultTracksStock: 'bool',
+      nearExpiryThresholds: 'intArray',
+      categories: 'json',
+      divisionNames: 'json',
+    },
+    // A device secret must never leave the device that set it, not even inside a
+    // synced settings row.
+    neverSync: ['quickUnlock'],
+  },
+};
+// ===== RULES-DATA END =====
+
+// ===== RULES-CODE BEGIN =====
+const TYPE_CHECKS = {
+  id: (value) => typeof value === 'string' && value.length > 0 && value.length <= 120 && /^[A-Za-z0-9_:.@-]+$/.test(value),
+  string: (value) => typeof value === 'string' && value.length <= SYNC_LIMITS.maxStringLength,
+  text: (value) => typeof value === 'string' && value.length <= SYNC_LIMITS.maxTextLength,
+  date: (value) => typeof value === 'string' && value.length <= 40 && /^\d{4}-\d{2}-\d{2}/.test(value),
+  int: (value) => Number.isInteger(value) && Math.abs(value) <= SYNC_LIMITS.maxMoney,
+  money: (value) => Number.isInteger(value) && Math.abs(value) <= SYNC_LIMITS.maxMoney,
+  bool: (value) => typeof value === 'boolean',
+  division: (value) => DIVISION_VALUES.indexOf(value) !== -1,
+  role: (value) => value === 'customer' || value === 'supplier',
+  direction: (value) => value === 'in' || value === 'out',
+  accountKind: (value) => value === 'cash' || value === 'bank',
+  scopeValue: (value) => value === 'shared' || value === 'chicks' || value === 'feed' || value === 'meds',
+  docType: (value) => DOCUMENT_TYPE_VALUES.indexOf(value) !== -1,
+  allocationMethod: (value) => ['fixedPercent', 'salesShare', 'equal', 'none'].indexOf(value) !== -1,
+  intArray: (value) => Array.isArray(value) && value.length <= 20 && value.every((row) => Number.isInteger(row)),
+  altUnits: (value) => Array.isArray(value) && value.length <= 20 && value.every((row) => isPlainObject(row)
+    && typeof row.name === 'string' && row.name.length <= 60
+    && Number.isInteger(row.factor) && row.factor > 0),
+  attrs: (value) => isPlainObject(value) && Object.keys(value).length <= 40
+    && Object.keys(value).every((key) => {
+      const item = value[key];
+      return typeof item === 'string' ? item.length <= 500 : typeof item === 'number' ? Number.isFinite(item) : typeof item === 'boolean';
+    }),
+  lines: (value) => Array.isArray(value) && value.length <= SYNC_LIMITS.maxLinesPerDocument && value.every((row) => isPlainObject(row)
+    && (row.itemId === null || TYPE_CHECKS.id(row.itemId))
+    && Number.isInteger(row.index)
+    && Number.isInteger(row.qty3)
+    && (row.unit === undefined || row.unit === null || (typeof row.unit === 'string' && row.unit.length <= 60))
+    && Number.isInteger(row.unitPrice)
+    && (row.discountType === undefined || row.discountType === 'amount' || row.discountType === 'percent')
+    && (row.discountValue === undefined || row.discountValue === null || Number.isInteger(row.discountValue))
+    && (row.lotNo === undefined || row.lotNo === null || (typeof row.lotNo === 'string' && row.lotNo.length <= 120))
+    && (row.expiry === undefined || row.expiry === null || (typeof row.expiry === 'string' && row.expiry.length <= 40))
+    && (row.sourceLineIndex === undefined || row.sourceLineIndex === null || Number.isInteger(row.sourceLineIndex))),
+  allocations: (value) => Array.isArray(value) && value.length <= 300 && value.every((row) => isPlainObject(row)
+    && TYPE_CHECKS.id(row.documentId) && Number.isInteger(row.amount)),
+  invoiceDiscount: (value) => isPlainObject(value)
+    && (value.type === 'amount' || value.type === 'percent')
+    && (value.value === null || value.value === undefined || Number.isInteger(value.value)),
+  basisPoints: (value) => value === null || (isPlainObject(value)
+    && Object.keys(value).every((key) => ['chicks', 'feed', 'meds'].indexOf(key) !== -1)
+    && Object.keys(value).every((key) => Number.isInteger(value[key]))),
+  json: (value) => value === null || isPlainObject(value) || Array.isArray(value),
+};
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function checkType(type, value) {
+  if (type.endsWith('|null')) {
+    // The app writes '' for an optional date the user cleared (dueDate), so an empty
+    // string counts as "no value" here exactly like null.
+    if (value === null || value === '') return true;
+    return checkType(type.slice(0, -5), value);
+  }
+  const check = TYPE_CHECKS[type];
+  return check ? check(value) : false;
+}
+
+export function storeRule(store) {
+  return Object.prototype.hasOwnProperty.call(STORE_RULES, store) ? STORE_RULES[store] : null;
+}
+
+/** Validates one record body against the store rule. Returns {ok, reason}. */
+export function validateBody(store, body) {
+  const rule = storeRule(store);
+  if (!rule) return { ok: false, reason: 'unknown-store' };
+  if (!isPlainObject(body)) return { ok: false, reason: 'invalid-body' };
+  const allowed = rule.fields || {};
+  for (const key of Object.keys(body)) {
+    if (Object.prototype.hasOwnProperty.call(BASE_FIELDS, key)) {
+      if (!checkType(BASE_FIELDS[key], body[key])) return { ok: false, reason: `invalid-field:${key}` };
+      continue;
+    }
+    if (!Object.prototype.hasOwnProperty.call(allowed, key)) return { ok: false, reason: `unknown-field:${key}` };
+    if (!checkType(allowed[key], body[key])) return { ok: false, reason: `invalid-field:${key}` };
+  }
+  for (const key of Object.keys(BASE_FIELDS)) {
+    if (!(key in body)) continue;
+    if (!checkType(BASE_FIELDS[key], body[key])) return { ok: false, reason: `invalid-field:${key}` };
+  }
+  for (const key of rule.required || []) {
+    const value = body[key];
+    if (value === undefined || value === null || value === '') return { ok: false, reason: `missing-field:${key}` };
+  }
+  return { ok: true, reason: null };
+}
+
+/** Which scope kind a stored row belongs to. */
+export function rowScope(store, body) {
+  const rule = storeRule(store);
+  if (!rule) return 'owner';
+  if (rule.scope === 'by-record') {
+    const id = body && body.id;
+    return (rule.scopes && rule.scopes[id]) || 'owner';
+  }
+  return rule.scope;
+}
+
+/**
+ * M3 fills the permission matrix in; M2 has one user, the owner, who sees everything.
+ * The filter itself is already the real one so nothing here has to be rewritten later.
+ */
+export function visibleTo(user, row) {
+  if (!user) return false;
+  if (user.role === 'owner') return true;
+  const scope = rowScope(row.store, row.body);
+  if (scope === 'public' || scope === 'shared') return true;
+  if (scope === 'owner') return false;
+  const rule = storeRule(row.store);
+  const field = (rule && rule.scopeField) || 'division';
+  const value = row.body ? row.body[field] : null;
+  if (!value || value === 'shared') return true;
+  return Array.isArray(user.divisions) && user.divisions.indexOf(value) !== -1;
+}
+
+/** Removes fields that must never reach another device, whatever the permissions are. */
+export function redact(user, row) {
+  const rule = storeRule(row.store);
+  if (!rule || !rule.neverSync || !row.body) return row;
+  const body = { ...row.body };
+  for (const key of rule.neverSync) delete body[key];
+  return { ...row, body };
+}
+// ===== RULES-CODE END =====
+
+const JSON_TYPE = 'application/json; charset=utf-8';
+
+/* ---------------------------------------------------------------- utilities */
+
+function nowIso() {
+  return new Date().toISOString();
+}
+
+function bytesToBase64(bytes) {
+  let binary = '';
+  for (let index = 0; index < bytes.length; index += 1) binary += String.fromCharCode(bytes[index]);
+  return btoa(binary);
+}
+
+function base64ToBytes(text) {
+  const binary = atob(text);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+  return bytes;
+}
+
+function base64UrlEncode(text) {
+  return bytesToBase64(new TextEncoder().encode(text)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function base64UrlDecode(text) {
+  const padded = String(text).replace(/-/g, '+').replace(/_/g, '/');
+  const pad = padded.length % 4 === 0 ? '' : '='.repeat(4 - (padded.length % 4));
+  return new TextDecoder().decode(base64ToBytes(padded + pad));
+}
+
+/** Length-independent compare of two strings (constant time in the lengths we use). */
+function timingSafeEqual(a, b) {
+  const left = String(a == null ? '' : a);
+  const right = String(b == null ? '' : b);
+  let diff = left.length ^ right.length;
+  const length = Math.max(left.length, right.length);
+  for (let index = 0; index < length; index += 1) {
+    diff |= left.charCodeAt(index % (left.length || 1)) ^ right.charCodeAt(index % (right.length || 1));
+  }
+  return diff === 0;
+}
+
+async function pbkdf2(pin, saltBase64, iterations) {
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(String(pin)), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', salt: base64ToBytes(saltBase64), iterations, hash: 'SHA-256' },
+    key,
+    256,
+  );
+  return bytesToBase64(new Uint8Array(bits));
+}
+
+function randomBase64(bytes) {
+  const buffer = new Uint8Array(bytes);
+  crypto.getRandomValues(buffer);
+  return bytesToBase64(buffer);
+}
+
+function randomId(prefix) {
+  return `${prefix}_${crypto.randomUUID()}`;
+}
+
+async function hmacSign(secret, text) {
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const signature = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(text));
+  return bytesToBase64(new Uint8Array(signature)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+/* ------------------------------------------------------------------- errors */
+
+class ApiError extends Error {
+  constructor(status, code, extra) {
+    super(code);
+    this.status = status;
+    this.code = code;
+    this.extra = extra || null;
+  }
+}
+
+/* -------------------------------------------------------------- D1 helpers */
+
+async function dbFirst(env, sql, ...params) {
+  return env.DB.prepare(sql).bind(...params).first();
+}
+
+async function dbAll(env, sql, ...params) {
+  const result = await env.DB.prepare(sql).bind(...params).all();
+  return (result && result.results) || [];
+}
+
+async function dbRun(env, sql, ...params) {
+  return env.DB.prepare(sql).bind(...params).run();
+}
+
+/* -------------------------------------------------------------------- CORS */
+
+function allowedOrigins(env) {
+  return String(env.ALLOWED_ORIGIN || '')
+    .split(',')
+    .map((value) => value.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+}
+
+function corsHeaders(env, request) {
+  const origin = request.headers.get('Origin');
+  const list = allowedOrigins(env);
+  if (!origin) return { ok: true, headers: {} };
+  if (!list.length) return { ok: false, headers: {} };
+  if (list.indexOf(origin) === -1) return { ok: false, headers: {} };
+  return {
+    ok: true,
+    headers: {
+      'Access-Control-Allow-Origin': origin,
+      'Access-Control-Allow-Methods': 'GET, POST, PATCH, OPTIONS',
+      'Access-Control-Allow-Headers': 'authorization, content-type',
+      'Access-Control-Max-Age': '600',
+      Vary: 'Origin',
+    },
+  };
+}
+
+function jsonResponse(payload, status, cors, extraHeaders) {
+  const body = { ...payload, serverTime: nowIso() };
+  return new Response(JSON.stringify(body), {
+    status: status || 200,
+    headers: { 'content-type': JSON_TYPE, 'cache-control': 'no-store', ...(cors ? cors.headers : {}), ...(extraHeaders || {}) },
+  });
+}
+
+function errorResponse(error, cors) {
+  const status = error instanceof ApiError ? error.status : 500;
+  const code = error instanceof ApiError ? error.code : 'internal-error';
+  if (!(error instanceof ApiError)) console.error('nomo-sync', error && error.stack ? error.stack : String(error));
+  return jsonResponse({ error: code, ...(error && error.extra ? error.extra : {}) }, status, cors);
+}
+
+/* ------------------------------------------------------------------ tokens */
+
+async function issueToken(env, { userId, deviceId, workspaceId }) {
+  const expiresAt = new Date(Date.now() + SYNC_LIMITS.tokenTtlSeconds * 1000).toISOString();
+  const payload = base64UrlEncode(JSON.stringify({
+    u: userId,
+    d: deviceId,
+    w: workspaceId,
+    exp: Math.floor(Date.parse(expiresAt) / 1000),
+  }));
+  const signature = await hmacSign(env.TOKEN_SECRET, payload);
+  return { token: `${payload}.${signature}`, expiresAt };
+}
+
+async function verifyToken(env, token) {
+  if (typeof token !== 'string' || token.indexOf('.') === -1) return null;
+  const [payload, signature] = token.split('.');
+  if (!payload || !signature) return null;
+  const expected = await hmacSign(env.TOKEN_SECRET, payload);
+  if (!timingSafeEqual(expected, signature)) return null;
+  let claims;
+  try {
+    claims = JSON.parse(base64UrlDecode(payload));
+  } catch {
+    return null;
+  }
+  if (!claims || !claims.u || !claims.d || !claims.w) return null;
+  if (!Number.isFinite(claims.exp) || claims.exp * 1000 <= Date.now()) return null;
+  return claims;
+}
+
+/**
+ * The token only names the user and the device. Everything that decides what the
+ * request may do is read from D1 on every single request.
+ */
+async function loadActor(env, request) {
+  const header = request.headers.get('Authorization') || '';
+  const token = header.replace(/^Bearer\s+/i, '').trim();
+  if (!token) throw new ApiError(401, 'missing-token');
+  const claims = await verifyToken(env, token);
+  if (!claims) throw new ApiError(401, 'invalid-token');
+  const user = await dbFirst(env, 'SELECT * FROM users WHERE id = ?', claims.u);
+  if (!user || !user.active) throw new ApiError(401, 'invalid-token');
+  if (user.workspace_id !== claims.w) throw new ApiError(401, 'invalid-token');
+  const device = await dbFirst(env, 'SELECT * FROM devices WHERE id = ?', claims.d);
+  if (!device || device.workspace_id !== user.workspace_id) throw new ApiError(401, 'invalid-token');
+  if (device.revoked_at) throw new ApiError(403, 'device-revoked');
+  let permissions = {};
+  try {
+    permissions = JSON.parse(user.permissions || '{}');
+  } catch {
+    permissions = {};
+  }
+  const actor = {
+    user: {
+      id: user.id,
+      username: user.username,
+      displayName: user.display_name,
+      role: user.role,
+      permissions,
+      divisions: Array.isArray(permissions.divisions) ? permissions.divisions : [],
+    },
+    device: { id: device.id, code: device.code, label: device.label },
+    workspaceId: user.workspace_id,
+  };
+  return actor;
+}
+
+function requireOwner(actor) {
+  if (actor.user.role !== 'owner') throw new ApiError(403, 'owner-only');
+}
+
+/* -------------------------------------------------------------- throttling */
+
+const THROTTLE_BASE_MS = 60 * 1000;
+const THROTTLE_MAX_MS = 30 * 60 * 1000;
+const THROTTLE_AFTER = 5;
+
+async function throttleKey(env, key, scope, now) {
+  const row = await dbFirst(env, 'SELECT * FROM login_attempts WHERE key = ?', key);
+  if (!row) return { locked: false, failures: 0 };
+  const lockedUntil = row.locked_until ? Date.parse(row.locked_until) : 0;
+  if (lockedUntil && lockedUntil > now) return { locked: true, failures: row.failures, retryAfterMs: lockedUntil - now };
+  return { locked: false, failures: row.failures };
+}
+
+async function recordFailure(env, key, scope, now) {
+  const row = await dbFirst(env, 'SELECT * FROM login_attempts WHERE key = ?', key);
+  const failures = (row ? row.failures : 0) + 1;
+  let lockedUntil = null;
+  if (failures >= THROTTLE_AFTER) {
+    const step = Math.floor(failures / THROTTLE_AFTER) - 1;
+    const wait = Math.min(THROTTLE_BASE_MS * Math.pow(2, step), THROTTLE_MAX_MS);
+    lockedUntil = new Date(now + wait).toISOString();
+  }
+  await dbRun(
+    env,
+    'INSERT INTO login_attempts (key, scope, failures, locked_until, last_at) VALUES (?, ?, ?, ?, ?) ' +
+      'ON CONFLICT(key) DO UPDATE SET failures = excluded.failures, locked_until = excluded.locked_until, last_at = excluded.last_at',
+    key,
+    scope,
+    failures,
+    lockedUntil,
+    new Date(now).toISOString(),
+  );
+  return { failures, lockedUntil };
+}
+
+async function clearFailures(env, key) {
+  await dbRun(env, 'DELETE FROM login_attempts WHERE key = ?', key);
+}
+
+/* ------------------------------------------------------------------- setup */
+
+function usernameKey(value) {
+  return String(value || '').trim().toLowerCase();
+}
+
+function validateUsername(value) {
+  const text = String(value || '').trim();
+  if (text.length < 3 || text.length > 40) return false;
+  return /^[A-Za-z0-9._@-]+$/.test(text);
+}
+
+function validatePin(pin) {
+  return typeof pin === 'string' && pin.length >= SYNC_LIMITS.pinMinLength && pin.length <= SYNC_LIMITS.pinMaxLength;
+}
+
+async function handleSetup(env, request, cors) {
+  const setupKey = String(env.SETUP_KEY || '');
+  if (setupKey.length < 8) throw new ApiError(500, 'setup-key-not-configured');
+  const body = await readJson(request);
+  if (!timingSafeEqual(body.setupKey || '', setupKey)) {
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    throw new ApiError(403, 'bad-setup-key');
+  }
+  const existing = await dbFirst(env, 'SELECT COUNT(*) AS n FROM users');
+  if (existing && Number(existing.n) > 0) throw new ApiError(409, 'already-set-up');
+  if (!validateUsername(body.username)) throw new ApiError(400, 'invalid-username');
+  if (!validatePin(body.pin)) throw new ApiError(400, 'pin-too-short', { minLength: SYNC_LIMITS.pinMinLength });
+  const displayName = String(body.displayName || body.username).trim().slice(0, 80) || 'المالك';
+  const deviceLabel = String(body.deviceLabel || 'الجهاز الأول').trim().slice(0, 60) || 'الجهاز الأول';
+  const deviceId = typeof body.deviceId === 'string' && body.deviceId.length ? body.deviceId.slice(0, 120) : randomId('device');
+
+  const iterations = Math.min(
+    Math.max(Number.isInteger(env.PIN_ITERATIONS) ? env.PIN_ITERATIONS : Number(env.PIN_ITERATIONS) || SYNC_LIMITS.pinIterations, 10000),
+    SYNC_LIMITS.pinIterations,
+  );
+  const salt = randomBase64(16);
+  const startedAt = Date.now();
+  const hash = await pbkdf2(body.pin, salt, iterations);
+  const hashMs = Date.now() - startedAt;
+
+  const workspaceId = randomId('ws');
+  const userId = randomId('user');
+  const createdAt = nowIso();
+  await env.DB.batch([
+    env.DB.prepare('INSERT INTO workspace (id, created_at) VALUES (?, ?)').bind(workspaceId, createdAt),
+    env.DB.prepare(
+      'INSERT INTO users (id, workspace_id, username, username_key, display_name, role, pin_salt, pin_hash, pin_iterations, permissions, active, created_at, updated_at) ' +
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)',
+    ).bind(userId, workspaceId, String(body.username).trim(), usernameKey(body.username), displayName, 'owner', salt, hash, iterations, JSON.stringify({ all: true }), createdAt, createdAt),
+    env.DB.prepare(
+      'INSERT INTO devices (id, workspace_id, user_id, code, label, created_at, last_seen_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)',
+    ).bind(deviceId, workspaceId, userId, 'A', deviceLabel, createdAt, createdAt),
+  ]);
+  const issued = await issueToken(env, { userId, deviceId, workspaceId });
+  return jsonResponse({
+    ok: true,
+    workspaceId,
+    user: { id: userId, username: String(body.username).trim(), displayName, role: 'owner' },
+    device: { id: deviceId, code: 'A', label: deviceLabel },
+    token: issued.token,
+    expiresAt: issued.expiresAt,
+    hashIterations: iterations,
+    hashMs,
+  }, 200, cors);
+}
+
+/* ------------------------------------------------------------------- login */
+
+async function nextDeviceCode(env, workspaceId) {
+  const rows = await dbAll(env, 'SELECT code FROM devices WHERE workspace_id = ?', workspaceId);
+  const used = new Set(rows.map((row) => row.code));
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+  for (const letter of alphabet) {
+    if (!used.has(letter)) return letter;
+  }
+  for (const first of alphabet) {
+    for (const second of alphabet) {
+      const code = `${first}${second}`;
+      if (!used.has(code)) return code;
+    }
+  }
+  throw new ApiError(409, 'too-many-devices');
+}
+
+async function handleLogin(env, request, cors) {
+  const body = await readJson(request);
+  const now = Date.now();
+  const ip = request.headers.get('CF-Connecting-IP') || request.headers.get('X-Forwarded-For') || 'unknown-ip';
+  const userKey = `user:${usernameKey(body.username)}`;
+  const ipKey = `ip:${ip}`;
+  const userThrottle = await throttleKey(env, userKey, 'user', now);
+  const ipThrottle = await throttleKey(env, ipKey, 'ip', now);
+  const throttle = userThrottle.locked ? userThrottle : ipThrottle.locked ? ipThrottle : null;
+  if (throttle) {
+    throw new ApiError(429, 'too-many-attempts', { retryAfterSeconds: Math.ceil((throttle.retryAfterMs || 60000) / 1000) });
+  }
+  if (!validateUsername(body.username)) {
+    await recordFailure(env, ipKey, 'ip', now);
+    throw new ApiError(401, 'login-failed');
+  }
+  const user = await dbFirst(env, 'SELECT * FROM users WHERE username_key = ?', usernameKey(body.username));
+  // An unknown username costs the same PBKDF2 work as a known one: same timing, same text.
+  const iterations = user ? Number(user.pin_iterations) : SYNC_LIMITS.pinIterations;
+  const salt = user ? user.pin_salt : 'AAAAAAAAAAAAAAAAAAAAAA==';
+  const expected = user ? user.pin_hash : '';
+  const startedAt = Date.now();
+  const hash = await pbkdf2(String(body.pin || ''), salt, iterations);
+  const hashMs = Date.now() - startedAt;
+  if (!user || !user.active || !timingSafeEqual(hash, expected)) {
+    await recordFailure(env, userKey, 'user', now);
+    await recordFailure(env, ipKey, 'ip', now);
+    throw new ApiError(401, 'login-failed', { hashMs });
+  }
+  const deviceLabel = String(body.deviceLabel || 'جهاز').trim().slice(0, 60) || 'جهاز';
+  let deviceId = typeof body.deviceId === 'string' && body.deviceId.length ? body.deviceId.slice(0, 120) : randomId('device');
+  let device = await dbFirst(env, 'SELECT * FROM devices WHERE id = ? AND workspace_id = ?', deviceId, user.workspace_id);
+  if (device && device.revoked_at) throw new ApiError(403, 'device-revoked');
+  if (!device) {
+    const code = await nextDeviceCode(env, user.workspace_id);
+    await dbRun(
+      env,
+      'INSERT INTO devices (id, workspace_id, user_id, code, label, created_at, last_seen_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)',
+      deviceId,
+      user.workspace_id,
+      user.id,
+      code,
+      deviceLabel,
+      nowIso(),
+      nowIso(),
+    );
+    device = { id: deviceId, code, label: deviceLabel, workspace_id: user.workspace_id, user_id: user.id };
+  } else {
+    await dbRun(env, 'UPDATE devices SET last_seen_at = ? WHERE id = ?', nowIso(), device.id);
+  }
+  await clearFailures(env, userKey);
+  await clearFailures(env, ipKey);
+  const issued = await issueToken(env, { userId: user.id, deviceId: device.id, workspaceId: user.workspace_id });
+  return jsonResponse({
+    ok: true,
+    workspaceId: user.workspace_id,
+    user: { id: user.id, username: user.username, displayName: user.display_name, role: user.role },
+    device: { id: device.id, code: device.code, label: device.label },
+    token: issued.token,
+    expiresAt: issued.expiresAt,
+    hashMs,
+  }, 200, cors);
+}
+
+/* --------------------------------------------------------------- sync pull */
+
+async function handlePull(env, request, actor, cors) {
+  const body = await readJson(request);
+  if (body.workspaceId && body.workspaceId !== actor.workspaceId) {
+    throw new ApiError(409, 'workspace-mismatch', { serverWorkspaceId: actor.workspaceId });
+  }
+  const since = Number.isInteger(body.since) && body.since >= 0 ? body.since : 0;
+  const requested = Number.isInteger(body.limit) ? body.limit : SYNC_LIMITS.defaultPullLimit;
+  const limit = Math.min(Math.max(requested, 1), SYNC_LIMITS.maxPullLimit);
+  const rows = await dbAll(
+    env,
+    'SELECT store, id, division, seq, rev, updated_at, deleted_at, device_id, body FROM records WHERE workspace_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?',
+    actor.workspaceId,
+    since,
+    limit + 1,
+  );
+  const hasMore = rows.length > limit;
+  const page = rows.slice(0, limit);
+  const changes = [];
+  let nextSeq = since;
+  for (const row of page) {
+    nextSeq = Number(row.seq);
+    let parsed = null;
+    try {
+      parsed = JSON.parse(row.body);
+    } catch {
+      parsed = null;
+    }
+    if (!parsed) continue;
+    const candidate = { store: row.store, id: row.id, division: row.division, seq: Number(row.seq), rev: Number(row.rev), updatedAt: row.updated_at, deletedAt: row.deleted_at, deviceId: row.device_id, body: parsed };
+    if (!visibleTo(actor.user, candidate)) continue;
+    const safe = redact(actor.user, candidate);
+    changes.push({ ...safe, serverVersion: { seq: Number(row.seq), rev: Number(row.rev), updatedAt: row.updated_at } });
+  }
+  return jsonResponse({ changes, nextSeq, hasMore, workspaceId: actor.workspaceId }, 200, cors);
+}
+
+/* --------------------------------------------------------------- sync push */
+
+function documentColumns(store, body) {
+  const rule = storeRule(store);
+  if (!rule || !rule.extract || !body) return { division: null, docType: null, docNumber: null };
+  return {
+    division: typeof body.division === 'string' ? body.division : null,
+    docType: typeof body[rule.extract.type] === 'string' ? body[rule.extract.type] : null,
+    docNumber: typeof body[rule.extract.number] === 'string' ? body[rule.extract.number] : null,
+  };
+}
+
+function winsOver(incoming, stored) {
+  const left = Date.parse(incoming.updatedAt || '') || 0;
+  const right = Date.parse(stored.updated_at || '') || 0;
+  if (left !== right) return left > right;
+  return String(incoming.deviceId || '') > String(stored.device_id || '');
+}
+
+async function loadExisting(env, workspaceId, keys) {
+  const map = new Map();
+  const chunk = 30;
+  for (let index = 0; index < keys.length; index += chunk) {
+    const slice = keys.slice(index, index + chunk);
+    const clauses = slice.map(() => '(store = ? AND id = ?)').join(' OR ');
+    const params = [workspaceId];
+    for (const key of slice) params.push(key.store, key.id);
+    const rows = await dbAll(
+      env,
+      `SELECT store, id, division, doc_type, doc_number, seq, rev, updated_at, deleted_at, device_id, body FROM records WHERE workspace_id = ? AND (${clauses})`,
+      ...params,
+    );
+    for (const row of rows) map.set(`${row.store}\u0000${row.id}`, row);
+  }
+  return map;
+}
+
+async function findDocumentClashes(env, workspaceId, candidates) {
+  const clashes = new Map();
+  if (!candidates.length) return clashes;
+  const chunk = 25;
+  for (let index = 0; index < candidates.length; index += chunk) {
+    const slice = candidates.slice(index, index + chunk);
+    const clauses = slice.map(() => '(division = ? AND doc_type = ? AND doc_number = ?)').join(' OR ');
+    const params = [workspaceId];
+    for (const item of slice) params.push(item.division, item.docType, item.docNumber);
+    const rows = await dbAll(
+      env,
+      `SELECT store, id, division, doc_type, doc_number FROM records WHERE workspace_id = ? AND doc_type IS NOT NULL AND (${clauses})`,
+      ...params,
+    );
+    for (const row of rows) clashes.set(`${row.division}\u0000${row.doc_type}\u0000${row.doc_number}`, row.id);
+  }
+  return clashes;
+}
+
+async function handlePush(env, request, actor, cors) {
+  const raw = await request.text();
+  if (raw.length > SYNC_LIMITS.maxPushBytes) throw new ApiError(413, 'payload-too-large', { maxBytes: SYNC_LIMITS.maxPushBytes });
+  let body;
+  try {
+    body = JSON.parse(raw);
+  } catch {
+    throw new ApiError(400, 'invalid-json');
+  }
+  if (body.workspaceId && body.workspaceId !== actor.workspaceId) {
+    throw new ApiError(409, 'workspace-mismatch', { serverWorkspaceId: actor.workspaceId });
+  }
+  const batchId = typeof body.batchId === 'string' ? body.batchId.slice(0, 120) : '';
+  if (!batchId) throw new ApiError(400, 'missing-batch-id');
+  const changes = Array.isArray(body.changes) ? body.changes : null;
+  if (!changes) throw new ApiError(400, 'missing-changes');
+  if (changes.length > SYNC_LIMITS.maxChangesPerPush) {
+    throw new ApiError(413, 'too-many-changes', { maxChanges: SYNC_LIMITS.maxChangesPerPush });
+  }
+
+  // Idempotency: a replayed batch returns the stored result and touches nothing.
+  const replay = await dbFirst(env, 'SELECT result FROM push_batches WHERE id = ? AND device_id = ?', batchId, actor.device.id);
+  if (replay) {
+    let results = [];
+    try {
+      results = JSON.parse(replay.result);
+    } catch {
+      results = [];
+    }
+    return jsonResponse({ replay: true, results, workspaceId: actor.workspaceId }, 200, cors);
+  }
+
+  const now = Date.now();
+  const keys = [];
+  const seenKeys = new Set();
+  for (const change of changes) {
+    if (change && typeof change.store === 'string' && typeof change.id === 'string') {
+      const key = `${change.store}\u0000${change.id}`;
+      if (!seenKeys.has(key)) {
+        seenKeys.add(key);
+        keys.push({ store: change.store, id: change.id });
+      }
+    }
+  }
+  const existing = await loadExisting(env, actor.workspaceId, keys);
+
+  const results = [];
+  const writes = [];
+  const conflicts = [];
+  const seenNumbers = new Map();
+
+  for (const change of changes) {
+    const outcome = planChange({ change, actor, existing, now, seenNumbers });
+    // A losing version is kept for the owner whether the incoming edit won or lost.
+    if (outcome.conflict) conflicts.push(outcome.conflict);
+    if (outcome.result) {
+      results.push(outcome.result);
+      continue;
+    }
+    writes.push(outcome.write);
+    results.push(outcome.write.result);
+    if (outcome.documentKey) seenNumbers.set(outcome.documentKey, outcome.write.body.id);
+  }
+
+  // Document numbers must be unique across the whole workspace, not only in this batch.
+  const documentCandidates = writes
+    .filter((write) => write.docType && write.docNumber && write.division)
+    .map((write) => ({ id: write.body.id, division: write.division, docType: write.docType, docNumber: write.docNumber }));
+  if (documentCandidates.length) {
+    const clashes = await findDocumentClashes(env, actor.workspaceId, documentCandidates);
+    for (let index = writes.length - 1; index >= 0; index -= 1) {
+      const write = writes[index];
+      if (!write.docType || !write.docNumber || !write.division) continue;
+      const clash = clashes.get(`${write.division}\u0000${write.docType}\u0000${write.docNumber}`);
+      if (!clash || clash === write.body.id) continue;
+      write.result.status = 'rejected';
+      write.result.reason = 'duplicate-document-number';
+      write.result.seq = null;
+      writes.splice(index, 1);
+    }
+  }
+
+  if (writes.length || conflicts.length) {
+    const statements = [];
+    if (writes.length) {
+      // One counter bump for the whole batch, then each record takes its own value:
+      // (counter after bump) - (n - 1 - i) = base + 1 + i, so every seq is unique and
+      // the write and its seq land in the same atomic D1 batch.
+      statements.push(env.DB.prepare('UPDATE counter SET value = value + ? WHERE id = ?').bind(writes.length, 'seq'));
+      writes.forEach((write, index) => {
+        statements.push(env.DB.prepare(
+          'INSERT INTO records (workspace_id, store, id, division, doc_type, doc_number, seq, rev, updated_at, deleted_at, device_id, body) ' +
+            "VALUES (?, ?, ?, ?, ?, ?, (SELECT value FROM counter WHERE id = 'seq') - ?, ?, ?, ?, ?, ?) " +
+            'ON CONFLICT(workspace_id, store, id) DO UPDATE SET division = excluded.division, doc_type = excluded.doc_type, ' +
+            'doc_number = excluded.doc_number, seq = excluded.seq, rev = excluded.rev, updated_at = excluded.updated_at, ' +
+            'deleted_at = excluded.deleted_at, device_id = excluded.device_id, body = excluded.body',
+        ).bind(
+          actor.workspaceId,
+          write.store,
+          write.body.id,
+          write.division,
+          write.docType,
+          write.docNumber,
+          writes.length - 1 - index,
+          write.body.rev || 1,
+          write.body.updatedAt,
+          write.body.deletedAt || null,
+          write.body.deviceId || actor.device.id,
+          JSON.stringify(write.body),
+        ));
+      });
+    }
+    for (const conflict of conflicts) {
+      statements.push(env.DB.prepare(
+        'INSERT INTO conflicts (id, workspace_id, store, record_id, winning_body, winning_seq, winning_device, winning_updated_at, losing_body, losing_device, losing_updated_at, created_at, dismissed_at) ' +
+          'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)',
+      ).bind(
+        conflict.id,
+        actor.workspaceId,
+        conflict.store,
+        conflict.recordId,
+        JSON.stringify(conflict.winningBody),
+        conflict.winningSeq,
+        conflict.winningDevice,
+        conflict.winningUpdatedAt,
+        JSON.stringify(conflict.losingBody),
+        conflict.losingDevice,
+        conflict.losingUpdatedAt,
+        nowIso(),
+      ));
+    }
+    await env.DB.batch(statements);
+  }
+
+  // Read back the seq the server actually assigned to each applied record.
+  if (writes.length) {
+    const written = await loadExisting(env, actor.workspaceId, writes.map((write) => ({ store: write.store, id: write.body.id })));
+    for (const write of writes) {
+      const row = written.get(`${write.store}\u0000${write.body.id}`);
+      if (row) write.result.seq = Number(row.seq);
+    }
+  }
+
+  const compact = results.map((row) => ({ store: row.store, id: row.id, status: row.status, seq: row.seq, reason: row.reason || null, serverVersion: row.serverVersion || null }));
+  await dbRun(
+    env,
+    'INSERT OR REPLACE INTO push_batches (id, workspace_id, device_id, created_at, result) VALUES (?, ?, ?, ?, ?)',
+    batchId,
+    actor.workspaceId,
+    actor.device.id,
+    nowIso(),
+    JSON.stringify(compact),
+  );
+  return jsonResponse({ replay: false, results: compact, workspaceId: actor.workspaceId }, 200, cors);
+}
+
+/**
+ * Decides what happens to ONE change. Returns either {result} (rejected or
+ * conflict-lost: nothing is written) or {write, conflict, documentKey}.
+ */
+function planChange({ change, actor, existing, now, seenNumbers }) {
+  const base = { store: change && change.store, id: change && change.id };
+  const reject = (reason) => ({ result: { ...base, status: 'rejected', seq: null, reason } });
+  if (!change || typeof change !== 'object') return reject('invalid-change');
+  if (typeof change.store !== 'string' || !storeRule(change.store)) return reject('unknown-store');
+  if (typeof change.id !== 'string' || !change.id) return reject('missing-id');
+  const body = change.body;
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return reject('invalid-body');
+  if (body.id !== change.id) return reject('id-mismatch');
+  const validation = validateBody(change.store, body);
+  if (!validation.ok) return reject(validation.reason);
+  if (rowScope(change.store, body) === 'owner' && actor.user.role !== 'owner') return reject('owner-only');
+
+  const baseSeq = Number.isInteger(change.baseSeq) && change.baseSeq > 0 ? change.baseSeq : 0;
+  const stored = existing.get(`${change.store}\u0000${change.id}`) || null;
+
+  // Clock skew: a device's stamp can never run more than five minutes ahead of us.
+  let stamped = body;
+  if (stamped.updatedAt && Date.parse(stamped.updatedAt) > now + SYNC_LIMITS.clockSkewMs) {
+    stamped = { ...stamped, updatedAt: new Date(now + SYNC_LIMITS.clockSkewMs).toISOString() };
+  }
+  if (change.deleted === true && !stamped.deletedAt) stamped = { ...stamped, deletedAt: stamped.updatedAt || new Date(now).toISOString() };
+
+  if (stored) {
+    let storedBody = null;
+    try {
+      storedBody = JSON.parse(stored.body);
+    } catch {
+      storedBody = null;
+    }
+    // Identity never changes, whatever the concurrency says.
+    if (storedBody) {
+      for (const field of IMMUTABLE_FIELDS) {
+        if (!(field in stamped) || storedBody[field] === undefined || storedBody[field] === null) continue;
+        if (stamped[field] !== storedBody[field]) return reject(`immutable-field:${field}`);
+      }
+    }
+    const sequential = Number(stored.seq) === baseSeq;
+    const incomingWins = sequential || winsOver(stamped, stored);
+    if (!incomingWins) {
+      const winner = storedBody || {};
+      const conflict = {
+        id: randomId('conflict'),
+        store: change.store,
+        recordId: change.id,
+        winningBody: winner,
+        winningSeq: Number(stored.seq),
+        winningDevice: stored.device_id,
+        winningUpdatedAt: stored.updated_at,
+        losingBody: stamped,
+        losingDevice: stamped.deviceId || actor.device.id,
+        losingUpdatedAt: stamped.updatedAt,
+      };
+      return {
+        result: {
+          ...base,
+          status: 'conflict-lost',
+          seq: Number(stored.seq),
+          serverVersion: { body: winner, seq: Number(stored.seq), rev: Number(stored.rev), updatedAt: stored.updated_at, deletedAt: stored.deleted_at },
+        },
+        conflict,
+      };
+    }
+    const conflict = sequential || !storedBody ? null : {
+      id: randomId('conflict'),
+      store: change.store,
+      recordId: change.id,
+      winningBody: stamped,
+      winningSeq: null,
+      winningDevice: stamped.deviceId || actor.device.id,
+      winningUpdatedAt: stamped.updatedAt,
+      losingBody: storedBody,
+      losingDevice: stored.device_id,
+      losingUpdatedAt: stored.updated_at,
+    };
+    const columns = documentColumns(change.store, stamped);
+    const documentKey = columns.docType ? `${columns.division}\u0000${columns.docType}\u0000${columns.docNumber}` : null;
+    if (documentKey && seenNumbers.has(documentKey) && seenNumbers.get(documentKey) !== stamped.id) {
+      return reject('duplicate-document-number');
+    }
+    return {
+      write: { store: change.store, body: stamped, ...columns, result: { ...base, status: sequential ? 'applied' : 'conflict-won', seq: null, reason: null } },
+      conflict,
+      documentKey,
+    };
+  }
+
+  const columns = documentColumns(change.store, stamped);
+  const documentKey = columns.docType ? `${columns.division}\u0000${columns.docType}\u0000${columns.docNumber}` : null;
+  if (documentKey && seenNumbers.has(documentKey) && seenNumbers.get(documentKey) !== stamped.id) {
+    return reject('duplicate-document-number');
+  }
+  return {
+    write: { store: change.store, body: stamped, ...columns, result: { ...base, status: 'applied', seq: null, reason: null } },
+    conflict: null,
+    documentKey,
+  };
+}
+
+/* ------------------------------------------------------------------ admin */
+
+async function handleAdmin(env, request, actor, cors, url) {
+  requireOwner(actor);
+  const parts = url.pathname.split('/').filter(Boolean); // ['admin', 'devices', ':id', 'revoke']
+
+  if (parts[1] === 'devices' && parts.length === 2 && request.method === 'GET') {
+    const rows = await dbAll(
+      env,
+      'SELECT id, code, label, created_at, last_seen_at, revoked_at, user_id FROM devices WHERE workspace_id = ? ORDER BY code ASC',
+      actor.workspaceId,
+    );
+    return jsonResponse({
+      devices: rows.map((row) => ({
+        id: row.id,
+        code: row.code,
+        label: row.label,
+        createdAt: row.created_at,
+        lastSeenAt: row.last_seen_at,
+        revokedAt: row.revoked_at,
+        current: row.id === actor.device.id,
+      })),
+    }, 200, cors);
+  }
+
+  if (parts[1] === 'devices' && parts.length === 4 && parts[3] === 'revoke' && request.method === 'POST') {
+    const target = await dbFirst(env, 'SELECT * FROM devices WHERE id = ? AND workspace_id = ?', parts[2], actor.workspaceId);
+    if (!target) throw new ApiError(404, 'device-not-found');
+    await dbRun(env, 'UPDATE devices SET revoked_at = ? WHERE id = ?', nowIso(), target.id);
+    return jsonResponse({ ok: true, deviceId: target.id, revokedAt: nowIso() }, 200, cors);
+  }
+
+  if (parts[1] === 'devices' && parts.length === 3 && request.method === 'PATCH') {
+    const body = await readJson(request);
+    const label = String(body.label || '').trim().slice(0, 60);
+    if (!label) throw new ApiError(400, 'missing-label');
+    const target = await dbFirst(env, 'SELECT * FROM devices WHERE id = ? AND workspace_id = ?', parts[2], actor.workspaceId);
+    if (!target) throw new ApiError(404, 'device-not-found');
+    await dbRun(env, 'UPDATE devices SET label = ? WHERE id = ?', label, target.id);
+    return jsonResponse({ ok: true, deviceId: target.id, label }, 200, cors);
+  }
+
+  if (parts[1] === 'conflicts' && parts.length === 2 && request.method === 'GET') {
+    const rows = await dbAll(
+      env,
+      'SELECT * FROM conflicts WHERE workspace_id = ? AND dismissed_at IS NULL ORDER BY created_at DESC LIMIT 200',
+      actor.workspaceId,
+    );
+    return jsonResponse({
+      conflicts: rows.map((row) => ({
+        id: row.id,
+        store: row.store,
+        recordId: row.record_id,
+        winningBody: safeParse(row.winning_body),
+        winningSeq: row.winning_seq,
+        winningDevice: row.winning_device,
+        winningUpdatedAt: row.winning_updated_at,
+        losingBody: safeParse(row.losing_body),
+        losingDevice: row.losing_device,
+        losingUpdatedAt: row.losing_updated_at,
+        createdAt: row.created_at,
+      })),
+    }, 200, cors);
+  }
+
+  if (parts[1] === 'conflicts' && parts.length === 4 && parts[3] === 'dismiss' && request.method === 'POST') {
+    const target = await dbFirst(env, 'SELECT * FROM conflicts WHERE id = ? AND workspace_id = ?', parts[2], actor.workspaceId);
+    if (!target) throw new ApiError(404, 'conflict-not-found');
+    await dbRun(env, 'UPDATE conflicts SET dismissed_at = ? WHERE id = ?', nowIso(), target.id);
+    return jsonResponse({ ok: true, conflictId: target.id }, 200, cors);
+  }
+
+  if (parts[1] === 'export' && parts.length === 2 && request.method === 'GET') {
+    const rows = await dbAll(
+      env,
+      'SELECT store, id, division, seq, rev, updated_at, deleted_at, device_id, body FROM records WHERE workspace_id = ? ORDER BY store ASC, id ASC',
+      actor.workspaceId,
+    );
+    const counts = {};
+    const records = rows.map((row) => {
+      counts[row.store] = (counts[row.store] || 0) + 1;
+      return {
+        store: row.store,
+        id: row.id,
+        seq: Number(row.seq),
+        rev: Number(row.rev),
+        updatedAt: row.updated_at,
+        deletedAt: row.deleted_at,
+        deviceId: row.device_id,
+        body: safeParse(row.body),
+      };
+    });
+    return jsonResponse({
+      format: 'nomo-server-export',
+      formatVersion: 1,
+      workspaceId: actor.workspaceId,
+      createdAt: nowIso(),
+      counts,
+      records,
+    }, 200, cors, { 'content-disposition': `attachment; filename="nomo-server-export-${nowIso().slice(0, 10)}.json"` });
+  }
+
+  throw new ApiError(404, 'not-found');
+}
+
+function safeParse(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+async function readJson(request) {
+  const raw = await request.text();
+  if (!raw) return {};
+  if (raw.length > SYNC_LIMITS.maxPushBytes) throw new ApiError(413, 'payload-too-large');
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new ApiError(400, 'invalid-json');
+    return parsed;
+  } catch (error) {
+    if (error instanceof ApiError) throw error;
+    throw new ApiError(400, 'invalid-json');
+  }
+}
+
+/* ----------------------------------------------------------------- router */
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const cors = corsHeaders(env, request);
+    if (!cors.ok) {
+      return new Response(JSON.stringify({ error: 'origin-not-allowed', serverTime: nowIso() }), {
+        status: 403,
+        headers: { 'content-type': JSON_TYPE, 'cache-control': 'no-store' },
+      });
+    }
+    if (request.method === 'OPTIONS') {
+      return new Response(null, { status: 204, headers: { ...cors.headers, 'cache-control': 'no-store' } });
+    }
+    try {
+      if (!env.DB) throw new ApiError(500, 'd1-binding-missing');
+      if (url.pathname === '/health') {
+        return jsonResponse({ ok: true, service: 'nomo-sync', version: WORKER_VERSION }, 200, cors);
+      }
+      if (url.pathname === '/setup' && request.method === 'POST') {
+        return await handleSetup(env, request, cors);
+      }
+      if (url.pathname === '/auth/login' && request.method === 'POST') {
+        return await handleLogin(env, request, cors);
+      }
+      if (url.pathname === '/me' && request.method === 'GET') {
+        const actor = await loadActor(env, request);
+        return jsonResponse({ user: actor.user, device: actor.device, workspaceId: actor.workspaceId }, 200, cors);
+      }
+      if (url.pathname === '/sync/pull' && request.method === 'POST') {
+        const actor = await loadActor(env, request);
+        return await handlePull(env, request, actor, cors);
+      }
+      if (url.pathname === '/sync/push' && request.method === 'POST') {
+        const actor = await loadActor(env, request);
+        return await handlePush(env, request, actor, cors);
+      }
+      if (url.pathname.startsWith('/admin/')) {
+        const actor = await loadActor(env, request);
+        return await handleAdmin(env, request, actor, cors, url);
+      }
+      throw new ApiError(404, 'not-found');
+    } catch (error) {
+      return errorResponse(error, cors);
+    }
+  },
+};
