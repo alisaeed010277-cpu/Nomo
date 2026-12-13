@@ -258,7 +258,9 @@ async function restoreSourceDevice() {
 }
 
 function applySettings(settings) {
-  setDigitStyle(settings.private.digits);
+  // One numbering system for the whole app, by the owner's decision (14 Dec):
+  // Western digits with Western separators, e.g. 600.00 and 1,234.56.
+  setDigitStyle('western');
   const theme = localStorage.getItem(THEME_KEY) || settings.private.theme || 'auto';
   document.documentElement.dataset.theme = theme === 'auto' ? (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light') : theme;
   document.documentElement.dataset.themeChoice = theme;

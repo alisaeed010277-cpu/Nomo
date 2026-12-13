@@ -84,7 +84,6 @@ export async function render(ctx) {
 
   // --- appearance --------------------------------------------------------
   const themeNode = el('div');
-  const digitsNode = el('div');
   const renderAppearance = () => {
     clear(themeNode);
     themeNode.appendChild(segmented({
@@ -101,27 +100,12 @@ export async function render(ctx) {
         renderAppearance();
       },
     }));
-    clear(digitsNode);
-    digitsNode.appendChild(segmented({
-      options: [
-        { value: 'western', label: t('settings.digitsWestern') },
-        { value: 'arabic', label: t('settings.digitsArabic') },
-      ],
-      value: settings.private.digits,
-      onChange: async (value) => {
-        await store.saveSettings('private', { digits: value });
-        await ctx.app.reloadSettings();
-        renderAppearance();
-        ctx.rerender();
-      },
-    }));
   };
   renderAppearance();
   body.appendChild(card({
     title: t('settings.appearance'),
     children: frag(
-      field({ label: t('settings.theme'), control: themeNode }),
-      field({ label: t('settings.digits'), control: digitsNode, hint: t('settings.digitsHint') })),
+      field({ label: t('settings.theme'), control: themeNode })),
   }));
 
   // --- divisions ---------------------------------------------------------
