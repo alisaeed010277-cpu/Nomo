@@ -6,6 +6,11 @@
   <meta name="theme-color" content="#082820">
   <meta name="description" content="نمو — إدارة توزيع مستلزمات الدواجن: كتاكيت، علف، أدوية. يعمل بدون إنترنت.">
   <meta name="color-scheme" content="light dark">
+  <!-- connect-src must cover the Worker origin you deploy. It is configured inside the app
+       (المزامنة → عنوان الخادم), so the policy allows any https origin. Narrow it to your own
+       Worker host if you prefer. For local development against a plain-http dev server, add
+       that origin to connect-src by hand; it is deliberately not in the shipped file. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' https:; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'">
   <title>نمو</title>
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="icon" href="./icons/icon.svg" type="image/svg+xml">
@@ -30,43 +35,7 @@
   <noscript>
     <p style="padding:16px;font-family:sans-serif">هذا التطبيق يحتاج JavaScript ليعمل.</p>
   </noscript>
-  <script>
-    // If the module graph never runs (a broken or half-updated cache), the static
-    // skeleton below would stay on screen forever with no explanation.
-    window.__nomoBooted = false;
-    window.setTimeout(function () {
-      if (window.__nomoBooted) return;
-      // one automatic retry first: by now a newly installed worker has usually
-      // taken over, so the reload lands on the new release and heals by itself
-      try {
-        if (!window.sessionStorage.getItem('nomo-boot-retry')) {
-          window.sessionStorage.setItem('nomo-boot-retry', '1');
-          location.reload();
-          return;
-        }
-      } catch (error) { /* private mode: fall through to the message */ }
-      var view = document.getElementById('view');
-      if (!view) return;
-      view.textContent = '';
-      var box = document.createElement('div');
-      box.className = 'empty-state';
-      var title = document.createElement('p');
-      title.className = 'empty-state__title';
-      title.textContent = 'تعذّر تشغيل التطبيق';
-      var hint = document.createElement('p');
-      hint.className = 'empty-state__hint';
-      hint.textContent = 'اقفل الصفحة وافتحها تاني. ولو لسه واقف، اعمل نسخة احتياطية من مركز النسخ الاحتياطي قبل أي حاجة تانية.';
-      var retry = document.createElement('button');
-      retry.type = 'button';
-      retry.className = 'button button--primary';
-      retry.textContent = 'إعادة المحاولة';
-      retry.addEventListener('click', function () { location.reload(); });
-      box.appendChild(title);
-      box.appendChild(hint);
-      box.appendChild(retry);
-      view.appendChild(box);
-    }, 7000);
-  </script>
+  <script src="./js/boot-guard.js"></script>
   <script type="module" src="./js/main.js"></script>
 </body>
 </html>
