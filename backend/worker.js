@@ -25,7 +25,7 @@
  * Every response carries serverTime so a device can measure its clock offset.
  */
 
-const WORKER_VERSION = '3.2.3';
+const WORKER_VERSION = '3.2.4';
 
 // ===== RULES-DATA BEGIN =====
 export const SYNC_LIMITS = {
@@ -72,6 +72,12 @@ export const BASE_FIELDS = {
 
 // Immutable on every store: the identity of a document, and who created it when.
 export const IMMUTABLE_FIELDS = ['division', 'type', 'number', 'createdAt', 'createdBy'];
+
+// Identity never changes, with one exception: the two settings rows are one per workspace
+// ('public' and 'private'), so their creation stamp and author identify nothing — the id does.
+// A restore that brings the file's own createdAt/createdBy must not be refused as a change of
+// identity. division, type and number stay locked on every row without exception.
+export const IMMUTABLE_EXEMPT = { settings: { ids: ['public', 'private'], fields: ['createdAt', 'createdBy'] } };
 
 export const STORE_RULES = {
   parties: {
@@ -381,6 +387,23 @@ export function validateBody(store, body) {
 }
 
 /** Which scope kind a stored row belongs to. */
+/**
+ * The first immutable field whose value would change, or null. Division, type, number and
+ * createdBy stay immutable on every row; createdAt is exempt only where the table says so
+ * (the settings singletons, whose identity is the id).
+ */
+export function immutableViolation(store, id, incoming, stored) {
+  if (!incoming || !stored) return null;
+  const exempt = IMMUTABLE_EXEMPT[store];
+  const skip = exempt && exempt.ids.indexOf(id) !== -1 ? exempt.fields : [];
+  for (const field of IMMUTABLE_FIELDS) {
+    if (skip.indexOf(field) !== -1) continue;
+    if (!(field in incoming) || stored[field] === undefined || stored[field] === null) continue;
+    if (incoming[field] !== stored[field]) return field;
+  }
+  return null;
+}
+
 export function rowScope(store, body) {
   const rule = storeRule(store);
   if (!rule) return 'owner';
@@ -1132,12 +1155,11 @@ function planChange({ change, actor, existing, now, seenNumbers }) {
     } catch {
       storedBody = null;
     }
-    // Identity never changes, whatever the concurrency says.
+    // Identity never changes, whatever the concurrency says — except where the table exempts
+    // it (the settings singletons keep their createdAt free, everything else stays locked).
     if (storedBody) {
-      for (const field of IMMUTABLE_FIELDS) {
-        if (!(field in stamped) || storedBody[field] === undefined || storedBody[field] === null) continue;
-        if (stamped[field] !== storedBody[field]) return reject(`immutable-field:${field}`);
-      }
+      const broken = immutableViolation(change.store, change.id, stamped, storedBody);
+      if (broken) return reject(`immutable-field:${broken}`);
     }
     const sequential = Number(stored.seq) === baseSeq;
     const incomingWins = sequential || winsOver(stamped, stored);
