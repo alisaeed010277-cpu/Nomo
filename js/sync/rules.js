@@ -242,6 +242,10 @@ export const STORE_RULES = {
       showInvoiceBalances: 'bool',
       signatureReceiver: 'string',
       signatureAccountant: 'string',
+      // Accepted but never written by this build: an older device's settings body still
+      // carries it, and rejecting a whole settings row over one dead field is worse than
+      // storing it. It stays here so both copies of this table stay identical.
+      digits: 'string',
       theme: 'string',
       negativeStockAllowed: 'bool',
       chicksDefaultTracksStock: 'bool',
@@ -254,9 +258,14 @@ export const STORE_RULES = {
       categories: 'json',
       divisionNames: 'json',
     },
-    // A device secret must never leave the device that set it, not even inside a
-    // synced settings row.
-    neverSync: ['quickUnlock'],
+    // What lives on one device and must never leave it, not even inside a synced settings
+    // row: the quick-unlock secret, and the id -> name map. userNames is a local display
+    // cache for «أنشأها» on printed documents and for the audit report — the names come from
+    // the server's own user list — so sending it only gets the whole row rejected.
+    neverSync: ['quickUnlock', 'userNames'],
+    // What must not be written into a backup file either: only the secret. The name map is
+    // not a secret and belongs in his own backup, so it survives an export and a restore.
+    neverBackup: ['quickUnlock'],
   },
 };
 // ===== RULES-DATA END =====

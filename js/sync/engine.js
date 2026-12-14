@@ -261,7 +261,21 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
           keptLocal += 1;
           continue;
         }
-        await tx.put(change.store, change.body);
+        let body = change.body;
+        // A field marked neverSync lives on this device only, so the server's copy of the row
+        // never carries it. Replacing the row wholesale would delete the quick-unlock secret
+        // and the id->name map on every pull; carry the local values over instead.
+        if (rule.neverSync && rule.neverSync.length) {
+          const local = await tx.get(change.store, change.id);
+          if (local) {
+            const keep = {};
+            for (const key of rule.neverSync) {
+              if (local[key] !== undefined) keep[key] = local[key];
+            }
+            if (Object.keys(keep).length) body = { ...body, ...keep };
+          }
+        }
+        await tx.put(change.store, body);
         await tx.put('recordSync', { id: `${change.store}:${change.id}`, store: change.store, recordId: change.id, seq: Number(change.seq) || 0 });
         applied += 1;
       }

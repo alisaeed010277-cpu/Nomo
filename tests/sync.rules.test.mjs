@@ -148,3 +148,22 @@ test('redact strips the never-synced fields and leaves everything else', () => {
   assert.equal(clean.body.theme, 'dark');
   assert.equal(row.body.quickUnlock.hash, 'x', 'the input row is not mutated');
 });
+
+test('the private settings row carries two device-only fields, and both are stripped', () => {
+  // userNames is a local display cache (the id -> name map behind «أنشأها» and the audit
+  // report); sending it got the whole settings row rejected with unknown-field:userNames,
+  // so private settings never reached the server at all.
+  assert.deepEqual(rules.STORE_RULES.settings.neverSync, ['quickUnlock', 'userNames']);
+  const body = { id: 'private', theme: 'dark', creditDaysCustomer: 40, userNames: { u1: 'علي' }, quickUnlock: { hash: 'x' } };
+  const clean = rules.redact({ role: 'owner' }, { store: 'settings', body });
+  assert.deepEqual(Object.keys(clean.body).sort(), ['creditDaysCustomer', 'id', 'theme']);
+  assert.equal(body.userNames.u1, 'علي', 'the local row keeps its names');
+});
+
+test('a settings body carrying the older digits field is declared, not rejected as unknown', () => {
+  // digits was in the deployed Worker before the client dropped it in migration v5; the
+  // field stays declared in both copies so an older device's settings row is still accepted.
+  assert.equal(rules.STORE_RULES.settings.fields.digits, 'string');
+  const result = rules.validateBody('settings', { id: 'public', businessName: 'نمو', digits: 'western' });
+  assert.equal(result.ok, true, JSON.stringify(result));
+});

@@ -61,10 +61,13 @@ export function sanitizeForBackup(data) {
   for (const storeName of SYNCED_STORES) {
     const rule = storeRule(storeName);
     const rows = Array.isArray(data[storeName]) ? data[storeName] : [];
-    out[storeName] = rule && rule.neverSync && rule.neverSync.length
+    // A backup is his own file: only true secrets are kept out of it. A field that is merely
+    // device-local (the id -> name map) stays in, so restoring brings the names back.
+    const strip = rule ? (rule.neverBackup || rule.neverSync || []) : [];
+    out[storeName] = strip.length
       ? rows.map((row) => {
         const copy = { ...row };
-        for (const key of rule.neverSync) delete copy[key];
+        for (const key of strip) delete copy[key];
         return copy;
       })
       : rows;

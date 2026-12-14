@@ -453,6 +453,35 @@ test('checksum over store:id:rev is order independent', () => {
   assert.notEqual(a, c);
 });
 
+test('the private settings row reaches the server without its device-only fields', async () => {
+  const device = await makeDevice('neversync');
+  await device.login();
+  await device.store.saveSettings('private', {
+    userNames: { u1: 'علي', u2: 'منى' }, creditDaysCustomer: 40, chequeBalanceAt: 'clearing',
+  });
+  await device.engine.syncNow();
+
+  const outbox = await device.db.getAll('outbox');
+  assert.deepEqual(outbox.filter((row) => row.rejected).map((row) => row.reason), [], 'no rejection');
+  assert.equal(await pendingCount(device.db), 0);
+
+  const exported = await call(server.base, '/admin/export', { token: device.session.token });
+  const serverRow = (exported.body.records || []).find((row) => row.store === 'settings' && row.id === 'private');
+  assert.ok(serverRow, 'the server now holds the private settings row');
+  assert.equal(serverRow.body.creditDaysCustomer, 40);
+  assert.equal(serverRow.body.chequeBalanceAt, 'clearing');
+  assert.equal(serverRow.body.userNames, undefined, 'the name map never leaves the device');
+  assert.equal(serverRow.body.quickUnlock, undefined);
+
+  // and a later pull replaces the row without taking the device-only fields with it
+  const serverBody = { ...serverRow.body, creditDaysCustomer: 55 };
+  await device.engine.applyPage([{ store: 'settings', id: 'private', seq: 4242, body: serverBody }], 4242);
+  const after = await device.store.get('settings', 'private');
+  assert.equal(after.creditDaysCustomer, 55, 'the server value is applied');
+  assert.equal(after.userNames.u1, 'علي', 'the name map survives the pull');
+  assert.equal(after.userNames.u2, 'منى');
+});
+
 test('demo mode never syncs', async () => {
   const device = await makeDevice('demo', { mode: 'demo' });
   await device.login();
