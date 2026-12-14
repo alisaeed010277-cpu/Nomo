@@ -308,12 +308,16 @@ export function computeAging({ partyId, role, documents, payments, openingBalanc
   }
   const opening = (openingBalances || []).find((row) => row.partyId === partyId && row.role === role);
   if (opening && Math.trunc(opening.amount || 0) > 0) {
+    // An opening balance is due from the day it was struck: the day he wrote it down, or the
+    // date on the row when one was recorded. Never 1970, which made a month of debt read as
+    // twenty thousand days overdue.
+    const openingDate = String(opening.date || opening.createdAt || '').slice(0, 10) || asOf;
     items.push({
       kind: 'opening',
       documentId: opening.id,
       number: null,
-      date: '1970-01-01',
-      dueDate: '1970-01-01',
+      date: openingDate,
+      dueDate: openingDate,
       total: Math.trunc(opening.amount),
       paid: 0,
       remaining: Math.trunc(opening.amount),
@@ -517,7 +521,7 @@ export function buildStatement({ partyId, role, documents, payments, openingBala
   const opening = (openingBalances || []).find((row) => row.partyId === partyId && row.role === role);
   if (opening && Math.trunc(opening.amount || 0) !== 0) {
     rows.push({
-      date: opening.createdAt ? String(opening.createdAt).slice(0, 10) : '1970-01-01',
+      date: String(opening.date || opening.createdAt || '').slice(0, 10),
       kind: 'opening',
       refId: opening.id,
       label: 'openingBalance',

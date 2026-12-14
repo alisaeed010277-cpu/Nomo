@@ -194,6 +194,51 @@ test('repair spreads unallocated money onto open invoices oldest first and leave
   assert.equal(none.totalToApply, 0);
 });
 
+test('an opening balance is due from the day it was struck, never from 1970', () => {
+  const documents = [];
+  const payments = [];
+  // written down last month
+  const lastMonth = computeAging({
+    partyId: 'p1', role: 'customer', documents, payments,
+    openingBalances: [{ id: 'o1', partyId: 'p1', role: 'customer', amount: 100000, date: '2026-11-15' }],
+    asOf: '2026-12-14',
+  });
+  assert.equal(lastMonth.total, 100000);
+  assert.equal(lastMonth.items[0].daysOverdue, 29);
+  assert.equal(lastMonth.buckets.d8_30, 100000);
+  // a year back is overdue by a real number of days, not five digits
+  const lastYear = computeAging({
+    partyId: 'p1', role: 'customer', documents, payments,
+    openingBalances: [{ id: 'o1', partyId: 'p1', role: 'customer', amount: 50000, date: '2025-12-01' }],
+    asOf: '2026-12-14',
+  });
+  assert.equal(lastYear.items[0].daysOverdue, 378);
+  assert.equal(lastYear.buckets.d61plus, 50000);
+  assert.ok(lastYear.maxDaysOverdue < 1000);
+  // no date on the row: the day he entered it, not 1970
+  const stamped = computeAging({
+    partyId: 'p1', role: 'customer', documents, payments,
+    openingBalances: [{ id: 'o2', partyId: 'p1', role: 'customer', amount: 20000, createdAt: '2026-12-10T09:00:00Z' }],
+    asOf: '2026-12-14',
+  });
+  assert.equal(stamped.items[0].daysOverdue, 4);
+  assert.equal(stamped.buckets.d1_7, 20000);
+  // an opening balance entered today is not overdue at all
+  const today = computeAging({
+    partyId: 'p1', role: 'customer', documents, payments,
+    openingBalances: [{ id: 'o3', partyId: 'p1', role: 'customer', amount: 30000, createdAt: '2026-12-14T08:00:00Z' }],
+    asOf: '2026-12-14',
+  });
+  assert.equal(today.items[0].daysOverdue, 0);
+  assert.equal(today.buckets.notDue, 30000);
+  // and the statement row carries the same date
+  const rows = buildStatement({
+    partyId: 'p1', role: 'customer', documents, payments: [],
+    openingBalances: [{ id: 'o1', partyId: 'p1', role: 'customer', amount: 100000, date: '2026-11-15' }],
+  });
+  assert.equal(rows[0].date, '2026-11-15');
+});
+
 test('aging buckets follow due dates', () => {
   const documents = [doc({ id: 's1', type: 'sale', partyId: 'p1', division: 'feed', date: '2026-01-01', dueDate: '2026-01-01', lines: [{ itemId: 'i1', qty3: 1000, unit: 'k', unitPrice: 10000, discountType: 'amount', discountValue: 0 }] })];
   const aging = computeAging({ partyId: 'p1', role: 'customer', documents, payments: [], openingBalances: [], asOf: '2026-02-20' });
