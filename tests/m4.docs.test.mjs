@@ -161,3 +161,24 @@ test('the invoice prints its own «المتبقي» in every state, and it is th
   const purchase = buildInvoicePlan({ document: { ...document, type: 'purchase', number: 'FD-P-A-0001' }, party: { name: 'المورد' }, items, settings });
   assert.equal(summaryOf(purchase), total);
 });
+
+test('a return, a compensation and a supplier credit note print no «المتبقي» line', () => {
+  const document = saleDocument(1);
+  for (const type of ['saleReturn', 'purchaseReturn', 'compensation', 'purchaseCredit']) {
+    const plan = buildInvoicePlan({
+      document: { ...document, type, number: `CH-${type}-0001` },
+      party: { name: 'أحمد' },
+      items,
+      settings,
+      balance: { previous: -87451, current: -89451 },
+    });
+    const texts = plan.pages.flatMap((page) => page.ops.filter((op) => op.type === 'text').map((op) => op.text));
+    assert.equal(texts.includes('المتبقي'), false, `${type} must not print a remaining line`);
+    // the balance lines stay, and they are the ones that move on this document
+    assert.ok(texts.includes('الرصيد السابق') && texts.includes('الرصيد الحالي'), `${type} keeps the balance lines`);
+    // money is printed with directional marks around a negative value, so match the digits
+    assert.ok(texts.some((text) => text.includes('874.51')) && texts.some((text) => text.includes('894.51')), `${type} prints both balance values`);
+    // and the money still adds up: قبل الخصم then الصافي
+    assert.ok(texts.includes('الصافي'));
+  }
+});

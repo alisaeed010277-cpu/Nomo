@@ -2,7 +2,7 @@
 // The plan is the single source of truth for the preview, the PDF and the print view.
 
 import { DIVISIONS, divisionNameAr } from '../config/divisions.js';
-import { computeDocumentTotals } from '../domain/ledger.js';
+import { computeDocumentTotals, isOpenInvoiceType } from '../domain/ledger.js';
 import { createLayout, DIVISION_COLOR, PAGE, moneyText } from './renderer.js';
 import { amountInWords } from './amount-words.js';
 import { toWesternDigits } from '../domain/money.js';
@@ -143,12 +143,16 @@ export function buildInvoicePlan({ document, party, items, settings, balance, di
   ];
   if (totals.discountTotal) summary.push({ label: 'الخصم (جنيه)', value: moneyText(-totals.discountTotal, digits) });
   summary.push({ label: 'الصافي', value: moneyText(totals.total, digits), strong: true, color: '#082820' });
-  // The invoice's own «المتبقي» prints in every state — nothing paid, part paid, fully paid —
-  // because the paper has to say what is still owed on THIS invoice, not only what was paid.
-  // Same number the screen shows, from the same terms: total − paidNow − allocations.
   if (document.paidNow) summary.push({ label: `مدفوع الآن (${METHOD_LABEL[document.paidMethod || 'cash'] || ''})`, value: moneyText(document.paidNow, digits) });
   if (allocated) summary.push({ label: 'مسدّد بسندات', value: moneyText(allocated, digits) });
-  summary.push({ label: 'المتبقي', value: moneyText(totals.total - Math.trunc(document.paidNow || 0) - Math.trunc(allocated || 0), digits), strong: true });
+  // «المتبقي» belongs to a document that can carry a debt — a sale or a purchase — and prints
+  // in every one of its states: nothing paid, part paid, fully paid, settled by vouchers.
+  // A return, a compensation or a supplier credit note moves the account the other way, so a
+  // «المتبقي» line there would read as money still owed, and the number could never move
+  // because aging counts sale and purchase documents only (isOpenInvoiceType).
+  if (isOpenInvoiceType(document.type)) {
+    summary.push({ label: 'المتبقي', value: moneyText(totals.total - Math.trunc(document.paidNow || 0) - Math.trunc(allocated || 0), digits), strong: true });
+  }
   if (balance && profile.showInvoiceBalances !== false) {
     summary.push({ label: 'الرصيد السابق', value: moneyText(balance.previous, digits) });
     summary.push({ label: 'الرصيد الحالي', value: moneyText(balance.current, digits), strong: true });
