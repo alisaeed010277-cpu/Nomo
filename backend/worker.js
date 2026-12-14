@@ -9,6 +9,7 @@
  *
  * Endpoints
  *   GET    /health
+ *   POST   /admin/conflicts/dismiss    owner only, body { ids } — «إغلاق الكل»
  *   POST   /setup                       once, while no user exists
  *   POST   /auth/login                  username + PIN, registers unknown devices
  *   GET    /me
@@ -24,7 +25,7 @@
  * Every response carries serverTime so a device can measure its clock offset.
  */
 
-const WORKER_VERSION = '3.2.0';
+const WORKER_VERSION = '3.2.2';
 
 // ===== RULES-DATA BEGIN =====
 export const SYNC_LIMITS = {
@@ -678,7 +679,7 @@ function validatePin(pin) {
 }
 
 async function handleSetup(env, request, cors) {
-  const setupKey = String(env.SETUP_KEY || '');
+  const setupKey = String(env.SETUP_KEY || env.SETUPKEY || '');
   if (setupKey.length < 8) throw new ApiError(500, 'setup-key-not-configured');
   const body = await readJson(request);
   if (!timingSafeEqual(body.setupKey || '', setupKey)) {
@@ -1318,6 +1319,29 @@ async function handleAdmin(env, request, actor, cors, url) {
     if (!target) throw new ApiError(404, 'conflict-not-found');
     await dbRun(env, 'UPDATE conflicts SET dismissed_at = ? WHERE id = ?', nowIso(), target.id);
     return jsonResponse({ ok: true, conflictId: target.id }, 200, cors);
+  }
+
+  // «إغلاق الكل» from the conflicts screen: the same effect as dismissing each card, one
+  // request. Only the rows named are touched, and only their dismissed_at — never a record.
+  if (parts[1] === 'conflicts' && parts.length === 3 && parts[2] === 'dismiss' && request.method === 'POST') {
+    const body = await readJson(request);
+    const ids = Array.isArray(body.ids) ? [...new Set(body.ids.map((id) => String(id || '')).filter(Boolean))] : [];
+    if (!ids.length) throw new ApiError(400, 'missing-ids');
+    if (ids.length > 500) throw new ApiError(400, 'too-many-ids');
+    const dismissedAt = nowIso();
+    let dismissed = 0;
+    for (const id of ids) {
+      const target = await dbFirst(
+        env,
+        'SELECT id FROM conflicts WHERE id = ? AND workspace_id = ? AND dismissed_at IS NULL',
+        id,
+        actor.workspaceId,
+      );
+      if (!target) continue;
+      await dbRun(env, 'UPDATE conflicts SET dismissed_at = ? WHERE id = ?', dismissedAt, target.id);
+      dismissed += 1;
+    }
+    return jsonResponse({ ok: true, dismissed }, 200, cors);
   }
 
   if (parts[1] === 'users' && parts.length === 2 && request.method === 'GET') {
