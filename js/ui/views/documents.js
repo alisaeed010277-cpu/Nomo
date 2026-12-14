@@ -329,12 +329,8 @@ export async function openEditor(ctx, { type, existing, division }) {
     emptyHint: t(isPurchaseSide ? 'parties.pickSupplierEmptyHint' : 'parties.pickCustomerEmptyHint'),
     onSelect: (value) => {
       draft.partyId = value;
-      const party = parties.find((row) => row.id === value);
       // due date = invoice date + the party's credit days (defaults 35 customers / 30 suppliers)
-      if (party && !draft.dueDate) {
-        draft.dueDate = dueDateFor(draft.date || today(), creditDaysFor(party, isPurchaseSide ? 'supplier' : 'customer', settings));
-        if (dueDateInput && dueDateInput.setIsoValue) dueDateInput.setIsoValue(draft.dueDate);
-      }
+      applyDueDate();
       updateTotals();
     },
   });
@@ -500,18 +496,42 @@ export async function openEditor(ctx, { type, existing, division }) {
   }
 
   let dueDateInput = null;
+  // The due date follows the invoice's own date plus the party's credit days until he types
+  // one himself. A backdated invoice must not inherit a due date measured from today.
+  let dueDateTouched = false;
+  const applyDueDate = () => {
+    if (dueDateTouched) return;
+    const party = parties.find((row) => row.id === draft.partyId);
+    if (!party) return;
+    const next = dueDateFor(draft.date || today(), creditDaysFor(party, isPurchaseSide ? 'supplier' : 'customer', settings));
+    draft.dueDate = next;
+    if (dueDateInput && dueDateInput.setIsoValue) dueDateInput.setIsoValue(next);
+  };
   const headerRow = el('div', { class: 'stack' },
     el('div', { class: 'grid-2' },
       field({ label: partyFieldLabel, control: partyPicker.node }),
       field({
         label: t('common.date'),
-        control: dateInput({ value: draft.date, onChange: (value) => { draft.date = value || ''; } }),
+        control: dateInput({
+          value: draft.date,
+          onChange: (value) => {
+            draft.date = value || '';
+            applyDueDate();
+          },
+        }),
       })),
     isPurchaseSide || docType === 'sale'
       ? el('div', { class: 'grid-2' },
         field({
           label: t('documents.dueDate'),
-          control: dueDateInput = dateInput({ value: draft.dueDate || '', allowClear: true, onChange: (value) => { draft.dueDate = value || ''; } }),
+          control: dueDateInput = dateInput({
+            value: draft.dueDate || '',
+            allowClear: true,
+            onChange: (value) => {
+              draft.dueDate = value || '';
+              dueDateTouched = true;
+            },
+          }),
           hint: t(isPurchaseSide ? 'documents.dueDateHintPurchase' : 'documents.dueDateHint'),
         }),
         field({
@@ -751,14 +771,20 @@ export async function renderDetail(ctx) {
     ),
   }));
 
-  const info = el('div', { class: 'info-grid' },
+  const single = documentRemaining(document, dataset.payments, { chequeBalanceAt: settings.private.chequeBalanceAt });
+  const infoCells = [
     infoCell(t('documents.number'), document.number),
     infoCell(t('common.date'), fmtDate(document.date)),
     infoCell(t('documents.dueDate'), document.dueDate ? fmtDate(document.dueDate) : '—'),
     infoCell(t(PURCHASE_TYPES.includes(document.type) ? 'parties.supplierLabel' : 'parties.customerLabel'), party ? party.name : t('common.unknown')),
-    infoCell(t('documents.paidNow'), money(document.paidNow || 0)),
-    infoCell(t('documents.remaining'), money(documentRemaining(document, dataset.payments, { chequeBalanceAt: settings.private.chequeBalanceAt }).remaining)),
+    infoCell(t('documents.paidNow'), money(single.paidNow)),
+  ];
+  // the same three terms the printed invoice shows, in the same order, from the same function
+  if (single.allocated) infoCells.push(infoCell(t('documents.paidByVouchers'), money(single.allocated)));
+  infoCells.push(
+    infoCell(t('documents.remaining'), money(single.remaining)),
     infoCell(t('common.total'), money(totals.total)));
+  const info = el('div', { class: 'info-grid' }, ...infoCells);
   container.appendChild(card({ title: t('common.details'), children: info }));
 
   const linesTable = dataTable({
