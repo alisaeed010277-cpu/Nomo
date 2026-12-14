@@ -143,8 +143,10 @@ export function buildInvoicePlan({ document, party, items, settings, balance, di
   ];
   if (totals.discountTotal) summary.push({ label: 'الخصم (جنيه)', value: moneyText(-totals.discountTotal, digits) });
   summary.push({ label: 'الصافي', value: moneyText(totals.total, digits), strong: true, color: '#082820' });
-  if (document.paidNow) {
-    summary.push({ label: `مدفوع الآن (${METHOD_LABEL[document.paidMethod || 'cash'] || ''})`, value: moneyText(document.paidNow, digits) });
+  if (document.paidNow || allocated) {
+    // the printed «المتبقي» is the same number the screen shows: total − paidNow − allocations
+    if (document.paidNow) summary.push({ label: `مدفوع الآن (${METHOD_LABEL[document.paidMethod || 'cash'] || ''})`, value: moneyText(document.paidNow, digits) });
+    if (allocated) summary.push({ label: 'مسدّد بسندات', value: moneyText(allocated, digits) });
     summary.push({ label: 'المتبقي', value: moneyText(totals.total - Math.trunc(document.paidNow || 0) - Math.trunc(allocated || 0), digits), strong: true });
   }
   if (balance && profile.showInvoiceBalances !== false) {

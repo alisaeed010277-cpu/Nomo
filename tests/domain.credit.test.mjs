@@ -53,17 +53,18 @@ function sale(id, partyId, date, dueDate, qty3, unitPrice) {
   };
 }
 
-test('an invoice is overdue only after its due date, and the oldest is paid first', () => {
+test('an invoice is overdue only after its due date; an unallocated payment is credit', () => {
   const documents = [
     sale('s1', 'c1', '2026-01-01', '2026-01-10', 100000, 1000),
     sale('s2', 'c1', '2026-01-05', '2026-01-20', 100000, 1000),
   ];
   const payments = [{ id: 'p1', partyId: 'c1', role: 'customer', direction: 'in', amount: 50000, discount: 0, method: 'cash', accountId: 'cash', date: '2026-01-11' }];
   const aging = computeAging({ partyId: 'c1', role: 'customer', documents, payments, openingBalances: [], asOf: '2026-01-25' });
-  // the 50000 credit goes to the oldest invoice first: 50000 left there, all of the second
-  assert.equal(aging.total, 150000);
+  // nothing was pointed at an invoice, so both keep their own remaining and the 50000 is credit
+  assert.equal(aging.total, 200000);
+  assert.equal(aging.creditRemaining, 50000);
   const first = aging.items.find((row) => row.number === 's1');
-  assert.equal(first.remaining, 50000);
+  assert.equal(first.remaining, 100000);
   assert.equal(first.daysOverdue, 15);
   assert.equal(first.bucket, 'd8_30');
   const second = aging.items.find((row) => row.number === 's2');

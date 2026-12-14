@@ -4,6 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   computeDocumentTotals, computePartyBalances, computeAging, computeAccountBalances, buildStatement,
+  documentRemaining, autoAllocate, planAllocationRepair,
 } from '../js/domain/ledger.js';
 
 const base = { deletedAt: null, status: 'posted' };
@@ -85,17 +86,112 @@ test('the two sides of one party are never netted', () => {
   assert.equal(entry.supplier, 4000);
 });
 
-test('aging applies unallocated credit to the oldest invoices first', () => {
+test('an unallocated payment is party credit, not a settled invoice', () => {
   const documents = [
     doc({ id: 's1', type: 'sale', partyId: 'p1', division: 'feed', date: '2026-01-01', dueDate: '2026-01-01', number: 'FD-S-A-0001', lines: [{ itemId: 'i1', qty3: 1000, unit: 'كيلو', unitPrice: 10000, discountType: 'amount', discountValue: 0 }] }),
     doc({ id: 's2', type: 'sale', partyId: 'p1', division: 'feed', date: '2026-02-01', dueDate: '2026-03-01', number: 'FD-S-A-0002', lines: [{ itemId: 'i1', qty3: 1000, unit: 'كيلو', unitPrice: 5000, discountType: 'amount', discountValue: 0 }] }),
   ];
   const payments = [{ id: 'pay1', partyId: 'p1', role: 'customer', direction: 'in', amount: 10000, discount: 0, date: '2026-02-10' }];
   const aging = computeAging({ partyId: 'p1', role: 'customer', documents, payments, openingBalances: [], asOf: '2026-02-15' });
-  assert.equal(aging.total, 5000);
-  assert.equal(aging.buckets.notDue, 5000);
-  assert.equal(aging.items.length, 1);
-  assert.equal(aging.items[0].documentId, 's2');
+  // the invoice keeps its own remaining: only money pointed at it settles it
+  assert.equal(aging.total, 15000);
+  assert.equal(aging.items.length, 2);
+  assert.equal(aging.items.find((row) => row.documentId === 's1').remaining, 10000);
+  assert.equal(aging.items.find((row) => row.documentId === 's2').remaining, 5000);
+  // the money shows once, as the party's unallocated credit
+  assert.equal(aging.creditRemaining, 10000);
+});
+
+test('one formula: total − paidNow − allocations, and an allocation settles its invoice', () => {
+  const documents = [
+    doc({ id: 's1', type: 'sale', partyId: 'p1', division: 'feed', date: '2026-01-01', paidNow: 2000, lines: [{ itemId: 'i1', qty3: 1000, unit: 'كيلو', unitPrice: 10000, discountType: 'amount', discountValue: 0 }] }),
+    doc({ id: 's2', type: 'sale', partyId: 'p1', division: 'feed', date: '2026-02-01', lines: [{ itemId: 'i1', qty3: 1000, unit: 'كيلو', unitPrice: 5000, discountType: 'amount', discountValue: 0 }] }),
+  ];
+  const payments = [{ id: 'pay1', partyId: 'p1', role: 'customer', direction: 'in', amount: 3000, discount: 0, date: '2026-02-10', allocations: [{ documentId: 's2', amount: 3000 }] }];
+  const first = documentRemaining(documents[0], payments);
+  const second = documentRemaining(documents[1], payments);
+  assert.equal(first.remaining, 8000);   // 10000 − 2000 paidNow, no allocation
+  assert.equal(second.remaining, 2000);  // 5000 − 3000 allocated
+  const aging = computeAging({ partyId: 'p1', role: 'customer', documents, payments, openingBalances: [], asOf: '2026-02-15' });
+  assert.equal(aging.items.find((row) => row.documentId === 's1').remaining, first.remaining);
+  assert.equal(aging.items.find((row) => row.documentId === 's2').remaining, second.remaining);
+  assert.equal(aging.creditRemaining, 0);  // every piaster of the voucher is pointed at an invoice
+});
+
+test('auto-allocation fills oldest first and never exceeds the amount or an invoice', () => {
+  const open = [{ documentId: 'a', remaining: 24000 }, { documentId: 'b', remaining: 10000 }];
+  assert.deepEqual(autoAllocate(open, 10000), [{ documentId: 'a', amount: 10000 }]);
+  assert.deepEqual(autoAllocate(open, 30000), [{ documentId: 'a', amount: 24000 }, { documentId: 'b', amount: 6000 }]);
+  assert.deepEqual(autoAllocate(open, 50000), [{ documentId: 'a', amount: 24000 }, { documentId: 'b', amount: 10000 }]);
+  assert.deepEqual(autoAllocate(open, 0), []);
+  assert.deepEqual(autoAllocate([{ documentId: 'c', remaining: 0 }], 5000), []);
+});
+
+test('auto-allocation starts at the oldest invoice, then its own number, never the record id', () => {
+  const open = [
+    { documentId: 'zzz-written-last', number: 'FD-S-A-0003', date: '2026-11-01', remaining: 30000 },
+    { documentId: 'aaa-written-first', number: 'FD-S-A-0001', date: '2026-11-01', remaining: 10000 },
+    { documentId: 'mmm', number: 'FD-S-A-0002', date: '2026-11-01', remaining: 20000 },
+  ];
+  assert.deepEqual(autoAllocate(open, 25000), [
+    { documentId: 'aaa-written-first', amount: 10000 },
+    { documentId: 'mmm', amount: 15000 },
+  ]);
+  // an earlier date wins even when its number is larger
+  const mixed = [
+    { documentId: 'newer', number: 'FD-S-A-0001', date: '2026-12-01', remaining: 10000 },
+    { documentId: 'older', number: 'FD-S-A-0009', date: '2026-11-01', remaining: 10000 },
+  ];
+  assert.deepEqual(autoAllocate(mixed, 10000), [{ documentId: 'older', amount: 10000 }]);
+});
+
+test('a voucher larger than the open invoices settles all of them and the rest stays party credit', () => {
+  const documents = [doc({
+    id: 's1', type: 'sale', partyId: 'p1', division: 'feed', date: '2026-11-01', number: 'FD-S-A-0001',
+    lines: [{ itemId: 'i1', qty3: 1000, unit: 'كيلو', unitPrice: 33049, discountType: 'amount', discountValue: 0 }],
+  })];
+  const credit = { id: 'pay0', partyId: 'p1', role: 'customer', direction: 'in', amount: 30000, discount: 0, date: '2026-10-01', allocations: [] };
+  const voucher = { id: 'pay1', partyId: 'p1', role: 'customer', direction: 'in', amount: 70000, discount: 0, date: '2026-11-10', allocations: [] };
+  const before = computeAging({ partyId: 'p1', role: 'customer', documents, payments: [credit], openingBalances: [], asOf: '2026-11-15' });
+  assert.equal(before.total, 33049);
+  assert.equal(before.creditRemaining, 30000);
+  const open = before.items.filter((item) => item.kind === 'document');
+  const allocations = autoAllocate(open, 70000);
+  assert.deepEqual(allocations, [{ documentId: 's1', amount: 33049 }]);
+  const after = computeAging({
+    partyId: 'p1', role: 'customer', documents,
+    payments: [credit, { ...voucher, allocations }], openingBalances: [], asOf: '2026-11-15',
+  });
+  assert.equal(after.total, 0);
+  assert.equal(after.creditRemaining, 66951); // 30000 old credit + 70000 − 33049
+});
+
+test('repair spreads unallocated money onto open invoices oldest first and leaves the balance alone', () => {
+  const documents = [
+    doc({
+      id: 's1', type: 'sale', partyId: 'p1', division: 'feed', date: '2026-11-01', number: 'FD-S-A-0001',
+      lines: [{ itemId: 'i1', qty3: 1000, unit: 'كيلو', unitPrice: 10000, discountType: 'amount', discountValue: 0 }],
+    }),
+    doc({
+      id: 's2', type: 'sale', partyId: 'p1', division: 'feed', date: '2026-11-05', number: 'FD-S-A-0002',
+      lines: [{ itemId: 'i1', qty3: 1000, unit: 'كيلو', unitPrice: 20000, discountType: 'amount', discountValue: 0 }],
+    }),
+  ];
+  const payments = [{ id: 'pay1', partyId: 'p1', role: 'customer', direction: 'in', amount: 12000, discount: 0, date: '2026-11-10', allocations: [] }];
+  const plan = planAllocationRepair({ partyId: 'p1', role: 'customer', documents, payments, openingBalances: [], asOf: '2026-11-15' });
+  assert.equal(plan.totalToApply, 12000);
+  assert.deepEqual(plan.rows[0].allocations.map((row) => [row.documentId, row.amount]), [['s1', 10000], ['s2', 2000]]);
+  assert.equal(plan.openBefore, 30000);
+  assert.equal(plan.openAfter, 18000);
+  assert.equal(plan.unallocatedBefore, 12000);
+  assert.equal(plan.unallocatedAfter, 0);
+  const balance = (list) => computePartyBalances({ parties: [{ id: 'p1' }], openingBalances: [], documents, payments: list }).get('p1').customer;
+  const applied = [{ ...payments[0], allocations: plan.rows[0].allocations.map((row) => ({ documentId: row.documentId, amount: row.amount })) }];
+  assert.equal(balance(applied), balance(payments));
+  // nothing to do when every invoice is already settled
+  const none = planAllocationRepair({ partyId: 'p1', role: 'customer', documents: [], payments, openingBalances: [], asOf: '2026-11-15' });
+  assert.equal(none.rows.length, 0);
+  assert.equal(none.totalToApply, 0);
 });
 
 test('aging buckets follow due dates', () => {

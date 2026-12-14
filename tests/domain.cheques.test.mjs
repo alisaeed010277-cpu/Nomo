@@ -124,8 +124,12 @@ test('aging ignores a cheque the chosen mode does not count', () => {
   const documents = [{ id: 's1', type: 'sale', division: 'feed', partyId: 'c1', date: '2026-01-01', dueDate: '2026-01-05', createdAt: '2026-01-01T00:00:00.000Z', status: 'posted', paidNow: 0, invoiceDiscount: { type: 'amount', value: 0 }, lines: [{ itemId: 'i1', qty3: 200000, unitPrice: 1000, unit: 'شيكارة', index: 0 }] }];
   const payments = [chequePayment()];
   const base = { partyId: 'c1', role: 'customer', documents, payments, openingBalances: [], asOf: '2026-02-01' };
-  assert.equal(computeAging(base, { chequeBalanceAt: 'receipt' }).total, 100000);
+  // the invoice's own remaining does not depend on the cheque mode: the cheque is credit
+  assert.equal(computeAging(base, { chequeBalanceAt: 'receipt' }).total, 200000);
   assert.equal(computeAging(base, { chequeBalanceAt: 'clearing' }).total, 200000);
+  // and the cheque shows once, as the party's credit, only in the mode that counts it
+  assert.equal(computeAging(base, { chequeBalanceAt: 'receipt' }).creditRemaining, 100000);
+  assert.equal(computeAging(base, { chequeBalanceAt: 'clearing' }).creditRemaining, 0);
 });
 
 test('cheque alerts separate received from issued and count the urgent ones', () => {

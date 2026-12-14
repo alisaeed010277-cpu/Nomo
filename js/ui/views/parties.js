@@ -1,6 +1,7 @@
 // Customers and suppliers: one set of components parameterised by role.
 
-import { computePartyBalances, computeAging, computeDocumentTotals } from '../../domain/ledger.js';
+import { computePartyBalances, computeAging, computeDocumentTotals, planAllocationRepair } from '../../domain/ledger.js';
+import { chequeCountsForParty, normaliseChequeMode } from '../../domain/cheques.js';
 import { creditDaysFor, DEFAULT_CREDIT_DAYS } from '../../domain/credit.js';
 import { can } from '../../auth/permissions.js';
 import { normalizeArabic } from '../../domain/search.js';
@@ -274,6 +275,55 @@ export async function openEditor(ctx, { role, division, party }) {
   });
 }
 
+/**
+ * Shows the exact allocations that would put already-collected money onto the open invoices,
+ * then writes them as ordinary allocations when he presses the button. It never runs by itself.
+ */
+function openDistribution(ctx, party, role, plan) {
+  const body = el('div');
+  body.appendChild(el('p', { class: 'muted' }, t('parties.distributeHint')));
+  body.appendChild(el('p', { class: 'muted' }, t('parties.distributeBefore', {
+    open: money(plan.openBefore), credit: money(plan.unallocatedBefore),
+  })));
+  body.appendChild(el('p', {}, t('parties.distributeAfter', {
+    open: money(plan.openAfter), credit: money(plan.unallocatedAfter),
+  })));
+  for (const row of plan.rows) {
+    body.appendChild(sectionTitle(`${row.number || t('parties.collection')} · ${fmtDate(row.date)} · ${money(row.applied)}`));
+    for (const allocation of row.allocations) {
+      body.appendChild(el('div', { class: 'alloc-row' },
+        el('span', { class: 'alloc-row__label' }, `${allocation.number} · ${fmtDate(allocation.date)}`),
+        el('span', { class: 'muted' }, money(allocation.amount))));
+    }
+  }
+  openSheet({
+    title: t('parties.distributeTitle'),
+    content: body,
+    size: 'tall',
+    actions: [
+      { label: t('common.cancel'), onClick: () => {} },
+      {
+        label: t('parties.distributeApply'),
+        primary: true,
+        closeOnClick: false,
+        onClick: async () => {
+          let applied = 0;
+          for (const row of plan.rows) {
+            const allocations = [...row.existing, ...row.allocations.map((allocation) => ({
+              documentId: allocation.documentId, amount: allocation.amount,
+            }))];
+            await ctx.store.update('payments', row.paymentId, { allocations }, { summary: t('parties.distributeSummary') });
+            applied += row.applied;
+          }
+          closeTopSheet();
+          toast(t('parties.distributed', { amount: money(applied), count: digits(plan.invoiceCount) }), { tone: 'success' });
+          ctx.rerender();
+        },
+      },
+    ],
+  });
+}
+
 export async function renderDetail(ctx) {
   const { store, route, container, navigate } = ctx;
   const party = await store.get('parties', route.id);
@@ -304,6 +354,15 @@ export async function renderDetail(ctx) {
     .filter((payment) => payment.partyId === party.id)
     .sort((a, b) => (a.date < b.date ? 1 : -1));
 
+  const repair = planAllocationRepair({
+    partyId: party.id,
+    role,
+    documents: dataset.documents,
+    payments: dataset.payments,
+    openingBalances: dataset.openingBalances,
+    asOf: today(),
+  }, chequeOptions);
+
   container.appendChild(pageHeader({
     title: party.name,
     subtitle: `${t(`divisions.${party.division}`)}${party.phone ? ` · ${digits(party.phone)}` : ''}`,
@@ -311,6 +370,7 @@ export async function renderDetail(ctx) {
       button({ label: t('common.edit'), tone: 'ghost', onClick: () => openEditor(ctx, { role, division: party.division, party }) }),
       button({ label: t('parties.openingBalance'), tone: 'ghost', onClick: () => openOpeningBalance(ctx, party, role) }),
       button({ label: t('parties.statement'), tone: 'ghost', onClick: () => openStatement(ctx, party, role, documents, payments, dataset) }),
+      ...(repair.rows.length ? [button({ label: t('parties.distribute'), tone: 'ghost', onClick: () => openDistribution(ctx, party, role, repair) })] : []),
       button({
         label: t('common.delete'),
         tone: 'danger',
@@ -447,14 +507,17 @@ async function openOpeningBalance(ctx, party, role) {
 }
 
 /** Every movement on the party's account in date order, with a running balance. */
-export function statementMovements({ party, role, documents, payments, dataset }) {
+export function statementMovements({ party, role, documents, payments, dataset, chequeBalanceAt }) {
+  const mode = normaliseChequeMode(chequeBalanceAt);
   const rows = [];
   const openingRow = (dataset.openingBalances || []).find((row) => row.partyId === party.id && row.role === role);
   const opening = openingRow ? openingRow.amount : 0;
   if (openingRow) {
+    // a supplier's positive opening balance is money we owe them, so it sits on the credit side
+    const openingCredit = role === 'supplier' ? opening > 0 : opening < 0;
     rows.push({
       date: openingRow.date || '', label: t('parties.openingBalance'), reference: '—',
-      debit: opening > 0 ? opening : 0, credit: opening < 0 ? -opening : 0, balance: opening,
+      debit: openingCredit ? 0 : Math.abs(opening), credit: openingCredit ? Math.abs(opening) : 0, balance: opening,
     });
   }
   const entries = [];
@@ -470,20 +533,46 @@ export function statementMovements({ party, role, documents, payments, dataset }
       debit: isDebit ? totals.total : 0,
       credit: isDebit ? 0 : totals.total,
     });
+    // Money handed over with the invoice itself is a movement like any other. Without this
+    // row the statement's closing balance drifts from the party balance by exactly the amount
+    // paid at invoice time.
+    const paidNow = Math.trunc(document.paidNow || 0);
+    if (paidNow) {
+      const isInvoice = document.type === 'sale' || document.type === 'purchase';
+      entries.push({
+        date: document.date,
+        label: t(isInvoice ? 'parties.paidWithInvoice' : 'parties.refundedWithDocument'),
+        reference: document.number || '',
+        debit: isDebit ? 0 : paidNow,
+        credit: isDebit ? paidNow : 0,
+      });
+    }
   }
   for (const payment of payments) {
+    const amount = Math.trunc(payment.amount || 0);
+    const discount = Math.trunc(payment.discount || 0);
+    const counted = chequeCountsForParty(payment, mode);
+    const isCreditRow = payment.direction === 'in';
+    // The discount rides on the side that reduces the balance, exactly as the party balance
+    // counts it; a cheque that does not count yet moves nothing and is shown for the record.
+    const reduces = role === 'customer' ? isCreditRow : !isCreditRow;
+    const moved = counted ? (reduces ? amount + discount : amount) : 0;
     entries.push({
       date: payment.date,
-      label: t(payment.direction === 'in' ? 'parties.collection' : 'parties.supplierPayment'),
+      label: t(counted
+        ? (payment.direction === 'in' ? 'parties.collection' : 'parties.supplierPayment')
+        : 'parties.unclearedChequeRow'),
       reference: payment.number || '',
-      debit: payment.direction === 'in' ? 0 : payment.amount,
-      credit: payment.direction === 'in' ? payment.amount : 0,
+      debit: isCreditRow ? 0 : moved,
+      credit: isCreditRow ? moved : 0,
     });
   }
   entries.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
   let running = opening;
   for (const entry of entries) {
-    running += entry.debit - entry.credit;
+    // the running balance reads from the party's side: positive means they owe us (customer)
+    // or we owe them (supplier), which is how the party balance is quoted everywhere else
+    running += role === 'supplier' ? entry.credit - entry.debit : entry.debit - entry.credit;
     rows.push({ ...entry, balance: running });
   }
   return { rows, opening, closing: running };
@@ -492,7 +581,7 @@ export function statementMovements({ party, role, documents, payments, dataset }
 /** The statement as a document: preview it, print it, share it, or take it to Excel. */
 export async function openStatement(ctx, party, role, documents, payments, dataset) {
   const settings = await ctx.store.settings();
-  const { rows, opening, closing } = statementMovements({ party, role, documents, payments, dataset });
+  const { rows, opening, closing } = statementMovements({ party, role, documents, payments, dataset, chequeBalanceAt: settings.private.chequeBalanceAt });
   const dated = rows.filter((row) => row.date);
   const period = dated.length
     ? t('parties.statementPeriod', { from: fmtDate(dated[0].date), to: fmtDate(dated[dated.length - 1].date) })

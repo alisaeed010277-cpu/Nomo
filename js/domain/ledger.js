@@ -154,9 +154,13 @@ export const AGING_BUCKETS = ['notDue', 'd1_7', 'd8_30', 'd31_60', 'd61plus'];
  * This is what the invoice's «المتبقي» is measured against: a voucher that points at an
  * invoice settles it, and deleting that voucher gives the amount back.
  */
-export function allocationsByDocument(payments) {
+export function allocationsByDocument(payments, options = {}) {
+  const mode = normaliseChequeMode(options.chequeBalanceAt);
   const map = new Map();
   for (const payment of payments || []) {
+    // the same rule that decides whether a voucher counts for the party balance decides
+    // whether its allocation settles an invoice: a pending cheque in «عند التحصيل» does neither
+    if (!chequeCountsForParty(payment, mode)) continue;
     for (const allocation of payment.allocations || []) {
       const amount = Math.trunc((allocation && allocation.amount) || 0);
       if (!allocation || !allocation.documentId || amount <= 0) continue;
@@ -164,6 +168,121 @@ export function allocationsByDocument(payments) {
     }
   }
   return map;
+}
+
+/**
+ * Spreads a voucher amount over open invoices, oldest first, never beyond an invoice's own
+ * remaining and never beyond the amount. Any leftover stays unallocated.
+ */
+/** The invoice's own sequence: the digits at the end of its number, e.g. FD-S-A-0012 -> 12. */
+function numberSequence(item) {
+  const match = String((item && item.number) || '').match(/(\d+)\s*$/);
+  return match ? Number(match[1]) : Number.POSITIVE_INFINITY;
+}
+
+/**
+ * Oldest invoice first, then the invoice's own number sequence. Never the record id: an id is
+ * an accident of when the row was written, so sorting by it hands the oldest debt to whichever
+ * invoice happened to be created last.
+ */
+export function compareOpenItems(a, b) {
+  const dateA = String((a && a.date) || '');
+  const dateB = String((b && b.date) || '');
+  if (dateA !== dateB) return dateA < dateB ? -1 : 1;
+  const seqA = numberSequence(a);
+  const seqB = numberSequence(b);
+  if (seqA !== seqB) return seqA < seqB ? -1 : 1;
+  const numA = String((a && a.number) || '');
+  const numB = String((b && b.number) || '');
+  if (numA !== numB) return numA < numB ? -1 : 1;
+  return 0;
+}
+
+export function autoAllocate(openItems, amount) {
+  let left = Math.max(0, Math.trunc(amount || 0));
+  const rows = [];
+  const ordered = [...(openItems || [])].sort(compareOpenItems);
+  for (const item of ordered) {
+    if (left <= 0) break;
+    const take = Math.min(left, Math.max(0, Math.trunc(item.remaining || 0)));
+    if (take <= 0) continue;
+    rows.push({ documentId: item.documentId, amount: take });
+    left -= take;
+  }
+  return rows;
+}
+
+/**
+ * THE one source of «كم بقي على هذه الفاتورة»: total − paidNow − every live allocation
+ * pointing at it. Every screen that names an invoice reads this; the party's unallocated
+ * credit is a separate number and never silently settles an invoice.
+ */
+export function documentRemaining(document, payments, options = {}) {
+  const totals = computeDocumentTotals(document);
+  const allocated = allocationsByDocument(payments, options).get(document.id) || 0;
+  const paidNow = Math.trunc(document.paidNow || 0);
+  return { total: totals.total, paidNow, allocated, remaining: totals.total - paidNow - allocated };
+}
+
+/**
+ * A real book can already hold money that was collected but never pointed at an invoice, while
+ * the invoices it belongs to still show as owing. This builds the ordinary allocations that
+ * would settle those invoices oldest-first, payment by payment. It changes nothing: the caller
+ * shows it, the user applies it. No migration ever runs this on its own.
+ */
+export function planAllocationRepair({ partyId, role, documents, payments, openingBalances, asOf }, options = {}) {
+  const mode = normaliseChequeMode(options.chequeBalanceAt);
+  const aging = computeAging({ partyId, role, documents, payments, openingBalances, asOf }, options);
+  const open = aging.items
+    .filter((item) => item.kind === 'document')
+    .map((item) => ({ documentId: item.documentId, number: item.number, date: item.date, remaining: item.remaining }))
+    .sort(compareOpenItems);
+  const openBefore = open.reduce((sum, item) => sum + item.remaining, 0);
+  const money = [];
+  for (const payment of payments || []) {
+    if (payment.partyId !== partyId || payment.role !== role) continue;
+    // only money that actually came in against this role's side of the account can be spread
+    const reduces = role === 'customer' ? payment.direction === 'in' : payment.direction === 'out';
+    if (!reduces) continue;
+    if (!chequeCountsForParty(payment, mode)) continue;
+    const existing = (payment.allocations || [])
+      .filter((row) => row && row.documentId)
+      .map((row) => ({ documentId: row.documentId, amount: Math.trunc(row.amount || 0) }));
+    const pointed = existing.reduce((sum, row) => sum + Math.max(0, row.amount), 0);
+    const free = Math.max(0, Math.trunc(payment.amount || 0) - pointed);
+    if (free <= 0) continue;
+    money.push({ paymentId: payment.id, number: payment.number || '', date: payment.date || '', free, existing });
+  }
+  money.sort((a, b) => (a.date === b.date ? 0 : a.date < b.date ? -1 : 1));
+  const rows = [];
+  let left = 0;
+  for (const payment of money) {
+    let available = payment.free;
+    const allocations = [];
+    for (const invoice of open) {
+      if (available <= 0) break;
+      if (invoice.remaining <= 0) continue;
+      const take = Math.min(available, invoice.remaining);
+      allocations.push({ documentId: invoice.documentId, number: invoice.number, date: invoice.date, amount: take });
+      invoice.remaining -= take;
+      available -= take;
+    }
+    if (allocations.length === 0) {
+      left += payment.free;
+      continue;
+    }
+    rows.push({ ...payment, allocations, applied: payment.free - available });
+    left += available;
+  }
+  return {
+    rows,
+    totalToApply: rows.reduce((sum, row) => sum + row.applied, 0),
+    invoiceCount: new Set(rows.flatMap((row) => row.allocations.map((allocation) => allocation.documentId))).size,
+    openBefore,
+    openAfter: open.reduce((sum, item) => sum + Math.max(0, item.remaining), 0),
+    unallocatedBefore: money.reduce((sum, payment) => sum + payment.free, 0),
+    unallocatedAfter: left,
+  };
 }
 
 export function computeAging({ partyId, role, documents, payments, openingBalances, asOf }, options = {}) {
@@ -178,10 +297,11 @@ export function computeAging({ partyId, role, documents, payments, openingBalanc
   for (const payment of payments || []) {
     if (payment.partyId !== partyId || payment.role !== role) continue;
     let pointed = 0;
+    const counted = chequeCountsForParty(payment, mode);
     for (const allocation of payment.allocations || []) {
       const amount = Math.trunc((allocation && allocation.amount) || 0);
       if (!allocation || !allocation.documentId || amount <= 0) continue;
-      allocated.set(allocation.documentId, (allocated.get(allocation.documentId) || 0) + amount);
+      if (counted) allocated.set(allocation.documentId, (allocated.get(allocation.documentId) || 0) + amount);
       pointed += amount;
     }
     allocatedOfPayment.set(payment.id, pointed);
@@ -214,7 +334,7 @@ export function computeAging({ partyId, role, documents, payments, openingBalanc
       remaining: totals.total - paid,
     });
   }
-  items.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+  items.sort(compareOpenItems);
   let credit = 0;
   for (const payment of payments || []) {
     if (payment.partyId !== partyId || payment.role !== role) continue;
@@ -223,12 +343,10 @@ export function computeAging({ partyId, role, documents, payments, openingBalanc
     const isCredit = role === 'customer' ? payment.direction === 'in' : payment.direction === 'out';
     credit += isCredit ? amount : -amount;
   }
-  for (const item of items) {
-    if (credit <= 0) break;
-    const applied = Math.min(credit, Math.max(0, item.remaining));
-    item.remaining -= applied;
-    credit -= applied;
-  }
+  // An invoice is settled by money pointed at it, not by leftover credit: the party's
+  // unallocated credit stays a party-level number (creditRemaining) so that the invoice's
+  // «المتبقي» is the same figure on every screen.
+
   const buckets = { notDue: 0, d1_7: 0, d8_30: 0, d31_60: 0, d61plus: 0 };
   let total = 0;
   let overdueTotal = 0;

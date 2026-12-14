@@ -3,7 +3,7 @@
 // open invoices. A cheque carries its number, bank and due date and stays pending until
 // it is cleared from the cheques screen.
 
-import { computeAging } from '../../domain/ledger.js';
+import { computeAging, autoAllocate } from '../../domain/ledger.js';
 import { PAYMENT_METHODS, METHOD_ACCOUNT_KINDS } from '../../domain/cheques.js';
 import { t } from '../../i18n/ar.js';
 import { money, date as fmtDate, today, digits } from '../format.js';
@@ -138,6 +138,9 @@ async function previewReceipt(ctx, payment, party) {
 export async function openPaymentSheet(ctx, { division, partyId, direction }) {
   const { store } = ctx;
   const dataset = await store.loadDataset();
+  const settings = await store.settings();
+  // the allocation rows must use the same cheque rule as the party balance
+  const chequeOptions = { chequeBalanceAt: settings.private.chequeBalanceAt };
   const draft = {
     division,
     partyId: partyId || null,
@@ -282,18 +285,7 @@ export async function openPaymentSheet(ctx, { division, partyId, direction }) {
   // The first manual edit stops the automatic pass for this voucher: his numbers win.
   let allocationTouched = false;
 
-  function autoAllocations(open) {
-    let left = Math.max(0, Math.trunc(draft.amount || 0));
-    const rows = [];
-    for (const invoice of open) {
-      if (left <= 0) break;
-      const take = Math.min(left, Math.max(0, invoice.remaining));
-      if (take <= 0) continue;
-      rows.push({ documentId: invoice.documentId, amount: take });
-      left -= take;
-    }
-    return rows;
-  }
+
 
   function allocatedTotal() {
     return draft.allocations.reduce((sum, row) => sum + Math.max(0, Math.trunc(row.amount || 0)), 0);
@@ -321,14 +313,14 @@ export async function openPaymentSheet(ctx, { division, partyId, direction }) {
       payments: dataset.payments,
       openingBalances: dataset.openBalances || dataset.openingBalances,
       asOf: today(),
-    });
+    }, chequeOptions);
     const open = aging.items.filter((item) => item.kind === 'document');
     if (open.length === 0) {
       draft.allocations = [];
       allocationsNode.appendChild(el('p', { class: 'muted' }, t('payments.noOpenInvoices')));
       return;
     }
-    if (!allocationTouched) draft.allocations = autoAllocations(open);
+    if (!allocationTouched) draft.allocations = autoAllocate(open, draft.amount);
     allocationsNode.appendChild(sectionTitle(t('payments.allocate')));
     allocationsNode.appendChild(el('p', { class: 'muted' }, t(allocationTouched ? 'payments.allocateHint' : 'payments.allocateAutoHint')));
     for (const invoice of open) {
