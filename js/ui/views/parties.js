@@ -261,7 +261,7 @@ export async function openEditor(ctx, { role, division, party }) {
               toast(t('parties.updated'), { tone: 'success' });
             } else {
               await store.create('parties', { ...draft, nameNormalized: normalizeArabic(draft.name), linkGroupId: null });
-              toast(t('parties.created'), { tone: 'success' });
+              toast(t(draft.isSupplier && !draft.isCustomer ? 'parties.createdSupplier' : 'parties.createdCustomer'), { tone: 'success' });
             }
             afterSave(ctx, draft.isSupplier && !draft.isCustomer ? 'suppliers' : 'customers');
           } catch (error) {
@@ -493,7 +493,6 @@ export function statementMovements({ party, role, documents, payments, dataset }
 export async function openStatement(ctx, party, role, documents, payments, dataset) {
   const settings = await ctx.store.settings();
   const { rows, opening, closing } = statementMovements({ party, role, documents, payments, dataset });
-  const digitsOption = settings.private.digits;
   const dated = rows.filter((row) => row.date);
   const period = dated.length
     ? t('parties.statementPeriod', { from: fmtDate(dated[0].date), to: fmtDate(dated[dated.length - 1].date) })
@@ -525,7 +524,6 @@ export async function openStatement(ctx, party, role, documents, payments, datas
     overdue: { amount: ageing.overdueTotal || 0, maxDays: ageing.maxDaysOverdue || 0 },
     pendingCheques,
     scope: `${t(`divisions.${party.division}`)} · ${role === 'supplier' ? t('parties.supplier') : t('parties.customer')}`,
-    digits: digitsOption,
   });
   const name = party.name || '';
   return openDocumentPreview({
@@ -537,7 +535,7 @@ export async function openStatement(ctx, party, role, documents, payments, datas
     partyPhone: party.phone || '',
     shareText: `${t('parties.statement')} · ${name}`,
     xlsx: () => {
-      const sheet = statementSheet({ party, movements: rows, opening, closing, digits: digitsOption });
+      const sheet = statementSheet({ party, movements: rows, opening, closing });
       sheet.titleBlock = {
         company: settings.public.businessName || t('app.name'),
         title: `${t('parties.statement')} · ${name}`,

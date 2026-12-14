@@ -194,7 +194,9 @@ export function buildWorkbook({ sheets, title = 'تقرير', rightToLeft = true
         const value = cell && typeof cell === 'object' && 'value' in cell ? cell : { value: cell };
         const type = value.type || (columns[index] && columns[index].type) || 'text';
         const base = type === 'number' ? STYLE.money : type === 'date' ? STYLE.date : STYLE.text;
-        const style = value.style || (zebra ? (type === 'number' ? STYLE.zebraMoney : STYLE.zebraText) : base);
+        // a date cell must keep the date style on every row: the zebra text style is
+        // General, which shows the raw serial number (46370 instead of 14/12/2026)
+        const style = value.style || (type === 'date' ? STYLE.date : zebra ? (type === 'number' ? STYLE.zebraMoney : STYLE.zebraText) : base);
         return cellXml(`${columnName(index)}${number}`, { ...value, type, style });
       }).join('');
       return `<row r="${number}" ht="20" customHeight="1">${cells}</row>`;

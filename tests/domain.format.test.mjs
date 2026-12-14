@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   dateTextFromIso, parseDateText, groupDateDigits, date, money, qty, percent,
-  setDigitStyle, digits, balanceWords, monthLabel, addDays, endOfMonth,
+  digits, balanceWords, monthLabel, addDays, endOfMonth,
 } from '../js/ui/format.js';
 
 test('dates are shown and typed as dd/mm/yyyy', () => {
@@ -45,13 +45,11 @@ test('digits are grouped as they are typed', () => {
   assert.equal(groupDateDigits('13122026'), '13/12/2026');
 });
 
-test('the Arabic-Indic digit setting only changes presentation', () => {
-  setDigitStyle('arabic');
-  assert.equal(dateTextFromIso('2026-12-13'), '١٣/١٢/٢٠٢٦');
-  assert.equal(digits('123'), '١٢٣');
-  assert.equal(parseDateText('١٣/١٢/٢٠٢٦'), '2026-12-13');
-  setDigitStyle('western');
+test('one numbering system: Western digits with Western separators', () => {
   assert.equal(dateTextFromIso('2026-12-13'), '13/12/2026');
+  assert.equal(digits('123'), '123');
+  // Arabic-Indic digits are still understood on input, they are just never printed
+  assert.equal(parseDateText('١٣/١٢/٢٠٢٦'), '2026-12-13');
   assert.equal(money(123450), '1,234.50');
   assert.equal(qty(2500, 'كيلو'), '2.5 كيلو');
   assert.equal(percent(1250), '12.5%');

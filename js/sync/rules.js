@@ -242,7 +242,6 @@ export const STORE_RULES = {
       showInvoiceBalances: 'bool',
       signatureReceiver: 'string',
       signatureAccountant: 'string',
-      digits: 'string',
       theme: 'string',
       negativeStockAllowed: 'bool',
       chicksDefaultTracksStock: 'bool',

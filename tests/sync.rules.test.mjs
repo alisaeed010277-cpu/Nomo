@@ -111,7 +111,6 @@ test('a local secret is never an allowed field', () => {
   const settings = {
     ...base,
     id: 'private',
-    digits: 'western',
     theme: 'auto',
     negativeStockAllowed: true,
     chicksDefaultTracksStock: true,

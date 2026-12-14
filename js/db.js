@@ -29,7 +29,7 @@ export const LOCAL_STORES = ['meta', 'outbox', 'syncState', 'recordSync', 'stock
 
 export const ALL_STORES = [...SYNCED_STORES, ...LOCAL_STORES];
 
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 const STORE_DEFS = {
   parties: { keyPath: 'id', indexes: [['byDivision', 'division'], ['byNormalized', 'nameNormalized']] },
@@ -84,6 +84,31 @@ export const MIGRATIONS = [
         if (record.division) return null;
         const division = record.scope === 'shared' || !record.scope ? 'shared' : record.scope;
         return { ...record, division };
+      },
+    },
+  },
+  {
+    // v5: the digit-style setting is gone (one numbering system: Western), and credit
+    // terms that were stored as a fraction of a day (0.35 for 35) become whole days.
+    // Idempotent: a record with neither problem is returned untouched.
+    version: 5,
+    name: 'drop-digit-style-and-normalise-credit-days',
+    transform: {
+      settings: (record) => {
+        let changed = false;
+        const next = { ...record };
+        if (Object.prototype.hasOwnProperty.call(next, 'digits')) {
+          delete next.digits;
+          changed = true;
+        }
+        for (const key of ['creditDaysCustomer', 'creditDaysSupplier']) {
+          const value = next[key];
+          if (typeof value === 'number' && value > 0 && value < 1) {
+            next[key] = Math.round(value * 100);
+            changed = true;
+          }
+        }
+        return changed ? next : null;
       },
     },
   },

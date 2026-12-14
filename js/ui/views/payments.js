@@ -11,7 +11,7 @@ import {
   el, frag, clear, pageHeader, button, field, textInput, numberInput, textArea,
   searchSelect, emptyState, dataTable, segmented, sectionTitle, chip, afterSave, dateInput,
 } from '../components.js';
-import { openSheet, closeTopSheet } from '../sheet.js';
+import { openSheet, closeTopSheet, confirmSheet } from '../sheet.js';
 import { buildReceiptPlan } from '../../docs/documents.js';
 import { openDocumentPreview } from '../../docs/preview.js';
 import { documentFileName } from '../../docs/files.js';
@@ -68,12 +68,20 @@ export async function render(ctx) {
       }
       if (column.key === 'amount') return money(payment.amount);
       if (column.key === 'receipt') {
-        return button({
-          label: t('documents.preview'),
-          size: 'sm',
-          tone: 'ghost',
-          onClick: () => previewReceipt(ctx, payment, party),
-        });
+        return frag(
+          button({
+            label: t('documents.preview'),
+            size: 'sm',
+            tone: 'ghost',
+            onClick: () => previewReceipt(ctx, payment, party),
+          }),
+          button({
+            label: t('common.delete'),
+            size: 'sm',
+            tone: 'ghost',
+            onClick: () => deletePaymentRow(ctx, payment, party),
+          }),
+        );
       }
       return payment.note || '—';
     },
@@ -83,7 +91,24 @@ export async function render(ctx) {
 }
 
 /** Builds the receipt plan for one payment and opens the shared preview. */
-export async function previewReceipt(ctx, payment, party) {
+export async function deletePaymentRow(ctx, payment, party) {
+  const amountText = money(payment.amount);
+  const confirmed = await confirmSheet({
+    title: t('payments.deleteTitle'),
+    message: t('payments.deleteMessage', { party: party ? party.name : t('common.unknown'), amount: amountText }),
+    confirmLabel: t('common.delete'),
+    requireText: true,
+    expected: amountText,
+    expectedLabel: t('payments.typeAmountToConfirm'),
+    tone: 'danger',
+  });
+  if (!confirmed) return;
+  await ctx.store.deletePayment(payment.id, amountText);
+  toast(t('payments.deleted'), { tone: 'success' });
+  ctx.rerender();
+}
+
+async function previewReceipt(ctx, payment, party) {
   const dataset = await ctx.store.loadDataset();
   const derived = await ctx.store.derived();
   const settings = await ctx.store.settings();
@@ -99,7 +124,6 @@ export async function previewReceipt(ctx, payment, party) {
     balanceBefore: after - (side === 'customer' ? -signed : signed),
     balanceAfter: after,
     accountName: account ? account.name : '',
-    digits: settings.private.digits,
   });
   return openDocumentPreview({
     plan,
@@ -194,6 +218,7 @@ export async function openPaymentSheet(ctx, { division, partyId, direction }) {
   const accountNode = el('div');
   const chequeNode = el('div', { class: 'stack' });
 
+  let accountError = '';
   const renderAccount = () => {
     clear(accountNode);
     if (draft.method === 'cheque') {
@@ -212,9 +237,11 @@ export async function openPaymentSheet(ctx, { division, partyId, direction }) {
       placeholder: t('documents.chooseAccount'),
       onSelect: (value) => {
         draft.accountId = value;
+        if (accountError) { accountError = ''; renderAccount(); }
       },
     });
     accountNode.appendChild(picker.node);
+    if (accountError) accountNode.appendChild(el('span', { class: 'field__error' }, accountError));
   };
 
   const renderCheque = () => {
@@ -324,9 +351,15 @@ export async function openPaymentSheet(ctx, { division, partyId, direction }) {
         closeOnClick: false,
         onClick: async () => {
           try {
+            accountError = '';
             if (!draft.partyId) throw new Error(t('validation.partyRequired'));
             const isCheque = draft.method === 'cheque';
-            if (!isCheque && !draft.accountId) throw new Error(t('validation.accountRequired'));
+            if (!isCheque && !draft.accountId) {
+              // the mistake belongs beside the empty field, not at the top of a long sheet
+              accountError = t('validation.accountRequired');
+              renderAccount();
+              return;
+            }
             if (isCheque && !draft.cheque.dueDate) throw new Error(t('validation.chequeDueDateRequired'));
             const allocations = draft.allocations.filter((row) => row.amount > 0);
             await store.create('payments', {

@@ -510,7 +510,7 @@ export async function openEditor(ctx, { type, existing, division }) {
         field({
           label: t('documents.dueDate'),
           control: dueDateInput = dateInput({ value: draft.dueDate || '', allowClear: true, onChange: (value) => { draft.dueDate = value || ''; } }),
-          hint: t('documents.dueDateHint'),
+          hint: t(isPurchaseSide ? 'documents.dueDateHintPurchase' : 'documents.dueDateHint'),
         }),
         field({
           label: t('documents.discountAmount'),
@@ -752,7 +752,7 @@ export async function renderDetail(ctx) {
     infoCell(t('documents.number'), document.number),
     infoCell(t('common.date'), fmtDate(document.date)),
     infoCell(t('documents.dueDate'), document.dueDate ? fmtDate(document.dueDate) : '—'),
-    infoCell(t('documents.party'), party ? party.name : t('common.unknown')),
+    infoCell(t(PURCHASE_TYPES.includes(document.type) ? 'parties.supplierLabel' : 'parties.customerLabel'), party ? party.name : t('common.unknown')),
     infoCell(t('documents.paidNow'), money(document.paidNow || 0)),
     infoCell(t('common.total'), money(totals.total)));
   container.appendChild(card({ title: t('common.details'), children: info }));
@@ -862,7 +862,6 @@ export async function previewDocument(ctx, document, party) {
     items: dataset.items,
     settings,
     balance,
-    digits: settings.private.digits,
     creatorName: (settings.private.userNames || {})[document.createdBy] || '',
   });
   return openDocumentPreview({

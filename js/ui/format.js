@@ -1,25 +1,17 @@
 // Formatting for display only. Storage stays integer piasters and qty3.
 
-import { formatMoney, toArabicDigits, toWesternDigits } from '../domain/money.js';
+import { formatMoney, toWesternDigits } from '../domain/money.js';
 import { formatQty, qty3ToPlain } from '../domain/qty.js';
 import { t, messages } from '../i18n/ar.js';
 
-let digitStyle = 'western';
-
-export function setDigitStyle(style) {
-  digitStyle = style === 'arabic' ? 'arabic' : 'western';
-}
-
-export function getDigitStyle() {
-  return digitStyle;
-}
-
+// One numbering system everywhere (the owner's decision): Western digits with Western
+// separators. There is no style switch left to read, so nothing can disagree.
 export function digits(text) {
-  return digitStyle === 'arabic' ? toArabicDigits(String(text)) : String(text);
+  return String(text);
 }
 
 export function money(piasters, options = {}) {
-  return formatMoney(piasters, { digits: digitStyle, ...options });
+  return formatMoney(piasters, { digits: 'western', ...options });
 }
 
 export function moneyWithSymbol(piasters) {
@@ -27,7 +19,7 @@ export function moneyWithSymbol(piasters) {
 }
 
 export function qty(qty3, unit) {
-  return formatQty(qty3, { digits: digitStyle, unit: unit || '' }).trim();
+  return formatQty(qty3, { digits: 'western', unit: unit || '' }).trim();
 }
 
 export function qtyPlain(qty3) {

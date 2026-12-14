@@ -726,10 +726,12 @@
 }
 
 @media (min-width: 1024px) {
+  /* The app is RTL, so inline-end is the physical left: the panel has to be anchored with
+     physical sides or every form opens pinned to the left edge with the right half empty. */
   .sheet {
-    inset-inline-start: auto;
-    inset-inline-end: var(--space-6);
-    inset-block-end: var(--space-6);
+    left: auto;
+    right: var(--space-6);
+    bottom: var(--space-6);
     width: 560px;
     border-radius: var(--radius-xl);
     max-height: 86vh;

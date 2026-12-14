@@ -16,7 +16,25 @@ function ascii(text) {
 
 /** PDF string literal: parentheses and backslashes escaped. */
 function literal(text) {
-  return `(${ascii(text).replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)')})`;
+  const value = String(text == null ? '' : text);
+  if (/^[\x20-\x7e]*$/.test(value)) {
+    return `(${value.replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)')})`;
+  }
+  // PDF text strings may be UTF-16BE written as a hex string with a byte-order mark;
+  // that keeps Arabic titles and author names readable instead of «?????? ??????».
+  const bytes = [0xfe, 0xff];
+  for (const char of value) {
+    const code = char.codePointAt(0);
+    if (code > 0xffff) {
+      const rest = code - 0x10000;
+      const high = 0xd800 + (rest >> 10);
+      const low = 0xdc00 + (rest & 0x3ff);
+      bytes.push(high >> 8, high & 0xff, low >> 8, low & 0xff);
+    } else {
+      bytes.push(code >> 8, code & 0xff);
+    }
+  }
+  return `<${bytes.map((byte) => byte.toString(16).padStart(2, '0')).join('')}>`;
 }
 
 function pad10(value) {

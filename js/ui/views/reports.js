@@ -203,7 +203,6 @@ export async function render(ctx) {
       subtitle: `${division === 'consolidated' ? t('common.allDivisions') : t(`divisions.${division}`)} · ${range().from} - ${range().to}`,
       columns,
       rows,
-      digits: settings.private.digits,
       notes: report.meta && report.meta.basis ? [t(`reports.basis.${report.meta.basis}`)] : [],
     });
     return openDocumentPreview({

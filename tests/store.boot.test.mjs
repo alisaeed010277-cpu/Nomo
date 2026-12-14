@@ -18,7 +18,7 @@ async function bootStore(name = 'boot') {
 test('an empty database boots with defaults and meta', async () => {
   const { store } = await bootStore();
   const settings = await store.settings();
-  assert.equal(settings.private.digits, 'western');
+  assert.equal('digits' in settings.private, false);
   assert.ok(settings.public.businessName.length > 0);
   assert.equal(await store.getMeta('schemaVersion'), SCHEMA_VERSION);
   assert.equal(await store.getMeta('hasSyncedBefore'), false);

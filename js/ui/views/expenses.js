@@ -59,6 +59,7 @@ export async function render(ctx) {
         { key: 'scope', label: t('reports.columns.scope') },
         { key: 'amount', label: t('common.total'), align: 'end' },
         { key: 'note', label: t('common.notes') },
+        { key: 'del', label: '' },
       ],
       rows: expenses,
       empty: emptyState({
@@ -72,6 +73,14 @@ export async function render(ctx) {
         if (column.key === 'scope') return expense.scope === 'shared' ? chip(t('common.shared'), 'info') : t(`divisions.${expense.scope}`);
         if (column.key === 'amount') return money(expense.amount);
         if (column.key === 'note') return expense.note || '—';
+        if (column.key === 'del') {
+          return button({
+            label: t('common.delete'),
+            size: 'sm',
+            tone: 'ghost',
+            onClick: () => deleteExpenseRow(ctx, expense),
+          });
+        }
         return expense.category;
       },
     }));
@@ -118,6 +127,23 @@ export async function render(ctx) {
   renderBody();
 
   if (route.id === 'new') openExpenseSheet(ctx, { division: division === 'consolidated' ? 'chicks' : division, settings });
+}
+
+async function deleteExpenseRow(ctx, expense) {
+  const amountText = money(expense.amount);
+  const confirmed = await confirmSheet({
+    title: t('expenses.deleteTitle'),
+    message: t('expenses.deleteMessage', { amount: amountText }),
+    confirmLabel: t('common.delete'),
+    requireText: true,
+    expected: amountText,
+    expectedLabel: t('expenses.typeAmountToConfirm'),
+    tone: 'danger',
+  });
+  if (!confirmed) return;
+  await ctx.store.deleteExpense(expense.id, amountText);
+  toast(t('expenses.deleted'), { tone: 'success' });
+  ctx.rerender();
 }
 
 export async function openExpenseSheet(ctx, { division, settings }) {

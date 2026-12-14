@@ -9,7 +9,7 @@ import { syncedNow } from './sync/clock.js';
 import { needsQuickUnlock, openLockScreen, openDeviceLogin, openSetupFlow, runInitialPull, showBlockedScreen } from './ui/views/login.js';
 import { can, visibleDivisions } from './auth/permissions.js';
 import { createRouter, navigate, parseRoute, routeFor } from './router.js';
-import { setDigitStyle, digits, today, date, dateTime } from './ui/format.js';
+import { digits, today, date, dateTime } from './ui/format.js';
 import { el, clear, button, iconButton } from './ui/components.js';
 import { openSheet, closeTopSheet, closeSheetSilently, sheetDepth, confirmSheet } from './ui/sheet.js';
 import { toast, showBanner, hideBanner } from './ui/toast.js';
@@ -260,7 +260,6 @@ async function restoreSourceDevice() {
 function applySettings(settings) {
   // One numbering system for the whole app, by the owner's decision (14 Dec):
   // Western digits with Western separators, e.g. 600.00 and 1,234.56.
-  setDigitStyle('western');
   const theme = localStorage.getItem(THEME_KEY) || settings.private.theme || 'auto';
   document.documentElement.dataset.theme = theme === 'auto' ? (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light') : theme;
   document.documentElement.dataset.themeChoice = theme;

@@ -488,7 +488,6 @@ export async function openTodaySummary({ store, division, dataset, settings }) {
     rows,
     // the day's cheques are already rows in the report; the alerts go under the table
     notes: alerts.length ? [`${t('reports.alerts')}: ${alerts.join(' · ')}`] : [],
-    digits: settings.private.digits,
   });
   return openDocumentPreview({
     plan,

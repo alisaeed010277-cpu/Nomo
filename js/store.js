@@ -48,7 +48,6 @@ export const DEFAULT_SETTINGS = {
     signatureAccountant: 'المحاسب',
   },
   private: {
-    digits: 'western',
     theme: 'auto',
     negativeStockAllowed: true,
     chicksDefaultTracksStock: true,
@@ -464,6 +463,44 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     return tombstone;
   }
 
+  /**
+   * A voucher or an expense is deleted the same way a document is: a tombstone that syncs,
+   * an audit row, and a typed confirmation. Everything that reads balances recomputes from
+   * the live rows, so the money effect goes with it: the party balance, the treasury, and
+   * the remaining amount of any invoice the voucher had settled.
+   */
+  async function tombstoneByAmount(storeName, id, confirmAmount, summaryOf) {
+    const existing = await db.get(storeName, id);
+    if (!existing) throw new StoreError('validation.recordNotFound');
+    const typed = Number(String(confirmAmount == null ? '' : confirmAmount).replace(/[^0-9.]/g, ''));
+    const expected = Math.trunc(existing.amount || 0) / 100;
+    if (!Number.isFinite(typed) || Math.abs(typed - expected) > 0.004) throw new StoreError('validation.confirmMismatch');
+    const tombstone = stampUpdate(existing, { deletedAt: now() });
+    await db.tx([storeName, 'outbox', 'auditLog'], 'readwrite', async (tx) => {
+      await tx.put(storeName, tombstone);
+      await tx.put('outbox', outboxRow(storeName, tombstone, 'delete'));
+      await auditInside(tx, {
+        action: 'delete',
+        entity: storeName,
+        entityId: tombstone.id,
+        division: tombstone.division || (tombstone.scope && tombstone.scope !== 'shared' ? tombstone.scope : null),
+        summary: summaryOf(existing),
+        before: existing,
+      });
+    });
+    invalidate();
+    notifySaved();
+    return tombstone;
+  }
+
+  async function deletePayment(id, confirmAmount) {
+    return tombstoneByAmount('payments', id, confirmAmount, (row) => `payment ${row.direction || ''} ${row.amount}`.trim());
+  }
+
+  async function deleteExpense(id, confirmAmount) {
+    return tombstoneByAmount('expenses', id, confirmAmount, (row) => `expense ${row.category || ''} ${row.amount}`.trim());
+  }
+
   async function getMeta(key, fallback = null) {
     const row = await db.get('meta', key);
     return row ? row.value : fallback;
@@ -549,6 +586,17 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
   }
 
   async function saveSettings(part, patch) {
+    // credit terms are whole days; a value that arrives as a fraction (0.35 for 35) is
+    // rounded rather than stored as-is
+    if (patch && (patch.creditDaysCustomer !== undefined || patch.creditDaysSupplier !== undefined)) {
+      const fixed = { ...patch };
+      for (const key of ['creditDaysCustomer', 'creditDaysSupplier']) {
+        if (fixed[key] === undefined) continue;
+        const value = Number(fixed[key]);
+        fixed[key] = Number.isFinite(value) ? (value > 0 && value < 1 ? Math.round(value * 100) : Math.round(value)) : fixed[key];
+      }
+      patch = fixed;
+    }
     const existing = await db.get('settings', part);
     const base = existing || stampCreate({ ...DEFAULT_SETTINGS[part], id: part });
     const merged = existing
@@ -663,6 +711,8 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     createDocument,
     updateDocument,
     deleteDocument,
+    deletePayment,
+    deleteExpense,
     loadDataset,
     derived,
     computeDerived,
