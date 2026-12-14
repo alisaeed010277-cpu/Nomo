@@ -14,7 +14,7 @@ import { setApiBase } from '../js/config/backend.js';
 import { setServerTime, syncedNow, resetClock } from '../js/sync/clock.js';
 import { seedDevice, verifySeeded, checksumOfRecords } from '../js/sync/seed.js';
 import { buildBackupFile } from '../js/backup.js';
-import { pendingCount } from '../js/sync/outbox.js';
+import { pendingCount, markRejected, listRejected, discardAllRejected } from '../js/sync/outbox.js';
 import { startDevServer, call } from './fixtures/dev-server.mjs';
 
 let server;
@@ -497,6 +497,32 @@ test('an acknowledged batch clears older rows still queued for the same record',
   assert.equal(await pendingCount(device.db), 0, 'the stale row is gone, not sent afterwards');
   const outbox = await device.db.getAll('outbox');
   assert.equal(outbox.filter((row) => row.recordId === party.id).length, 0);
+});
+
+test('«إغلاق الكل» drops every rejected row and leaves the waiting ones alone', async () => {
+  const device = await makeDevice('discard-all');
+  await device.login();
+  const a = await makeParty(device.store, 'مرفوض أ');
+  const b = await makeParty(device.store, 'مرفوض ب');
+  const c = await makeParty(device.store, 'منتظر');
+  const rows = await device.db.getAll('outbox');
+  const toReject = rows.filter((row) => row.recordId === a.id || row.recordId === b.id);
+  await markRejected(device.db, toReject, 'unknown-field:salePrice');
+  assert.equal((await listRejected(device.db)).length, toReject.length);
+
+  const before = await device.db.getAll('outbox');
+  const discarded = await discardAllRejected(device.db);
+  const after = await device.db.getAll('outbox');
+
+  assert.equal(discarded, toReject.length, 'it reports how many it closed');
+  assert.equal((await listRejected(device.db)).length, 0);
+  assert.equal(after.length, before.length - toReject.length, 'only the rejected rows went');
+  const keptIds = before.filter((row) => !row.rejected).map((row) => row.id).sort();
+  assert.deepEqual(after.map((row) => row.id).sort(), keptIds, 'every row that was still waiting is untouched');
+  assert.ok(after.some((row) => row.recordId === c.id), 'including the party still waiting to be sent');
+  // and no record was deleted with it
+  assert.ok(await device.store.get('parties', a.id), 'the record itself is still in the book');
+  assert.ok(await device.store.get('parties', b.id));
 });
 
 test('demo mode never syncs', async () => {

@@ -77,6 +77,19 @@ export async function markRejected(db, rows, reason) {
   });
 }
 
+/**
+ * «إغلاق الكل»: drops every rejected row in one pass. It touches the rejected rows only — no
+ * record, no queue entry that is still waiting to be sent — and it sends nothing.
+ */
+export async function discardAllRejected(db) {
+  const rows = await listRejected(db);
+  if (!rows.length) return 0;
+  await db.tx([OUTBOX_STORE], 'readwrite', async (tx) => {
+    for (const row of rows) await tx.remove(OUTBOX_STORE, row.id);
+  });
+  return rows.length;
+}
+
 export async function retryRejected(db, rowId) {
   const row = await db.get(OUTBOX_STORE, rowId);
   if (!row) return null;

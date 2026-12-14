@@ -16,7 +16,7 @@ import * as api from '../../sync/api.js';
 import { getSession } from '../../auth/session.js';
 import { toast } from '../toast.js';
 import { dateTime } from '../format.js';
-import { listRejected, retryRejected, discardRejected } from '../../sync/outbox.js';
+import { listRejected, retryRejected, discardRejected, discardAllRejected } from '../../sync/outbox.js';
 import { syncedNow } from '../../sync/clock.js';
 import { navigate } from '../../router.js';
 
@@ -194,11 +194,52 @@ async function restoreVersion({ ctx, store, conflict, which }) {
   ctx.rerender();
 }
 
+/**
+ * «إغلاق الكل» on the rejected tab: discards every rejected row in one pass, then runs ONE full
+ * re-pull so the device holds the server's copy again. It refuses to run while a sync is in
+ * flight, so it can never race a push that is still deciding those rows.
+ */
+async function dismissAllRejected({ ctx, store, app, count }) {
+  if (app && app.engine && app.engine.state && app.engine.state.running) {
+    toast(t('conflicts.syncBusy'), { tone: 'warning' });
+    return;
+  }
+  const confirmed = await confirmSheet({
+    title: t('conflicts.dismissAllRejectedTitle'),
+    message: t('conflicts.dismissAllRejectedConfirm', { count }),
+    confirmLabel: t('conflicts.dismissAllRejected'),
+    tone: 'danger',
+  });
+  if (!confirmed) return;
+  if (app && app.engine && app.engine.state && app.engine.state.running) {
+    toast(t('conflicts.syncBusy'), { tone: 'warning' });
+    return;
+  }
+  const discarded = await discardAllRejected(store.db);
+  try {
+    if (app && app.engine) await app.engine.fullRepull();
+  } catch {
+    /* the pull reports its own failure through the status pill */
+  }
+  toast(t('conflicts.dismissAllRejectedDone', { count: discarded }), { tone: 'success' });
+  ctx.rerender();
+}
+
 async function renderRejected({ container, ctx, store, app }) {
   const rows = await listRejected(store.db);
   if (!rows.length) {
     container.appendChild(emptyState({ title: t('conflicts.rejectedEmptyTitle'), hint: t('conflicts.rejectedEmptyHint') }));
     return;
+  }
+  // The same shape as «إغلاق الكل» on the conflicts tab: one action, one confirmation, one
+  // count. It clears the list and nothing else, then asks the server for its copy once.
+  if (rows.length > 1) {
+    container.appendChild(el('div', { class: 'row-actions' },
+      button({
+        label: t('conflicts.dismissAllRejected'),
+        tone: 'danger',
+        onClick: () => dismissAllRejected({ ctx, store, app, count: rows.length }),
+      })));
   }
   for (const row of rows) {
     const body = row.body || {};
