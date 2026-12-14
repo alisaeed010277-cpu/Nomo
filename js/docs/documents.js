@@ -1,7 +1,7 @@
 // Document builders: they turn business records into a page plan for the one renderer.
 // The plan is the single source of truth for the preview, the PDF and the print view.
 
-import { DIVISIONS, divisionNameAr } from '../config/divisions.js';
+import { DIVISIONS, PURCHASE_TYPES, divisionNameAr } from '../config/divisions.js';
 import { computeDocumentTotals, isOpenInvoiceType } from '../domain/ledger.js';
 import { createLayout, DIVISION_COLOR, PAGE, moneyText } from './renderer.js';
 import { amountInWords } from './amount-words.js';
@@ -25,6 +25,20 @@ const TYPE_LABEL = {
 
 export function documentTitle(type) {
   return TYPE_LABEL[type] || type;
+}
+
+// The printed sheet names the party the way the document's own side does: a customer document
+// names «العميل», a supplier document names «المورد». Only the printed wording follows the
+// type — the stored record, the totals and the layout are untouched.
+const PARTY_ROLE_LABEL = { customer: 'العميل', supplier: 'المورد' };
+
+export function partyLabelForRole(role) {
+  return PARTY_ROLE_LABEL[role === 'supplier' ? 'supplier' : 'customer'];
+}
+
+/** A purchase, a purchase return and a supplier discount note all name «المورد». */
+export function partyLabelForType(type) {
+  return partyLabelForRole(PURCHASE_TYPES.includes(type) ? 'supplier' : 'customer');
 }
 
 function companyLines(profile) {
@@ -120,7 +134,7 @@ export function buildInvoicePlan({ document, party, items, settings, balance, di
   infoGrid(layout, [
     { label: 'رقم الفاتورة', value: document.number },
     { label: 'التاريخ', value: formatDate(document.date) },
-    { label: 'الطرف', value: party ? party.name : '—' },
+    { label: partyLabelForType(document.type), value: party ? party.name : '—' },
     { label: 'تاريخ الاستحقاق', value: document.dueDate ? formatDate(document.dueDate) : '—' },
   ]);
 
@@ -195,7 +209,7 @@ export function buildReceiptPlan({ payment, party, settings, balanceBefore, bala
   infoGrid(layout, [
     { label: 'رقم السند', value: payment.number || payment.id.slice(0, 8) },
     { label: 'التاريخ', value: formatDate(payment.date) },
-    { label: 'الطرف', value: party ? party.name : '—' },
+    { label: partyLabelForRole(payment.role || (isCollection ? 'customer' : 'supplier')), value: party ? party.name : '—' },
     { label: 'طريقة الدفع', value: METHOD_LABEL[payment.method || 'cash'] || '' },
   ]);
 
@@ -244,14 +258,19 @@ export function buildReceiptPlan({ payment, party, settings, balanceBefore, bala
  */
 export function buildStatementPlan({
   party, movements = [], settings, period, opening = 0, closing = 0, scope = 'كافة الأقسام',
-  overdue = null, pendingCheques = [], digits = 'western',
+  overdue = null, pendingCheques = [], digits = 'western', role = '',
 }) {
+  // A statement is opened for one side of the account; without an explicit role, the party's
+  // own flags decide, and a party that is both is shown as a customer (the default side).
+  const partyRole = role === 'supplier' || role === 'customer'
+    ? role
+    : (party && party.isSupplier && !party.isCustomer ? 'supplier' : 'customer');
   const profile = settings.public || {};
   const layout = createLayout({ division: 'consolidated', digits }).start();
   drawHeader(layout, { profile, title: 'كشف حساب', subtitle: scope, division: 'consolidated' });
 
   infoGrid(layout, [
-    { label: 'الطرف', value: party ? party.name : '—' },
+    { label: partyLabelForRole(partyRole), value: party ? party.name : '—' },
     { label: 'الفترة', value: period || '—' },
     { label: 'رصيد افتتاحي', value: moneyText(opening, digits) },
     { label: 'رصيد ختامي', value: moneyText(closing, digits) },
@@ -333,7 +352,7 @@ export function buildStatementPlan({
   }
 
 
-  layout.signatures({ labels: [profile.signatureAccountant || 'المحاسب', 'الطرف'] });
+  layout.signatures({ labels: [profile.signatureAccountant || 'المحاسب', partyLabelForRole(partyRole)] });
   return layout.finish({ footerNote: profile.footerNote || '' });
 }
 

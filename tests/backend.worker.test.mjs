@@ -707,3 +707,50 @@ test('«إغلاق الكل» dismisses exactly the conflicts it is given, and w
   assert.equal(empty.status, 400);
   assert.equal(empty.body.error, 'missing-ids');
 });
+
+test('a settings row may carry a different creation stamp; no other row may', async () => {
+  const now = new Date().toISOString();
+  const settingsBody = (extra) => ({
+    id: 'public', businessName: 'شركة النيل', createdAt: '2026-12-13T10:00:00.000Z', createdBy: 'user_owner',
+    updatedAt: now, updatedBy: 'user_owner', deviceId: 'device-a', deletedAt: null, rev: 1, ...extra,
+  });
+  const first = await push(owner.token, [{ store: 'settings', id: 'public', baseSeq: 0, deleted: false, body: settingsBody({}) }]);
+  assert.equal(first.body.results[0].status, 'applied');
+
+  // the creation stamp the demo file carried is accepted on a settings row
+  const restamped = await push(owner.token, [{
+    store: 'settings', id: 'public', baseSeq: first.body.results[0].seq, deleted: false,
+    body: settingsBody({ createdAt: '1970-01-01T00:00:00.000Z', rev: 2, updatedAt: new Date(Date.now() + 1000).toISOString() }),
+  }]);
+  assert.equal(restamped.body.results[0].status, 'applied', JSON.stringify(restamped.body.results[0]));
+
+  // and so is the author, on a settings singleton only
+  const rebranded = await push(owner.token, [{
+    store: 'settings', id: 'public', baseSeq: restamped.body.results[0].seq, deleted: false,
+    body: settingsBody({ createdAt: '1970-01-01T00:00:00.000Z', createdBy: 'system-default', rev: 3, updatedAt: new Date(Date.now() + 2000).toISOString() }),
+  }]);
+  assert.equal(rebranded.body.results[0].status, 'applied', JSON.stringify(rebranded.body.results[0]));
+
+  // but a party's author is still identity
+  const partyAuthor = await push(owner.token, [{
+    store: 'parties', id: 'party-author', baseSeq: 0, deleted: false,
+    body: partyBody('party-author', { createdBy: 'user_owner' }),
+  }]);
+  assert.equal(partyAuthor.body.results[0].status, 'applied');
+  const partyRebranded = await push(owner.token, [{
+    store: 'parties', id: 'party-author', baseSeq: partyAuthor.body.results[0].seq, deleted: false,
+    body: partyBody('party-author', { createdBy: 'system-default', rev: 2, updatedAt: new Date(Date.now() + 4000).toISOString() }),
+  }]);
+  assert.equal(partyRebranded.body.results[0].status, 'rejected');
+  assert.equal(partyRebranded.body.results[0].reason, 'immutable-field:createdBy');
+
+  // and a party keeps createdAt locked
+  const party = await push(owner.token, [{ store: 'parties', id: 'party-imm', baseSeq: 0, deleted: false, body: partyBody('party-imm', { createdAt: '2026-12-13T10:00:00.000Z' }) }]);
+  assert.equal(party.body.results[0].status, 'applied');
+  const partyRestamped = await push(owner.token, [{
+    store: 'parties', id: 'party-imm', baseSeq: party.body.results[0].seq, deleted: false,
+    body: partyBody('party-imm', { createdAt: '1970-01-01T00:00:00.000Z', rev: 2, updatedAt: new Date(Date.now() + 3000).toISOString() }),
+  }]);
+  assert.equal(partyRestamped.body.results[0].status, 'rejected');
+  assert.equal(partyRestamped.body.results[0].reason, 'immutable-field:createdAt');
+});

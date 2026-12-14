@@ -56,6 +56,9 @@ export function totalRecords(counts) {
  * `meta`, `outbox` and `recordSync` are local-only stores and are not in SYNCED_STORES at
  * all; this also strips the fields a rule marks as never-synced (settings.quickUnlock).
  */
+/** The settings rows: one per workspace, so their identity is the id, never the stamp. */
+const SETTINGS_SINGLETONS = ['public', 'private'];
+
 export function sanitizeForBackup(data) {
   const out = {};
   for (const storeName of SYNCED_STORES) {
@@ -213,10 +216,15 @@ export async function importBackup({ dbAccess, store, backupDatabase, parsed, us
     const existing = new Map((current[storeName] || []).map((row) => [row.id, row]));
     const records = incoming.map((row) => {
       const previous = existing.get(row.id);
+      // A settings row is one per workspace, so its identity is the id and not the stamp:
+      // restoring over a row that already exists keeps the identity it had. Importing the
+      // file's own createdAt/createdBy there would be refused as an immutable-field change
+      // on every later push. Every other store imports exactly as before.
+      const keepsIdentity = storeName === 'settings' && SETTINGS_SINGLETONS.indexOf(row.id) !== -1 && Boolean(previous);
       return {
         ...row,
-        createdAt: row.createdAt || previous && previous.createdAt || now,
-        createdBy: row.createdBy || previous && previous.createdBy || userId,
+        createdAt: keepsIdentity ? previous.createdAt : (row.createdAt || previous && previous.createdAt || now),
+        createdBy: keepsIdentity ? previous.createdBy : (row.createdBy || previous && previous.createdBy || userId),
         updatedAt: now,
         updatedBy: userId,
         deviceId,

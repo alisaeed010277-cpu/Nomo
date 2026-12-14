@@ -613,6 +613,8 @@ export async function openStatement(ctx, party, role, documents, payments, datas
     overdue: { amount: ageing.overdueTotal || 0, maxDays: ageing.maxDaysOverdue || 0 },
     pendingCheques,
     scope: `${t(`divisions.${party.division}`)} · ${role === 'supplier' ? t('parties.supplier') : t('parties.customer')}`,
+    // the printed sheet names the party by the side this statement is for
+    role: role === 'supplier' ? 'supplier' : 'customer',
   });
   const name = party.name || '';
   return openDocumentPreview({

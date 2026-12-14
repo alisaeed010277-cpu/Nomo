@@ -167,3 +167,27 @@ test('a settings body carrying the older digits field is declared, not rejected 
   const result = rules.validateBody('settings', { id: 'public', businessName: 'نمو', digits: 'western' });
   assert.equal(result.ok, true, JSON.stringify(result));
 });
+
+test('identity is immutable except the creation stamp of the two settings singletons', () => {
+  const stored = { createdAt: '2026-12-13T10:00:00.000Z', createdBy: 'user_1', division: 'feed', type: 'sale', number: 'FD-1' };
+  const incoming = { ...stored, createdAt: '1970-01-01T00:00:00.000Z' };
+
+  // a settings row is one per workspace, so its creation stamp identifies nothing
+  assert.equal(rules.immutableViolation('settings', 'public', incoming, stored), null);
+  assert.equal(rules.immutableViolation('settings', 'private', incoming, stored), null);
+  // everything else keeps createdAt locked
+  assert.equal(rules.immutableViolation('parties', 'party-1', incoming, stored), 'createdAt');
+  assert.equal(rules.immutableViolation('documents', 'doc-1', incoming, stored), 'createdAt');
+
+  // the author of a settings singleton is as meaningless as its stamp, so it is exempt too
+  assert.equal(rules.immutableViolation('settings', 'public', { ...stored, createdBy: 'system-default' }, stored), null);
+  assert.equal(rules.immutableViolation('settings', 'private', { ...stored, createdBy: 'system-default' }, stored), null);
+  // and nowhere else
+  assert.equal(rules.immutableViolation('parties', 'party-1', { ...stored, createdBy: 'system-default' }, stored), 'createdBy');
+  // and the rest of the identity rules are untouched for every store
+  assert.equal(rules.immutableViolation('documents', 'doc-1', { ...stored, number: 'FD-2' }, stored), 'number');
+  assert.equal(rules.immutableViolation('documents', 'doc-1', { ...stored, type: 'purchase' }, stored), 'type');
+  assert.equal(rules.immutableViolation('documents', 'doc-1', { ...stored, division: 'meds' }, stored), 'division');
+  assert.deepEqual(rules.IMMUTABLE_FIELDS, ['division', 'type', 'number', 'createdAt', 'createdBy']);
+  assert.deepEqual(rules.IMMUTABLE_EXEMPT, { settings: { ids: ['public', 'private'], fields: ['createdAt', 'createdBy'] } });
+});

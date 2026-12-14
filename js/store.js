@@ -241,7 +241,9 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
 
   function outboxRow(storeName, record, op) {
     return {
-      id: newId(),
+      // One row per record: a second write before the first is pushed replaces it, so the
+      // queue can never send an older body after a newer one. The key is stable on purpose.
+      id: `${storeName}\u0000${record.id}`,
       store: storeName,
       recordId: record.id,
       rev: record.rev,

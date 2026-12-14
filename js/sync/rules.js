@@ -61,6 +61,12 @@ export const BASE_FIELDS = {
 // Immutable on every store: the identity of a document, and who created it when.
 export const IMMUTABLE_FIELDS = ['division', 'type', 'number', 'createdAt', 'createdBy'];
 
+// Identity never changes, with one exception: the two settings rows are one per workspace
+// ('public' and 'private'), so their creation stamp and author identify nothing — the id does.
+// A restore that brings the file's own createdAt/createdBy must not be refused as a change of
+// identity. division, type and number stay locked on every row without exception.
+export const IMMUTABLE_EXEMPT = { settings: { ids: ['public', 'private'], fields: ['createdAt', 'createdBy'] } };
+
 export const STORE_RULES = {
   parties: {
     scope: 'division',
@@ -369,6 +375,23 @@ export function validateBody(store, body) {
 }
 
 /** Which scope kind a stored row belongs to. */
+/**
+ * The first immutable field whose value would change, or null. Division, type, number and
+ * createdBy stay immutable on every row; createdAt is exempt only where the table says so
+ * (the settings singletons, whose identity is the id).
+ */
+export function immutableViolation(store, id, incoming, stored) {
+  if (!incoming || !stored) return null;
+  const exempt = IMMUTABLE_EXEMPT[store];
+  const skip = exempt && exempt.ids.indexOf(id) !== -1 ? exempt.fields : [];
+  for (const field of IMMUTABLE_FIELDS) {
+    if (skip.indexOf(field) !== -1) continue;
+    if (!(field in incoming) || stored[field] === undefined || stored[field] === null) continue;
+    if (incoming[field] !== stored[field]) return field;
+  }
+  return null;
+}
+
 export function rowScope(store, body) {
   const rule = storeRule(store);
   if (!rule) return 'owner';

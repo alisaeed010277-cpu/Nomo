@@ -3,7 +3,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildInvoicePlan, buildStatementPlan, buildSummaryPlan, formatDate } from '../js/docs/documents.js';
+import { buildInvoicePlan, buildReceiptPlan, buildStatementPlan, buildSummaryPlan, formatDate, partyLabelForRole, partyLabelForType } from '../js/docs/documents.js';
 import { amountInWords } from '../js/docs/amount-words.js';
 import { documentFileName, statementFileName, reportFileName, asciiSlug } from '../js/docs/files.js';
 import { buildWorkbook, statementSheet, excelDate, crc32, zipStore } from '../js/docs/xlsx.js';
@@ -181,4 +181,46 @@ test('a return, a compensation and a supplier credit note print no «المتب�
     // and the money still adds up: قبل الخصم then الصافي
     assert.ok(texts.includes('الصافي'));
   }
+});
+
+test('the printed sheet names the party by the side of the document', () => {
+  const textsOf = (plan) => plan.pages.flatMap((page) => page.ops.filter((op) => op.type === 'text').map((op) => op.text));
+  const document = saleDocument(1);
+  const expected = {
+    sale: 'العميل',
+    saleReturn: 'العميل',
+    compensation: 'العميل',
+    purchase: 'المورد',
+    purchaseReturn: 'المورد',
+    purchaseCredit: 'المورد',
+  };
+  for (const [type, label] of Object.entries(expected)) {
+    const texts = textsOf(buildInvoicePlan({ document: { ...document, type, number: `X-${type}` }, party: { name: 'أحمد' }, items, settings }));
+    assert.equal(texts.includes(label), true, `${type} names ${label}`);
+    assert.equal(texts.includes(label === 'العميل' ? 'المورد' : 'العميل'), false, `${type} does not name the other side`);
+    assert.equal(texts.includes('الطرف'), false, `${type} no longer says الطرف`);
+  }
+  assert.equal(partyLabelForType('sale'), 'العميل');
+  assert.equal(partyLabelForType('purchase'), 'المورد');
+
+  // a voucher follows the party's own side, not just the money direction
+  const receipt = (extra) => textsOf(buildReceiptPlan({
+    payment: { id: 'p1', number: 'RC-1', date: '2026-12-13', direction: 'in', method: 'cash', amount: 100000, division: 'feed', partyId: 'p1', ...extra },
+    party: { name: 'أحمد' }, settings, balanceBefore: 0, balanceAfter: 100000, accountName: 'الخزنة',
+  }));
+  assert.equal(receipt({ role: 'customer' }).includes('العميل'), true);
+  assert.equal(receipt({ role: 'supplier', direction: 'out' }).includes('المورد'), true);
+  assert.equal(receipt({ direction: 'out' }).includes('المورد'), true, 'direction decides when the role is missing');
+  assert.equal(receipt({}).includes('الطرف'), false);
+
+  // and a statement follows the side it was opened for
+  const statement = (extra) => textsOf(buildStatementPlan({
+    party: { name: 'أحمد' }, movements: [], settings, period: 'ديسمبر', opening: 0, closing: 0, ...extra,
+  }));
+  assert.equal(statement({ role: 'supplier' }).filter((text) => text === 'المورد').length, 2, 'the cell and the signature line');
+  assert.equal(statement({ role: 'customer' }).includes('العميل'), true);
+  assert.equal(statement({ party: { name: 'أحمد', isSupplier: true, isCustomer: false } }).includes('المورد'), true, 'the party flags decide when no role is given');
+  assert.equal(statement({}).includes('الطرف'), false);
+  assert.equal(partyLabelForRole(''), 'العميل');
+  assert.equal(partyLabelForRole('supplier'), 'المورد');
 });

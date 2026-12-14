@@ -46,14 +46,23 @@ export async function listRejected(db) {
   return rows.filter((row) => row.rejected).sort((left, right) => (String(left.at) < String(right.at) ? 1 : -1));
 }
 
-/** Removes the acknowledged rows. Only the rows that were actually sent. */
+/**
+ * Removes the acknowledged rows, and any older row still queued for the same record: the
+ * server has just taken the newest body, so an earlier one for that record is obsolete and
+ * must never be sent afterwards (a queue written before this rule can hold both).
+ */
 export async function markSent(db, rows) {
-  const ids = (rows || []).map((row) => row.id).filter(Boolean);
-  if (!ids.length) return 0;
+  const sent = (rows || []).filter((row) => row && row.id);
+  if (!sent.length) return 0;
+  const keys = new Set(sent.map((row) => `${row.store}\u0000${row.recordId}`));
   await db.tx([OUTBOX_STORE], 'readwrite', async (tx) => {
-    for (const id of ids) await tx.remove(OUTBOX_STORE, id);
+    const all = await tx.getAll(OUTBOX_STORE);
+    for (const row of all) {
+      if (row.rejected) continue;
+      if (keys.has(`${row.store}\u0000${row.recordId}`)) await tx.remove(OUTBOX_STORE, row.id);
+    }
   });
-  return ids.length;
+  return sent.length;
 }
 
 /** Keeps a rejected row, flagged with the server's reason, for the owner to act on. */

@@ -482,6 +482,23 @@ test('the private settings row reaches the server without its device-only fields
   assert.equal(after.userNames.u2, 'منى');
 });
 
+test('an acknowledged batch clears older rows still queued for the same record', async () => {
+  const device = await makeDevice('stale-rows');
+  await device.login();
+  const party = await makeParty(device.store, 'طرف قديم');
+  // simulate a queue written before the one-row-per-record rule: an extra, older row
+  await device.db.put('outbox', {
+    id: 'legacy-row-1', store: 'parties', recordId: party.id, rev: 1, op: 'put',
+    at: '2020-01-01T00:00:00.000Z', body: { ...party, phone: '0000', rev: 1 },
+  });
+  // the party, its audit row, and the stale duplicate
+  assert.equal(await pendingCount(device.db), 3);
+  await device.engine.syncNow();
+  assert.equal(await pendingCount(device.db), 0, 'the stale row is gone, not sent afterwards');
+  const outbox = await device.db.getAll('outbox');
+  assert.equal(outbox.filter((row) => row.recordId === party.id).length, 0);
+});
+
 test('demo mode never syncs', async () => {
   const device = await makeDevice('demo', { mode: 'demo' });
   await device.login();

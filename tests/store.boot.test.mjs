@@ -48,9 +48,10 @@ test('records get base fields, revisions, audit rows and outbox rows', async () 
   assert.deepEqual(audit.map((row) => row.action).sort(), ['create', 'update']);
   assert.ok(audit.find((row) => row.action === 'update').before);
 
-  // M2: the audit rows are queued too (audit is append-only and must sync), so the
-  // queue holds the create, its audit row, the update and its audit row.
-  assert.equal(await store.pendingChangeCount(), 4);
+  // M2: the audit rows are queued too (audit is append-only and must sync). The queue keeps
+  // ONE row per record — the update replaced the create for the party — so it holds the party,
+  // its two audit rows: three records, never four rows for the same record.
+  assert.equal(await store.pendingChangeCount(), 3);
 });
 
 test('soft delete keeps the record as a tombstone and hides it from queries', async () => {
@@ -158,4 +159,16 @@ test('invalid records are rejected before they reach the database', async () => 
   await assert.rejects(() => store.create('parties', { division: 'feed', name: '' }), (error) => error.code === 'validation.partyNameRequired');
   await assert.rejects(() => store.create('parties', { division: 'nope', name: 'x', isCustomer: true }), (error) => error.code === 'validation.divisionRequired');
   await assert.rejects(() => store.create('transfers', { fromAccountId: 'a', toAccountId: 'a', amount: 100 }), (error) => error.code === 'validation.transferSameAccount');
+});
+
+test('one queue row per record: a second write replaces the first, so no older body can follow', async () => {
+  const { store } = await bootStore('one-row');
+  const party = await store.create('parties', { division: 'feed', name: 'أحمد', isCustomer: true, isSupplier: false });
+  await store.update('parties', party.id, { phone: '0111' });
+  await store.update('parties', party.id, { phone: '0222' });
+  const outbox = await store.db.getAll('outbox');
+  const rows = outbox.filter((row) => row.store === 'parties');
+  assert.equal(rows.length, 1, 'three writes, one queued row');
+  assert.equal(rows[0].body.phone, '0222', 'and it carries the newest body');
+  assert.equal(rows[0].id, `parties\u0000${party.id}`, 'the row is keyed by the record');
 });
