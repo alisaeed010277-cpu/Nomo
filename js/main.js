@@ -7,7 +7,7 @@ import { loadApiBase } from './config/backend.js';
 import { createSyncEngine } from './sync/engine.js';
 import { syncedNow } from './sync/clock.js';
 import { needsQuickUnlock, openLockScreen, openDeviceLogin, openSetupFlow, runInitialPull, showBlockedScreen } from './ui/views/login.js';
-import { can, visibleDivisions } from './auth/permissions.js';
+import { can, canAny, visibleDivisions } from './auth/permissions.js';
 import { createRouter, navigate, parseRoute, routeFor } from './router.js';
 import { digits, today, date, dateTime } from './ui/format.js';
 import { el, clear, button, iconButton } from './ui/components.js';
@@ -722,26 +722,49 @@ function openSyncDetailSheet(status) {
 
 function openQuickAdd() {
   const route = parseRoute(location.hash);
-  const division = route.division === 'consolidated' ? (visibleDivisions()[0] || 'chicks') : route.division;
-  const content = el('div', { class: 'list' });
+  // Standing in «المجمع» there is no division to inherit, so the sheet asks instead of
+  // quietly filing the invoice in the first division it can see.
+  const inConsolidated = route.division === 'consolidated';
+  const division = inConsolidated ? (visibleDivisions()[0] || 'chicks') : route.division;
+  const divisions = visibleDivisions();
   const options = [
-    { view: 'sales', label: t('documents.newSale'), permission: 'createSales' },
-    { view: 'purchases', label: t('documents.newPurchase'), permission: 'createPurchases' },
-    { view: 'returns', label: t('documents.newReturn'), permission: 'createReturns' },
-    { view: 'customers', label: t('parties.newCustomer'), permission: 'manageParties' },
-    { view: 'suppliers', label: t('parties.newSupplier'), permission: 'manageParties' },
-    { view: 'items', label: t('items.new'), permission: 'manageItems' },
-    { view: 'payments', label: t('nav.payments'), permission: 'collect' },
-    { view: 'expenses', label: t('expenses.new'), permission: 'directExpenses' },
+    { view: 'sales', label: t('documents.newSale'), permission: 'createSales', needsDivision: true },
+    { view: 'purchases', label: t('documents.newPurchase'), permission: 'createPurchases', needsDivision: true },
+    { view: 'returns', label: t('documents.newReturn'), permission: 'createReturns', needsDivision: true },
+    { view: 'customers', label: t('parties.newCustomer'), permission: 'manageParties', needsDivision: true },
+    { view: 'suppliers', label: t('parties.newSupplier'), permission: 'manageParties', needsDivision: true },
+    { view: 'items', label: t('items.new'), permission: 'manageItems', needsDivision: true },
+    { view: 'payments', label: t('nav.payments'), permission: 'collect', needsDivision: true },
+    // the expense sheet asks shared-or-division itself, so it needs no step here
+    { view: 'expenses', label: t('expenses.new'), permission: 'directExpenses', needsDivision: false },
   ];
-  for (const option of options) {
-    if (!can(option.permission, division)) continue;
-    content.appendChild(el('button', {
-      type: 'button',
-      class: 'list-row',
-      onClick: () => goFromSheet(division, option.view, 'new'),
-    }, el('span', { class: 'list-row__main' }, el('span', { class: 'list-row__title' }, option.label))));
-  }
+  const allowed = options.filter((option) => (inConsolidated
+    ? canAny(option.permission, divisions)
+    : can(option.permission, division)));
+  const content = el('div', { class: 'list' });
+  const row = (label, onClick) => el('button', {
+    type: 'button',
+    class: 'list-row',
+    onClick,
+  }, el('span', { class: 'list-row__main' }, el('span', { class: 'list-row__title' }, label)));
+  const renderMenu = () => {
+    clear(content);
+    for (const option of allowed) {
+      content.appendChild(row(option.label, () => {
+        if (inConsolidated && option.needsDivision) renderDivision(option);
+        else goFromSheet(inConsolidated ? 'consolidated' : division, option.view, 'new');
+      }));
+    }
+  };
+  const renderDivision = (option) => {
+    clear(content);
+    content.appendChild(el('p', { class: 'muted' }, t('common.pickDivisionHint', { item: option.label })));
+    for (const id of divisions) {
+      content.appendChild(row(t(`divisions.${id}`), () => goFromSheet(id, option.view, 'new')));
+    }
+    content.appendChild(row(t('common.backToMenu'), renderMenu));
+  };
+  renderMenu();
   openSheet({ title: t('common.add'), content });
 }
 

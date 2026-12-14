@@ -54,6 +54,8 @@ export const messages = {
   },
   common: {
     add: 'إضافة',
+    pickDivisionHint: 'أين تُسجّل «{item}»؟',
+    backToMenu: 'رجوع',
     save: 'حفظ',
     saved: 'تم الحفظ',
     cancel: 'إلغاء',

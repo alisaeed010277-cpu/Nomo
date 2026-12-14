@@ -66,7 +66,7 @@ export async function render(ctx) {
         title: t('expenses.emptyTitle'),
         hint: t('expenses.emptyHint'),
         actionLabel: t('expenses.new'),
-        onAction: () => openExpenseSheet(ctx, { division: division === 'consolidated' ? 'chicks' : division, settings }),
+        onAction: () => openExpenseSheet(ctx, { division, settings }),
       }),
       renderCell: (expense, column) => {
         if (column.key === 'date') return fmtDate(expense.date);
@@ -119,14 +119,14 @@ export async function render(ctx) {
   container.appendChild(pageHeader({
     title: t('nav.expenses'),
     subtitle: t('expenses.subtitle'),
-    actions: button({ label: t('expenses.new'), onClick: () => openExpenseSheet(ctx, { division: division === 'consolidated' ? 'chicks' : division, settings }) }),
+    actions: button({ label: t('expenses.new'), onClick: () => openExpenseSheet(ctx, { division, settings }) }),
   }));
   container.appendChild(tabsNode);
   container.appendChild(bodyNode);
   renderTabs();
   renderBody();
 
-  if (route.id === 'new') openExpenseSheet(ctx, { division: division === 'consolidated' ? 'chicks' : division, settings });
+  if (route.id === 'new') openExpenseSheet(ctx, { division, settings });
 }
 
 async function deleteExpenseRow(ctx, expense) {
@@ -150,7 +150,8 @@ export async function openExpenseSheet(ctx, { division, settings }) {
   const { store } = ctx;
   const dataset = await store.loadDataset();
   const draft = {
-    scope: division,
+    // in المجمّع the form offers shared or a division; it must never start on a division
+    scope: division === 'consolidated' ? 'shared' : division,
     category: '',
     amount: null,
     date: today(),
