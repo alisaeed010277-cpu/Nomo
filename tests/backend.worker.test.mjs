@@ -653,3 +653,57 @@ test('a disabled user is refused everywhere, with no new login', async () => {
   });
   assert.equal(pull.status, 401);
 });
+test('«إغلاق الكل» dismisses exactly the conflicts it is given, and writes no records', async () => {
+  // two fresh conflicts, one per record, so the bulk call has more than one id to close
+  const fresh = [];
+  for (const [id, phone] of [['party-8', '0888'], ['party-9', '0999']]) {
+    const created = await push(owner.token, [
+      { store: 'parties', id, baseSeq: 0, deleted: false, body: partyBody(id, { phone }) },
+    ]);
+    const seq = created.body.results[0].seq;
+    await push(owner.token, [
+      { store: 'parties', id, baseSeq: seq, deleted: false, body: partyBody(id, { phone: `${phone}-new`, updatedAt: new Date(Date.now() + 5000).toISOString(), rev: 2, deviceId: 'device-b' }) },
+    ]);
+    const lost = await push(owner.token, [
+      { store: 'parties', id, baseSeq: seq, deleted: false, body: partyBody(id, { phone: `${phone}-old`, updatedAt: new Date(Date.now() - 60000).toISOString(), rev: 3 }) },
+    ]);
+    assert.equal(lost.body.results[0].status, 'conflict-lost');
+    fresh.push(id);
+  }
+
+  const listed = await call(server.base, '/admin/conflicts', { token: owner.token });
+  const mine = listed.body.conflicts.filter((row) => fresh.includes(row.recordId));
+  assert.equal(mine.length, 2, 'both losing versions are waiting');
+
+  const db = sqlite();
+  const recordsBefore = db.prepare('SELECT COUNT(*) AS n FROM records').get().n;
+  db.close();
+
+  const bulk = await call(server.base, '/admin/conflicts/dismiss', {
+    method: 'POST', token: owner.token, body: { ids: mine.map((row) => row.id) },
+  });
+  assert.equal(bulk.status, 200);
+  assert.equal(bulk.body.dismissed, 2, 'it reports how many it closed');
+
+  const db2 = sqlite();
+  const recordsAfter = db2.prepare('SELECT COUNT(*) AS n FROM records').get().n;
+  const stillThere = db2.prepare("SELECT COUNT(*) AS n FROM conflicts WHERE dismissed_at IS NULL AND record_id IN ('party-8','party-9')").get().n;
+  db2.close();
+  assert.equal(recordsAfter, recordsBefore, 'a bulk dismiss never writes a record');
+  assert.equal(stillThere, 0, 'and never touches a record either');
+
+  const after = await call(server.base, '/admin/conflicts', { token: owner.token });
+  assert.ok(!after.body.conflicts.some((row) => mine.some((closed) => closed.id === row.id)));
+
+  // running it again closes nothing and reports zero
+  const again = await call(server.base, '/admin/conflicts/dismiss', {
+    method: 'POST', token: owner.token, body: { ids: mine.map((row) => row.id) },
+  });
+  assert.equal(again.status, 200);
+  assert.equal(again.body.dismissed, 0);
+
+  // an empty list is refused rather than treated as "everything"
+  const empty = await call(server.base, '/admin/conflicts/dismiss', { method: 'POST', token: owner.token, body: { ids: [] } });
+  assert.equal(empty.status, 400);
+  assert.equal(empty.body.error, 'missing-ids');
+});

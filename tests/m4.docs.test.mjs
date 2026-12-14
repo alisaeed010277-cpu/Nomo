@@ -130,3 +130,34 @@ test('dates print as dd/mm/yyyy with western digits', () => {
   assert.equal(formatDate('2026-12-03'), '03/12/2026');
   assert.equal(formatDate(''), '');
 });
+
+test('the invoice prints its own «المتبقي» in every state, and it is the same number the screen shows', () => {
+  const summaryOf = (plan) => {
+    const texts = plan.pages.flatMap((page) => page.ops.filter((op) => op.type === 'text').map((op) => op.text));
+    const at = texts.indexOf('المتبقي');
+    assert.ok(at >= 0, 'the المتبقي label is printed');
+    return texts[at + 1];
+  };
+  const document = saleDocument(1); // one line: qty3 1000 × unitPrice 10000 / 1000 = 10000 piasters
+  const total = '100.00';
+
+  // nothing paid: the paper still says what is owed on this invoice
+  const unpaid = buildInvoicePlan({ document, party: { name: 'أحمد' }, items, settings });
+  assert.equal(summaryOf(unpaid), total);
+
+  // part paid
+  const part = buildInvoicePlan({ document: { ...document, paidNow: 2500 }, party: { name: 'أحمد' }, items, settings });
+  assert.equal(summaryOf(part), '75.00');
+
+  // fully paid: the line is there and reads zero
+  const paid = buildInvoicePlan({ document: { ...document, paidNow: 10000 }, party: { name: 'أحمد' }, items, settings });
+  assert.equal(summaryOf(paid), '0.00');
+
+  // settled by a voucher instead of cash: total − paidNow − allocations
+  const allocated = buildInvoicePlan({ document, party: { name: 'أحمد' }, items, settings, allocated: 4000 });
+  assert.equal(summaryOf(allocated), '60.00');
+
+  // a purchase invoice with nothing paid prints it too — the supplier-facing case
+  const purchase = buildInvoicePlan({ document: { ...document, type: 'purchase', number: 'FD-P-A-0001' }, party: { name: 'المورد' }, items, settings });
+  assert.equal(summaryOf(purchase), total);
+});

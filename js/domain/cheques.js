@@ -10,7 +10,11 @@
 //   b) treasury: a cheque touches an account only when cleared, on statusDate, in
 //      clearedAccountId. Pending, bounced and cancelled never touch any account.
 //   c) status changes are normal edits (rev bump, audit row, synced).
-//   d) pending -> cleared (تحصيل/صرف) | bounced | cancelled; undo needs a typed confirmation.
+//   d) pending -> cleared (تحصيل/صرف) | bounced | cancelled; cleared -> pending (undo) |
+//      bounced (the bounce is recorded in ONE write, so the money never sits in the treasury
+//      as if the cheque were still collected). A bounced cheque is final: it cannot go back
+//      to pending and cannot be collected again — the same paper never bounces and then
+//      clears. Undo needs a typed confirmation.
 
 export const CHEQUE_STATUSES = ['pending', 'cleared', 'bounced', 'cancelled'];
 
@@ -72,8 +76,8 @@ export const METHOD_ACCOUNT_KINDS = {
 
 const ALLOWED_TRANSITIONS = {
   pending: ['cleared', 'bounced', 'cancelled'],
-  cleared: ['pending'],
-  bounced: ['pending'],
+  cleared: ['pending', 'bounced'],
+  bounced: [],
   cancelled: ['pending'],
 };
 
@@ -106,6 +110,12 @@ export function applyChequeAction(payment, { action, date, accountId } = {}) {
   }
   if (action === 'undo') {
     if (current === 'pending') return { ok: false, error: 'cheque.alreadyPending' };
+    // a bounced cheque is final: undo would put the paper back in play and let it be collected
+    // a second time, which would count the same money twice
+    if (current === 'bounced') return { ok: false, error: 'cheque.bouncedFinal' };
+    if (!ALLOWED_TRANSITIONS[current] || !ALLOWED_TRANSITIONS[current].includes('pending')) {
+      return { ok: false, error: 'cheque.badTransition' };
+    }
     return { ok: true, patch: { cheque: { ...cheque, status: 'pending', statusDate: null, clearedAccountId: null } } };
   }
   return { ok: false, error: 'cheque.unknownAction' };

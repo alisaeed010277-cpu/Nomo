@@ -101,8 +101,11 @@ export async function render(ctx) {
 
   function renderTabs() {
     clear(tabsNode);
-    const received = cheques.filter((payment) => payment.direction === 'in');
-    const issued = cheques.filter((payment) => payment.direction === 'out');
+    // A bounced cheque is not money he received or still owes to a supplier: it stays listed
+    // (so it can be seen and traced) but it is not counted in either tab.
+    const counted = cheques.filter((payment) => payment.cheque.status !== 'bounced');
+    const received = counted.filter((payment) => payment.direction === 'in');
+    const issued = counted.filter((payment) => payment.direction === 'out');
     tabsNode.appendChild(tabs({
       items: [
         { value: 'in', label: t('cheque.received'), count: received.length },
@@ -220,12 +223,32 @@ function actionButtons(ctx, payment) {
     }));
     return wrapper;
   }
-  wrapper.appendChild(button({
-    label: t('cheque.undo'),
-    size: 'sm',
-    tone: 'ghost',
-    onClick: () => undoAction(ctx, payment),
-  }));
+  if (status === 'cleared') {
+    // the cheque was collected and the bank returned it: one action takes the money back out
+    // of the treasury and puts the debt back on the party, in the same write
+    wrapper.appendChild(button({
+      label: t('cheque.bounce'),
+      size: 'sm',
+      tone: 'ghost',
+      onClick: () => confirmAction(ctx, payment, 'bounce', t('cheque.confirmBounceCleared')),
+    }));
+    wrapper.appendChild(button({
+      label: t('cheque.undo'),
+      size: 'sm',
+      tone: 'ghost',
+      onClick: () => undoAction(ctx, payment),
+    }));
+    return wrapper;
+  }
+  if (status === 'cancelled') {
+    wrapper.appendChild(button({
+      label: t('cheque.undo'),
+      size: 'sm',
+      tone: 'ghost',
+      onClick: () => undoAction(ctx, payment),
+    }));
+  }
+  // a bounced cheque is final: no action, so the same paper cannot be collected twice
   return wrapper;
 }
 

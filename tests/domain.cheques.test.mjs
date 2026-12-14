@@ -6,7 +6,7 @@ import {
   applyChequeAction, chequeCountsForParty, paymentAccountEffect, isChequePayment,
   chequeAlerts, chequeUrgentCount,
 } from '../js/domain/cheques.js';
-import { computePartyBalances, computeAccountBalances, buildStatement, computeAging } from '../js/domain/ledger.js';
+import { computePartyBalances, computeAccountBalances, buildStatement, computeAging, documentRemaining } from '../js/domain/ledger.js';
 
 function chequePayment(overrides = {}) {
   return {
@@ -50,7 +50,18 @@ test('the state machine allows only the documented transitions', () => {
   assert.equal(applyChequeAction(pending, { action: 'cancel', date: '2026-01-20' }).patch.cheque.status, 'cancelled');
 
   const cleared = chequePayment({ cheque: { ...pending.cheque, status: 'cleared', statusDate: '2026-01-20', clearedAccountId: 'bank' } });
-  assert.equal(applyChequeAction(cleared, { action: 'bounce' }).ok, false, 'a cleared cheque cannot bounce without undo');
+  // a collected cheque bounces in one step: no detour through pending
+  const directBounce = applyChequeAction(cleared, { action: 'bounce', date: '2026-02-01' });
+  assert.equal(directBounce.ok, true);
+  assert.equal(directBounce.patch.cheque.status, 'bounced');
+  assert.equal(directBounce.patch.cheque.clearedAccountId, null, 'the clearing account is released in the same write');
+  assert.equal(directBounce.patch.cheque.statusDate, '2026-02-01');
+  // and once it bounced the same paper is never collected again
+  const bounced = chequePayment({ cheque: directBounce.patch.cheque });
+  assert.equal(applyChequeAction(bounced, { action: 'clear', date: '2026-02-02', accountId: 'bank' }).ok, false);
+  assert.equal(applyChequeAction(bounced, { action: 'undo' }).ok, false);
+  assert.equal(applyChequeAction(bounced, { action: 'undo' }).error, 'cheque.bouncedFinal');
+  assert.equal(applyChequeAction(bounced, { action: 'bounce' }).ok, false);
   const undone = applyChequeAction(cleared, { action: 'undo' });
   assert.equal(undone.ok, true);
   assert.equal(undone.patch.cheque.status, 'pending');
@@ -83,6 +94,36 @@ test('party balance: receipt mode counts a pending cheque, clearing mode does no
   const clearedDataset = { ...dataset, payments: cleared };
   assert.equal(computePartyBalances(clearedDataset, { chequeBalanceAt: 'receipt' }).get('c1').customer, 100000);
   assert.equal(computePartyBalances(clearedDataset, { chequeBalanceAt: 'clearing' }).get('c1').customer, 100000);
+});
+
+test('bouncing a collected cheque reverses the collection in one write: treasury, party and invoice agree', () => {
+  const document = { id: 's1', type: 'sale', division: 'feed', partyId: 'c1', date: '2026-01-01', createdAt: '2026-01-01T00:00:00.000Z', status: 'posted', paidNow: 0, invoiceDiscount: { type: 'amount', value: 0 }, lines: [{ itemId: 'i1', qty3: 200000, unitPrice: 1000, unit: 'شيكارة', index: 0 }] };
+  const parties = [{ id: 'c1', division: 'feed', name: 'عميل', isCustomer: true }];
+  const allocate = (payment) => ({ ...payment, allocations: [{ documentId: 's1', amount: 100000 }] });
+  const pending = allocate(chequePayment());
+  const cleared = allocate(chequePayment({ cheque: { ...pending.cheque, status: 'cleared', statusDate: '2026-01-20', clearedAccountId: 'bank' } }));
+  const bouncePatch = applyChequeAction(cleared, { action: 'bounce', date: '2026-02-01' });
+  assert.equal(bouncePatch.ok, true);
+  const bounced = allocate({ ...cleared, cheque: bouncePatch.patch.cheque });
+
+  const view = (payment) => {
+    const dataset = { parties, openingBalances: [], documents: [document], payments: [payment] };
+    return {
+      treasury: computeAccountBalances({ accounts, documents: [document], payments: [payment], transfers: [], expenses: [] }).accounts.get('bank').balance,
+      party: computePartyBalances(dataset, { chequeBalanceAt: 'receipt' }).get('c1').customer,
+      remaining: documentRemaining(document, [payment], { chequeBalanceAt: 'receipt' }).remaining,
+    };
+  };
+
+  // the invoice is 2,000.00 and the cheque settles 1,000.00 of it
+  assert.deepEqual(view(pending), { treasury: 0, party: 100000, remaining: 100000 });
+  assert.deepEqual(view(cleared), { treasury: 100000, party: 100000, remaining: 100000 });
+  // the bounce takes the money out of the treasury and puts the debt back, and the invoice reopens
+  assert.deepEqual(view(bounced), { treasury: 0, party: 200000, remaining: 200000 });
+  // nothing half-way exists: the bounced record moves no money at all
+  assert.equal(paymentAccountEffect(bounced), null);
+  assert.equal(chequeCountsForParty(bounced, 'receipt'), false);
+  assert.equal(chequeCountsForParty(bounced, 'clearing'), false);
 });
 
 test('a bounced or cancelled cheque brings the debt back in both modes', () => {

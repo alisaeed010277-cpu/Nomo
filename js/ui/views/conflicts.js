@@ -10,6 +10,7 @@
 // throws it away and takes the server's version.
 
 import { el, card, pageHeader, emptyState, listRow, button, tabs } from '../components.js';
+import { confirmSheet } from '../sheet.js';
 import { t } from '../../i18n/ar.js';
 import * as api from '../../sync/api.js';
 import { getSession } from '../../auth/session.js';
@@ -73,6 +74,16 @@ export async function render(ctx) {
     holder.appendChild(emptyState({ title: t('conflicts.emptyTitle'), hint: t('conflicts.emptyHint') }));
     return;
   }
+  if (list.length > 1) {
+    // Scoped to exactly the conflicts on this screen — the list just loaded — never to
+    // "everything on the server": the ids sent are the cards he is looking at.
+    holder.appendChild(el('div', { class: 'row-actions' },
+      button({
+        label: t('conflicts.dismissAll'),
+        tone: 'danger',
+        onClick: () => dismissAllConflicts({ ctx, list }),
+      })));
+  }
   for (const conflict of list) {
     const rows = el('div', { class: 'stack' });
     rows.appendChild(listRow({ title: t('conflicts.winner'), subtitle: describeVersion(conflict.winningBody, conflict.winningUpdatedAt, conflict.winningDevice) }));
@@ -105,6 +116,29 @@ function describeVersion(body, at, device) {
   if (body.date) parts.push(String(body.date));
   const head = parts.length ? parts.join(' · ') : `${t('conflicts.revLabel')} ${body.rev || 0}`;
   return `${head} — ${at ? dateTime(at) : ''} ${device ? `(${String(device).slice(0, 6)})` : ''}`;
+}
+
+/**
+ * «إغلاق الكل»: closes every conflict on this screen by keeping the server's version — the same
+ * effect as «اترك النسخة الفائزة» on each card. It only stamps the log rows as dismissed: it
+ * writes no data, it never restores a losing version, and it reports how many it closed.
+ */
+async function dismissAllConflicts({ ctx, list }) {
+  const confirmed = await confirmSheet({
+    title: t('conflicts.dismissAllTitle'),
+    message: t('conflicts.dismissAllConfirm', { count: list.length }),
+    confirmLabel: t('conflicts.dismissAll'),
+    tone: 'danger',
+  });
+  if (!confirmed) return;
+  try {
+    const session = getSession();
+    const result = await api.dismissConflicts(list.map((conflict) => conflict.id), session.token);
+    toast(t('conflicts.dismissAllDone', { count: result.dismissed || 0 }), { tone: 'success' });
+    ctx.rerender();
+  } catch {
+    toast(t('conflicts.errorHint'), { tone: 'error' });
+  }
 }
 
 async function dismissConflict({ ctx, conflict }) {

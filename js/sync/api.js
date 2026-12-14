@@ -159,6 +159,11 @@ export async function dismissConflict(conflictId, token) {
   return request(`${ENDPOINTS.conflicts}/${encodeURIComponent(conflictId)}/dismiss`, { method: 'POST', token });
 }
 
+/** «إغلاق الكل»: dismisses exactly the conflicts the caller names, in one request. */
+export async function dismissConflicts(conflictIds, token) {
+  return request(`${ENDPOINTS.conflicts}/dismiss`, { method: 'POST', body: { ids: conflictIds }, token });
+}
+
 export async function exportAll(token) {
   return request(ENDPOINTS.export, { token });
 }
