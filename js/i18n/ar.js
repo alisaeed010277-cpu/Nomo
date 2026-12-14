@@ -343,6 +343,12 @@ export const messages = {
       compensation: 'تعويض',
       creditNote: 'إشعار خصم',
     },
+    // A list that holds two document types names the active one: «التعويضات» holds both a
+    // تعويض and an إشعار خصم من مورد, and each needs its own empty state and summary word.
+    byType: {
+      compensation: { empty: 'لا توجد تعويضات', plural: 'التعويضات' },
+      purchaseCredit: { empty: 'لا توجد إشعارات خصم من مورد', plural: 'إشعارات خصم من مورد' },
+    },
     list: {
       sales: { title: 'فواتير المبيعات', empty: 'لا توجد فواتير مبيعات', plural: 'الفواتير' },
       purchases: { title: 'فواتير المشتريات', empty: 'لا توجد فواتير مشتريات', plural: 'الفواتير' },

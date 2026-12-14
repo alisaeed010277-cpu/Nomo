@@ -64,8 +64,8 @@ export const DEFAULT_SETTINGS = {
     // Medicines: an expiry month/year is required on purchases (and purchase returns)
     // unless the owner turns this off.
     medsExpiryRequired: true,
-    // Invoice previous/current balance block (M4 draws it; the toggle exists from M3).
-    showInvoiceBalances: true,
+    // showInvoiceBalances lives on the public row only: it is a property of the printed sheet,
+    // and the print reads settings.public. A private copy used to exist and controlled nothing.
     categories: {
       shared: ['إيجار', 'رواتب', 'كهرباء ومياه', 'اتصالات وإنترنت', 'صيانة', 'مواصلات', 'أخرى'],
       direct: {

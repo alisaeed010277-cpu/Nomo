@@ -50,6 +50,17 @@ test('dynamic keys used with template strings exist', () => {
   assert.deepEqual(missing, []);
 });
 
+test('a list that holds two document types names each of them', () => {
+  // «التعويضات» holds both a تعويض and an إشعار خصم من مورد; the empty state, the summary and
+  // the «new» button read the active type, so both need their own words.
+  for (const type of ['compensation', 'purchaseCredit']) {
+    assert.equal(hasKey(`documents.byType.${type}.empty`), true, type);
+    assert.equal(hasKey(`documents.byType.${type}.plural`), true, type);
+  }
+  assert.notEqual(t('documents.byType.compensation.empty'), t('documents.byType.purchaseCredit.empty'));
+  assert.notEqual(t('documents.byType.compensation.plural'), t('documents.byType.purchaseCredit.plural'));
+});
+
 test('no Arabic literals are hard-coded in views', () => {
   const offenders = [];
   for (const file of files) {

@@ -263,6 +263,10 @@ export async function render(ctx) {
     profileNode.appendChild(el('div', { class: 'grid-2' },
       fieldFor('signatureReceiver', 'settings.signatureReceiver'),
       fieldFor('signatureAccountant', 'settings.signatureAccountant')));
+    // The one control that owns «إظهار الرصيد السابق والحالي على الفاتورة»: it is a property of
+    // the printed sheet, so it sits with the company profile and writes the public row — the
+    // same row the print reads (js/docs/documents.js). A second copy under «مدة الآجل» wrote the
+    // private row, which nothing read, so the toggle did nothing.
     profileNode.appendChild(el('label', { class: 'checkbox' },
       el('input', {
         type: 'checkbox',
@@ -377,17 +381,6 @@ export async function render(ctx) {
         },
       }),
       el('span', { class: 'checkbox__label' }, t('settings.medsExpiry'))));
-    m3Node.appendChild(el('label', { class: 'checkbox' },
-      el('input', {
-        type: 'checkbox',
-        checked: settings.private.showInvoiceBalances !== false,
-        onChange: async (event) => {
-          await store.saveSettings('private', { showInvoiceBalances: event.target.checked });
-          settings = await store.settings();
-          toast(t('common.saved'), { tone: 'success' });
-        },
-      }),
-      el('span', { class: 'checkbox__label' }, t('settings.invoiceBalances'))));
     m3Node.appendChild(field({
       label: t('settings.expiryThresholds'),
       control: textInput({

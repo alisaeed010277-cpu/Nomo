@@ -89,6 +89,17 @@ export async function renderList(ctx, { types, listKey = 'sales' }) {
     page: 1,
   };
 
+  // A screen that holds more than one document type (التعويضات holds both a تعويض and an
+  // إشعار خصم من مورد) has to name the ACTIVE type everywhere: the empty state, the summary,
+  // the Excel title, the «new» button and the sheet it opens. Reading types[0] left the
+  // supplier credit note with no way to be created from the screen.
+  const activeType = () => state.typeFilter || types[0];
+  function typeText(kind) {
+    const key = `documents.byType.${activeType()}.${kind}`;
+    const value = t(key);
+    return value === key ? t(`documents.list.${listKey}.${kind}`) : value;
+  }
+
   const documents = dataset.documents
     .filter((document) => types.includes(document.type))
     .filter((document) => division === 'consolidated' || document.division === division);
@@ -115,10 +126,10 @@ export async function renderList(ctx, { types, listKey = 'sales' }) {
     const rows = filtered();
     if (rows.length === 0) {
       listNode.appendChild(emptyState({
-        title: t(`documents.list.${listKey}.empty`),
-        hint: t('documents.emptyHint', { noun: nounOne(types[0]) }),
-        actionLabel: t(newDocumentKey(types[0])),
-        onAction: () => openEditor(ctx, { type: types[0] }),
+        title: typeText('empty'),
+        hint: t('documents.emptyHint', { noun: nounOne(activeType()) }),
+        actionLabel: t(newDocumentKey(activeType())),
+        onAction: () => openEditor(ctx, { type: activeType() }),
       }));
       return;
     }
@@ -172,7 +183,7 @@ export async function renderList(ctx, { types, listKey = 'sales' }) {
       return acc;
     }, { total: 0, count: 0 });
     listNode.appendChild(el('p', { class: 'muted' },
-      t('documents.summary', { plural: t(`documents.list.${listKey}.plural`), count: digits(totals.count), total: money(totals.total) })));
+      t('documents.summary', { plural: typeText('plural'), count: digits(totals.count), total: money(totals.total) })));
   }
 
   const filters = el('div', { class: 'filters' },
@@ -204,7 +215,10 @@ export async function renderList(ctx, { types, listKey = 'sales' }) {
         },
       }))));
 
-  const header = pageHeader({
+  const headerHost = el('div');
+  function renderHeader() {
+    clear(headerHost);
+    headerHost.appendChild(pageHeader({
     title: t(`documents.list.${listKey}.title`),
     subtitle: division === 'consolidated' ? t('common.allDivisions') : t(`divisions.${division}`),
     actions: frag(
@@ -216,8 +230,8 @@ export async function renderList(ctx, { types, listKey = 'sales' }) {
           const totalsOf = (document) => computeDocumentTotals(document);
           exportExcel({
             settings,
-            fileName: reportFileName(types[0], today(), today(), 'xlsx'),
-            title: t(`documents.list.${listKey}.title`),
+            fileName: reportFileName(activeType(), today(), today(), 'xlsx'),
+            title: typeText('plural'),
             period: division === 'consolidated' ? t('common.allDivisions') : t(`divisions.${division}`),
             columns: [
               { label: t('documents.number'), width: 18 },
@@ -259,12 +273,14 @@ export async function renderList(ctx, { types, listKey = 'sales' }) {
         },
       }),
       button({
-        label: t(newDocumentKey(types[0])),
-        onClick: () => openEditor(ctx, { type: types[0] }),
+        label: t(newDocumentKey(activeType())),
+        onClick: () => openEditor(ctx, { type: activeType() }),
       })),
-  });
+    }));
+  }
+  renderHeader();
 
-  container.appendChild(header);
+  container.appendChild(headerHost);
   container.appendChild(filters);
   if (types.length > 1) {
     container.appendChild(segmented({
@@ -273,6 +289,7 @@ export async function renderList(ctx, { types, listKey = 'sales' }) {
       onChange: (value) => {
         state.typeFilter = value;
         state.page = 1;
+        renderHeader();
         renderRows();
       },
     }));
@@ -281,7 +298,7 @@ export async function renderList(ctx, { types, listKey = 'sales' }) {
   renderRows();
 
   if (route.id === 'new') {
-    openEditor(ctx, { type: types[0] });
+    openEditor(ctx, { type: activeType() });
   }
 }
 
