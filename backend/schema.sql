@@ -102,3 +102,18 @@ CREATE TABLE IF NOT EXISTS login_attempts (
   locked_until TEXT,
   last_at TEXT NOT NULL
 );
+
+-- Who changed what, for the accountability the owner asked for (M4). Append-only.
+CREATE TABLE IF NOT EXISTS audit (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL,
+  actor_user_id TEXT NOT NULL,
+  actor_name TEXT NOT NULL,
+  action TEXT NOT NULL,
+  target_type TEXT NOT NULL,
+  target_id TEXT NOT NULL,
+  details TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS audit_workspace_created ON audit (workspace_id, created_at DESC);
