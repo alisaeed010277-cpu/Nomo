@@ -15,7 +15,7 @@ import {
   searchSelect, emptyState, chip, dataTable, segmented, sectionTitle, inlineError, printBlock, afterSave,
   dateInput, monthInput,
 } from '../components.js';
-import { openSheet, confirmSheet, closeTopSheet, setUnsaved } from '../sheet.js';
+import { openSheet, confirmSheet, closeTopSheet, closeSheetSilently, setUnsaved } from '../sheet.js';
 import { buildInvoicePlan, documentTitle } from '../../docs/documents.js';
 import { openDocumentPreview } from '../../docs/preview.js';
 import { documentFileName } from '../../docs/files.js';
@@ -283,6 +283,9 @@ export async function openEditor(ctx, { type, existing, division }) {
   const docType = existing ? existing.type : type;
   const isReturn = docType === 'saleReturn' || docType === 'purchaseReturn';
   const isPurchaseSide = PURCHASE_TYPES.includes(docType);
+  // The party on a sale is a customer and on a purchase a supplier, so the field and its
+  // picker name it that way instead of the generic «الطرف».
+  const partyFieldLabel = t(isPurchaseSide ? 'parties.supplierLabel' : 'parties.customerLabel');
   const settings = await store.settings();
   const medsExpiryRequired = settings.private.medsExpiryRequired !== false;
 
@@ -317,8 +320,11 @@ export async function openEditor(ctx, { type, existing, division }) {
       meta: party.isCustomer && party.isSupplier ? t('parties.both') : '',
     })),
     value: draft.partyId,
-    placeholder: t('documents.chooseParty'),
-    title: t('documents.party'),
+    placeholder: t(isPurchaseSide ? 'parties.chooseSupplier' : 'parties.chooseCustomer'),
+    title: partyFieldLabel,
+    searchPlaceholder: t(isPurchaseSide ? 'parties.searchSupplier' : 'parties.searchCustomer'),
+    emptyTitle: t(isPurchaseSide ? 'parties.pickSupplierEmpty' : 'parties.pickCustomerEmpty'),
+    emptyHint: t(isPurchaseSide ? 'parties.pickSupplierEmptyHint' : 'parties.pickCustomerEmptyHint'),
     onSelect: (value) => {
       draft.partyId = value;
       const party = parties.find((row) => row.id === value);
@@ -494,7 +500,7 @@ export async function openEditor(ctx, { type, existing, division }) {
   let dueDateInput = null;
   const headerRow = el('div', { class: 'stack' },
     el('div', { class: 'grid-2' },
-      field({ label: t('documents.party'), control: partyPicker.node }),
+      field({ label: partyFieldLabel, control: partyPicker.node }),
       field({
         label: t('common.date'),
         control: dateInput({ value: draft.date, onChange: (value) => { draft.date = value || ''; } }),
@@ -580,10 +586,24 @@ export async function openEditor(ctx, { type, existing, division }) {
         showWarnings(result.warnings);
         toast(t('documents.saved', { noun: noun(docType), number: result.record.number }), { tone: 'success' });
       }
+      // A saved record leaves no draft behind. The dirty flag is cleared before the sheet is
+      // announced or closed: otherwise the close path refuses to close it and the user is told
+      // «لديك تعديلات غير محفوظة» over a record that is already saved.
+      saved = true;
+      dirty = false;
+      setUnsaved(false);
+      sheet.setDirty(false);
       globalThis.document.dispatchEvent(new CustomEvent('pt:saved'));
       if (andNew) {
-        closeTopSheet();
-        openEditor(ctx, { type: docType, division: draft.division });
+        // Collapse this sheet's history entry and close it without a pop, the same way afterSave
+        // leaves the list: a deferred history.back() racing the new editor is what left the fresh
+        // sheet looking dirty.
+        history.replaceState(null, '', location.hash);
+        closeSheetSilently();
+        await openEditor(ctx, { type: docType, division: draft.division });
+        // the next document starts empty, so nothing is pending: clear the flag the closing
+        // sheet may have set on its way out
+        setUnsaved(false);
       } else {
         afterSave(ctx, listViewFor(docType));
       }
@@ -601,8 +621,11 @@ export async function openEditor(ctx, { type, existing, division }) {
   };
 
   let dirty = false;
+  let saved = false;
   const markDirty = () => {
-    if (dirty) return;
+    // a sheet that has just saved is closing: the blur of the field the save button took focus
+    // from must not mark it dirty again
+    if (saved || dirty) return;
     dirty = true;
     setUnsaved(true);
     sheet.setDirty(true);
@@ -619,7 +642,9 @@ export async function openEditor(ctx, { type, existing, division }) {
     actions: [
       // the explicit way out of a dirty editor: discard on purpose
       { label: t('common.cancel'), closeOnClick: false, onClick: () => closeTopSheet(false, true) },
-      isEdit ? null : { label: t('documents.saveAndNew'), onClick: () => save(true) },
+      // save() closes this sheet itself; letting the button wrapper close it first is what made
+      // the dirty guard toast «لديك تعديلات غير محفوظة» over a record that had just been saved
+      isEdit ? null : { label: t('documents.saveAndNew'), closeOnClick: false, onClick: () => save(true) },
       { label: t('common.save'), primary: true, closeOnClick: false, onClick: () => save(false) },
     ].filter(Boolean),
   });

@@ -131,27 +131,42 @@ export async function openPaymentSheet(ctx, { division, partyId, direction }) {
   const body = el('div', { class: 'stack' });
   const allocationsNode = el('div', { class: 'stack' });
 
-  const partyPicker = searchSelect({
-    items: dataset.parties
-      .filter((party) => party.division === draft.division && (party.isCustomer || party.isSupplier))
-      .map((party) => ({
-        value: party.id,
-        label: party.name,
-        sub: party.isCustomer && party.isSupplier ? t('parties.both') : party.isCustomer ? t('parties.customer') : t('parties.supplier'),
-      })),
-    value: draft.partyId,
-    placeholder: t('documents.chooseParty'),
-    onSelect: (value) => {
-      draft.partyId = value;
-      const party = dataset.parties.find((row) => row.id === value);
-      if (party) {
-        draft.role = party.isSupplier && !party.isCustomer ? 'supplier' : 'customer';
-        draft.direction = draft.role === 'supplier' ? 'out' : 'in';
-        renderAllocations();
-        renderDirection();
-      }
-    },
-  });
+  // A receipt (سند تحصيل) comes from a customer, a payment voucher (سند سداد) goes to a
+  // supplier, so the field and its picker follow the direction instead of saying «الطرف».
+  const partyFieldNode = el('div');
+  const renderParty = () => {
+    clear(partyFieldNode);
+    const isOut = draft.direction === 'out';
+    partyFieldNode.appendChild(field({
+      label: t(isOut ? 'parties.supplierLabel' : 'parties.customerLabel'),
+      control: searchSelect({
+        items: dataset.parties
+          .filter((party) => party.division === draft.division && (isOut ? party.isSupplier : party.isCustomer))
+          .map((party) => ({
+            value: party.id,
+            label: party.name,
+            sub: party.isCustomer && party.isSupplier ? t('parties.both') : party.isCustomer ? t('parties.customer') : t('parties.supplier'),
+          })),
+        value: draft.partyId,
+        placeholder: t(isOut ? 'parties.chooseSupplier' : 'parties.chooseCustomer'),
+        title: t(isOut ? 'parties.supplierLabel' : 'parties.customerLabel'),
+        searchPlaceholder: t(isOut ? 'parties.searchSupplier' : 'parties.searchCustomer'),
+        emptyTitle: t(isOut ? 'parties.pickSupplierEmpty' : 'parties.pickCustomerEmpty'),
+        emptyHint: t(isOut ? 'parties.pickSupplierEmptyHint' : 'parties.pickCustomerEmptyHint'),
+        onSelect: (value) => {
+          draft.partyId = value;
+          const party = dataset.parties.find((row) => row.id === value);
+          if (party) {
+            draft.role = party.isSupplier && !party.isCustomer ? 'supplier' : 'customer';
+            draft.direction = draft.role === 'supplier' ? 'out' : 'in';
+          }
+          renderParty();
+          renderDirection();
+          renderAllocations();
+        },
+      }).node,
+    }));
+  };
 
   const directionNode = el('div');
   const renderDirection = () => {
@@ -164,7 +179,13 @@ export async function openPaymentSheet(ctx, { division, partyId, direction }) {
       value: draft.direction,
       onChange: (value) => {
         draft.direction = value;
+        draft.role = value === 'out' ? 'supplier' : 'customer';
+        // a party that does not fit the new direction is cleared, never carried over silently
+        const chosen = dataset.parties.find((row) => row.id === draft.partyId);
+        if (chosen && !(value === 'out' ? chosen.isSupplier : chosen.isCustomer)) draft.partyId = null;
+        renderParty();
         renderDirection();
+        renderAllocations();
       },
     }));
   };
@@ -263,7 +284,7 @@ export async function openPaymentSheet(ctx, { division, partyId, direction }) {
     }
   }
 
-  body.appendChild(field({ label: t('documents.party'), control: partyPicker.node }));
+  body.appendChild(partyFieldNode);
   body.appendChild(field({ label: t('payments.direction'), control: directionNode }));
   body.appendChild(el('div', { class: 'grid-2' },
     field({
@@ -284,6 +305,7 @@ export async function openPaymentSheet(ctx, { division, partyId, direction }) {
   }));
   body.appendChild(field({ label: t('common.notes'), control: textArea({ value: draft.note, onInput: (value) => { draft.note = value; } }) }));
   body.appendChild(allocationsNode);
+  renderParty();
   renderDirection();
   renderMethod();
   renderAccount();

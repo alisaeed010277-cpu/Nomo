@@ -253,7 +253,7 @@ export function searchInput({ placeholder, onInput, value }) {
  * Searchable picker: a button that opens a searchable list in a sheet.
  * items: [{ value, label, sub, meta }]
  */
-export function searchSelect({ items, value, placeholder, onSelect, title, allowClear }) {
+export function searchSelect({ items, value, placeholder, onSelect, title, allowClear, searchPlaceholder, emptyTitle, emptyHint }) {
   const labelNode = el('span', { class: 'picker__value' });
   const button = el('button', { type: 'button', class: 'input picker' }, labelNode, el('span', { class: 'picker__caret' }, '▾'));
   let selected = value || null;
@@ -266,7 +266,7 @@ export function searchSelect({ items, value, placeholder, onSelect, title, allow
   button.addEventListener('click', () => {
     const listNode = el('div', { class: 'picker-list' });
     const search = searchInput({
-      placeholder: t('common.search'),
+      placeholder: searchPlaceholder || t('common.search'),
       onInput: (text) => renderList(text),
     });
     const renderList = (text) => {
@@ -288,8 +288,8 @@ export function searchSelect({ items, value, placeholder, onSelect, title, allow
       }
       if (filtered.length === 0) {
         listNode.appendChild(items.length === 0
-          ? emptyState({ title: t('common.pickerEmptyTitle'), hint: t('common.pickerEmptyHint') })
-          : emptyState({ title: t('common.noResults'), hint: t('common.noResultsHint') }));
+          ? emptyState({ title: emptyTitle || t('common.pickerEmptyTitle'), hint: emptyHint || t('common.pickerEmptyHint') })
+          : emptyState({ title: emptyTitle || t('common.noResults'), hint: emptyHint || t('common.noResultsHint') }));
       }
       for (const item of filtered) {
         listNode.appendChild(listRow({

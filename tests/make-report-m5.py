@@ -215,6 +215,13 @@ li {{ margin: 3px 0; }}
 
 </body></html>
 """
+# The owner reads Western digits (his decision of 14 Dec), so the report prints them too:
+# Arabic-Indic digits and the Arabic thousands/decimal marks become 0-9 and , .
+DIGIT_MAP = str.maketrans({
+    **{chr(0x0660 + i): str(i) for i in range(10)},
+    '\u066c': ',', '\u066b': '.',
+})
+doc = doc.translate(DIGIT_MAP)
 (BUILD / "m5-report.html").write_text(doc, encoding="utf-8")
 subprocess.run(["google-chrome", "--headless", "--disable-gpu", "--no-sandbox", "--no-pdf-header-footer",
                 f"--print-to-pdf={OUT}", f"file://{BUILD / 'm5-report.html'}"], check=True, capture_output=True)
