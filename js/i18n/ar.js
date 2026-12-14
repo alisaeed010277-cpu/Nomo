@@ -300,6 +300,7 @@ export const messages = {
     subtotal: 'قبل الخصم',
     paidNow: 'مدفوع الآن',
     paidByVouchers: 'مسدّد بسندات',
+    settled: 'المسدد',
     refundNow: 'مرتجع نقدي الآن',
     paidAccount: 'الخزينة',
     paid: 'مسدّد',

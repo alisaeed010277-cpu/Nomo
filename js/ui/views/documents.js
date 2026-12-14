@@ -225,26 +225,36 @@ export async function renderList(ctx, { types, listKey = 'sales' }) {
               { label: t('documents.party'), width: 30 },
               { label: t('common.total'), width: 16, type: 'money' },
               { label: t('documents.paidNow'), width: 16, type: 'money' },
+              // ما سُدّد على الفاتورة فعلاً: الإجمالي ناقص المتبقي، أي مدفوع الآن + المسدّد بسندات
+              { label: t('documents.settled'), width: 16, type: 'money' },
               { label: t('documents.remaining'), width: 16, type: 'money' },
             ],
-            rows: all.map((document) => {
+            rows: (() => all.map((document) => {
               const party = partyById.get(document.partyId);
               const totals = totalsOf(document);
+              const paidNow = Math.trunc(document.paidNow || 0);
+              const remaining = totals.total - paidNow - (allocatedByDoc.get(document.id) || 0);
               return [
                 document.number,
                 document.date,
                 party ? party.name : '',
                 totals.total,
-                document.paidNow || 0,
-                totals.total - (document.paidNow || 0) - (allocatedByDoc.get(document.id) || 0),
+                paidNow,
+                totals.total - remaining,
+                remaining,
               ];
-            }),
-            totals: [
-              t('common.total'), '', '',
-              all.reduce((sum, document) => sum + totalsOf(document).total, 0),
-              all.reduce((sum, document) => sum + (document.paidNow || 0), 0),
-              all.reduce((sum, document) => sum + totalsOf(document).total - (document.paidNow || 0), 0),
-            ],
+            }))(),
+            // the totals row is the sum of the columns above it, cell for cell
+            totals: (() => {
+              const cells = all.map((document) => {
+                const totals = totalsOf(document);
+                const paidNow = Math.trunc(document.paidNow || 0);
+                const remaining = totals.total - paidNow - (allocatedByDoc.get(document.id) || 0);
+                return [totals.total, paidNow, totals.total - remaining, remaining];
+              });
+              const sum = (index) => cells.reduce((acc, row) => acc + row[index], 0);
+              return [t('common.total'), '', '', sum(0), sum(1), sum(2), sum(3)];
+            })(),
           });
         },
       }),
