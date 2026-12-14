@@ -13,7 +13,7 @@ import { digits, today, date, dateTime } from './ui/format.js';
 import { el, clear, button, iconButton } from './ui/components.js';
 import { openSheet, closeTopSheet, closeSheetSilently, sheetDepth, confirmSheet } from './ui/sheet.js';
 import { toast, showBanner, hideBanner } from './ui/toast.js';
-import { openBackupDatabase, saveSnapshot, listSnapshots, latestUsableSnapshot, shouldRunAutoBackup, requestPersistentStorage, storageStatus, buildBackupFile, downloadText, backupFileName } from './backup.js';
+import { openBackupDatabase, saveSnapshot, listSnapshots, latestUsableSnapshot, shouldRunAutoBackup, snapshotDay, requestPersistentStorage, storageStatus, buildBackupFile, downloadText, backupFileName } from './backup.js';
 import { localStatus, createStatusStore } from './sync/status.js';
 import { searchAll } from './domain/search.js';
 import { generateDemoData } from './demo.js';
@@ -364,18 +364,28 @@ export async function attemptAutoBackup(store, backupDatabase) {
     const file = buildBackupFile({ data, createdAt: new Date().toISOString(), schemaVersion: SCHEMA_VERSION });
     const hasData = Object.values(file.counts).some((value) => value > 0);
     if (!hasData) return;
-    // Once per calendar day, decided from the snapshots themselves: a trader who opens
-    // the app ten times in an evening still has yesterday and last week to go back to.
-    const existing = await listSnapshots(backupDatabase);
+    // Once per calendar day, in the device's own timezone, checked twice:
+    //  - the day key on the device (meta), which an import never touches, so a restore cannot
+    //    hand back yesterday's «not backed up yet»;
+    //  - the snapshots themselves, which are the record of what actually exists.
+    // Both compare LOCAL days. Reading a UTC stamp's first ten characters against a local day
+    // key is what made this fire on every open between midnight and 02:00 in Cairo.
     const todayKey = today();
+    const lastDay = await store.getMeta('lastBackupDay', null);
+    if (lastDay === todayKey) return;
+    const existing = await listSnapshots(backupDatabase);
     const already = (existing || []).some((snapshot) => snapshot.kind === 'daily'
-      && String(snapshot.at || '').slice(0, 10) === todayKey);
+      && snapshotDay(snapshot) === todayKey);
     if (already) {
       await store.setMeta('lastBackupAt', new Date().toISOString());
+      await store.setMeta('lastBackupDay', todayKey);
       return;
     }
     await saveSnapshot(backupDatabase, { kind: 'daily', data, note: 'auto daily' });
     await store.setMeta('lastBackupAt', new Date().toISOString());
+    // written before the download so a blocked download cannot make the app try again on the
+    // next open: the day is spent either way, and the banner tells him how to get the file
+    await store.setMeta('lastBackupDay', todayKey);
     const filename = backupFileName(today(), 'auto');
     try {
       downloadText(filename, JSON.stringify(file));

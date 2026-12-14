@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { createFakeIndexedDB } from './fixtures/fake-idb.mjs';
 import { openDatabase, createDbAccess, SYNCED_STORES, SCHEMA_VERSION } from '../js/db.js';
 import { createAppStore } from '../js/store.js';
-import { buildBackupFile, validateBackupFile, importBackup, checksumOf, assertSafeReplace, countRecords } from '../js/backup.js';
+import { buildBackupFile, validateBackupFile, importBackup, checksumOf, assertSafeReplace, countRecords, localDayOf, snapshotDay, shouldRunAutoBackup } from '../js/backup.js';
 
 async function seed(store) {
   const cash = await store.create('accounts', { name: 'خزنة', kind: 'cash', scope: 'shared', division: 'shared', openingBalance: 50000, active: true });
@@ -132,4 +132,27 @@ test('checksum is stable regardless of key order', () => {
   const a = { b: 1, a: [{ y: 2, x: 1 }] };
   const b = { a: [{ x: 1, y: 2 }], b: 1 };
   assert.equal(checksumOf(a), checksumOf(b));
+});
+
+test('«once per day» compares local days, not the first ten characters of a UTC stamp', () => {
+  // Cairo is UTC+2. A backup taken at 00:30 local is stamped 22:30Z on the PREVIOUS day; the
+  // old guard read that as yesterday and fired again on every open until 02:00 local.
+  const CAIRO = -120;
+  const at0030 = '2026-12-14T22:30:00.000Z';
+  assert.equal(localDayOf(at0030, CAIRO), '2026-12-15');
+  assert.equal(shouldRunAutoBackup(at0030, '2026-12-15', CAIRO), false, 'already backed up today');
+  assert.equal(shouldRunAutoBackup(at0030, '2026-12-16', CAIRO), true, 'a new day runs it again');
+  // and the plain evening case still works
+  assert.equal(shouldRunAutoBackup('2026-12-14T19:00:00.000Z', '2026-12-15', CAIRO), true);
+
+  // a zone behind UTC has the mirror problem, in the evening
+  const NEW_YORK = 300;
+  const at2100 = '2026-12-15T02:00:00.000Z';
+  assert.equal(localDayOf(at2100, NEW_YORK), '2026-12-14');
+  assert.equal(shouldRunAutoBackup(at2100, '2026-12-14', NEW_YORK), false);
+
+  // the day stored on the snapshot wins, and an older snapshot without one still resolves
+  assert.equal(snapshotDay({ kind: 'daily', day: '2026-12-15', at: at0030 }), '2026-12-15');
+  assert.equal(snapshotDay({ kind: 'daily', at: '2026-12-15T09:00:00.000Z' }), '2026-12-15');
+  assert.equal(snapshotDay(null), '');
 });

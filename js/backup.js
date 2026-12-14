@@ -143,12 +143,38 @@ function backupRequest(database, mode, fn) {
   });
 }
 
+/**
+ * The calendar day an instant falls on, in the device's own timezone — the same frame
+ * `today()` (js/ui/format.js) uses for the file name. Stamps are stored in UTC, so comparing
+ * their first ten characters with a local day key is wrong for the hours around midnight:
+ * at 00:30 in Cairo a backup stamped 22:30Z still reads as yesterday and the guard fires again
+ * on every open. `offsetMinutes` exists so a test can pin a timezone.
+ */
+export function localDayOf(value, offsetMinutes) {
+  if (!value) return '';
+  const time = new Date(value);
+  if (Number.isNaN(time.getTime())) return String(value).slice(0, 10);
+  const offset = Number.isFinite(offsetMinutes) ? offsetMinutes : time.getTimezoneOffset();
+  return new Date(time.getTime() - offset * 60000).toISOString().slice(0, 10);
+}
+
+/** The day a stored snapshot belongs to, local: the day it recorded, else derived from `at`. */
+export function snapshotDay(snapshot) {
+  if (!snapshot) return '';
+  if (snapshot.day) return String(snapshot.day);
+  return localDayOf(snapshot.at);
+}
+
 export async function saveSnapshot(database, { kind, data, at, schemaVersion, note }) {
-  const id = `${kind}-${at || new Date().toISOString()}-${newId().slice(0, 8)}`;
+  const stamp = at || new Date().toISOString();
+  const id = `${kind}-${stamp}-${newId().slice(0, 8)}`;
   const record = {
     id,
     kind,
-    at: at || new Date().toISOString(),
+    at: stamp,
+    // the local day this snapshot belongs to, so «once per day» never depends on reading a UTC
+    // stamp back as if it were local
+    day: localDayOf(stamp),
     schemaVersion: schemaVersion || SCHEMA_VERSION,
     note: note || '',
     counts: countRecords(data),
@@ -300,7 +326,7 @@ export async function requestPersistentStorage() {
   }
 }
 
-export function shouldRunAutoBackup(lastBackupAt, today) {
-  const last = lastBackupAt ? String(lastBackupAt).slice(0, 10) : null;
+export function shouldRunAutoBackup(lastBackupAt, today, offsetMinutes) {
+  const last = lastBackupAt ? localDayOf(lastBackupAt, offsetMinutes) : null;
   return last !== String(today).slice(0, 10);
 }
