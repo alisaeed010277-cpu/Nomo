@@ -107,7 +107,7 @@ function partyBlock(layout, party) {
 }
 
 /** Sales invoice, purchase invoice and both returns: one layout. */
-export function buildInvoicePlan({ document, party, items, settings, balance, digits = 'western', creatorName = '' }) {
+export function buildInvoicePlan({ document, party, items, settings, balance, digits = 'western', creatorName = '', allocated = 0 }) {
   const profile = settings.public || {};
   const division = document.division;
   const layout = createLayout({ division, digits }).start();
@@ -145,7 +145,7 @@ export function buildInvoicePlan({ document, party, items, settings, balance, di
   summary.push({ label: 'الصافي', value: moneyText(totals.total, digits), strong: true, color: '#082820' });
   if (document.paidNow) {
     summary.push({ label: `مدفوع الآن (${METHOD_LABEL[document.paidMethod || 'cash'] || ''})`, value: moneyText(document.paidNow, digits) });
-    summary.push({ label: 'المتبقي', value: moneyText(totals.total - Math.trunc(document.paidNow || 0), digits), strong: true });
+    summary.push({ label: 'المتبقي', value: moneyText(totals.total - Math.trunc(document.paidNow || 0) - Math.trunc(allocated || 0), digits), strong: true });
   }
   if (balance && profile.showInvoiceBalances !== false) {
     summary.push({ label: 'الرصيد السابق', value: moneyText(balance.previous, digits) });

@@ -1,7 +1,7 @@
 // Sales, purchases, returns, compensations: list, editor sheet, detail, print.
 
 import { DIVISIONS, PURCHASE_TYPES, DIVISION_IDS, itemDisplayName } from '../../config/divisions.js';
-import { computePartyBalances, computeDocumentTotals } from '../../domain/ledger.js';
+import { computePartyBalances, computeDocumentTotals, allocationsByDocument } from '../../domain/ledger.js';
 import { exportExcel } from '../../docs/exports.js';
 import { reportFileName } from '../../docs/files.js';
 import { nearestExpiry } from '../../domain/stock.js';
@@ -77,6 +77,7 @@ export async function renderList(ctx, { types, listKey = 'sales' }) {
   const dataset = await store.loadDataset();
   const partyById = new Map(dataset.parties.map((party) => [party.id, party]));
   const derived = await store.derived();
+  const allocatedByDoc = allocationsByDocument(dataset.payments);
 
   const state = {
     search: '',
@@ -145,7 +146,7 @@ export async function renderList(ctx, { types, listKey = 'sales' }) {
         }
         if (column.key === 'remaining') {
           const totals = computeDocumentTotals(document);
-          const remaining = totals.total - Math.trunc(document.paidNow || 0);
+          const remaining = totals.total - Math.trunc(document.paidNow || 0) - (allocatedByDoc.get(document.id) || 0);
           return remaining > 0 ? chip(money(remaining), 'negative') : chip(t('documents.paid'), 'positive');
         }
         return document[column.key];
@@ -234,7 +235,7 @@ export async function renderList(ctx, { types, listKey = 'sales' }) {
                 party ? party.name : '',
                 totals.total,
                 document.paidNow || 0,
-                totals.total - (document.paidNow || 0),
+                totals.total - (document.paidNow || 0) - (allocatedByDoc.get(document.id) || 0),
               ];
             }),
             totals: [
@@ -754,6 +755,7 @@ export async function renderDetail(ctx) {
     infoCell(t('documents.dueDate'), document.dueDate ? fmtDate(document.dueDate) : '—'),
     infoCell(t(PURCHASE_TYPES.includes(document.type) ? 'parties.supplierLabel' : 'parties.customerLabel'), party ? party.name : t('common.unknown')),
     infoCell(t('documents.paidNow'), money(document.paidNow || 0)),
+    infoCell(t('documents.remaining'), money(totals.total - Math.trunc(document.paidNow || 0) - (allocationsByDocument(dataset.payments).get(document.id) || 0))),
     infoCell(t('common.total'), money(totals.total)));
   container.appendChild(card({ title: t('common.details'), children: info }));
 
@@ -862,6 +864,7 @@ export async function previewDocument(ctx, document, party) {
     items: dataset.items,
     settings,
     balance,
+    allocated: allocationsByDocument(dataset.payments).get(document.id) || 0,
     creatorName: (settings.private.userNames || {})[document.createdBy] || '',
   });
   return openDocumentPreview({

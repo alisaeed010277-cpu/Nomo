@@ -149,11 +149,43 @@ export const AGING_BUCKETS = ['notDue', 'd1_7', 'd8_30', 'd31_60', 'd61plus'];
  * Aging for one party and role. Unallocated credit is applied to the oldest open
  * invoices first (FIFO). The opening balance is treated as the oldest open item.
  */
+/**
+ * How much of each invoice has been settled by payment allocations, from live payments only.
+ * This is what the invoice's «المتبقي» is measured against: a voucher that points at an
+ * invoice settles it, and deleting that voucher gives the amount back.
+ */
+export function allocationsByDocument(payments) {
+  const map = new Map();
+  for (const payment of payments || []) {
+    for (const allocation of payment.allocations || []) {
+      const amount = Math.trunc((allocation && allocation.amount) || 0);
+      if (!allocation || !allocation.documentId || amount <= 0) continue;
+      map.set(allocation.documentId, (map.get(allocation.documentId) || 0) + amount);
+    }
+  }
+  return map;
+}
+
 export function computeAging({ partyId, role, documents, payments, openingBalances, asOf }, options = {}) {
   const asOfTime = new Date(`${asOf || new Date().toISOString().slice(0, 10)}T00:00:00Z`).getTime();
   const mode = normaliseChequeMode(options.chequeBalanceAt);
   const type = role === 'supplier' ? 'purchase' : 'sale';
   const items = [];
+  // a voucher that names an invoice settles it explicitly; only the rest of the voucher is
+  // free credit to spread oldest-first
+  const allocated = new Map();
+  const allocatedOfPayment = new Map();
+  for (const payment of payments || []) {
+    if (payment.partyId !== partyId || payment.role !== role) continue;
+    let pointed = 0;
+    for (const allocation of payment.allocations || []) {
+      const amount = Math.trunc((allocation && allocation.amount) || 0);
+      if (!allocation || !allocation.documentId || amount <= 0) continue;
+      allocated.set(allocation.documentId, (allocated.get(allocation.documentId) || 0) + amount);
+      pointed += amount;
+    }
+    allocatedOfPayment.set(payment.id, pointed);
+  }
   const opening = (openingBalances || []).find((row) => row.partyId === partyId && row.role === role);
   if (opening && Math.trunc(opening.amount || 0) > 0) {
     items.push({
@@ -170,7 +202,7 @@ export function computeAging({ partyId, role, documents, payments, openingBalanc
   for (const document of documents || []) {
     if (document.partyId !== partyId || document.type !== type) continue;
     const totals = computeDocumentTotals(document);
-    const paid = Math.trunc(document.paidNow || 0);
+    const paid = Math.trunc(document.paidNow || 0) + (allocated.get(document.id) || 0);
     items.push({
       kind: 'document',
       documentId: document.id,
@@ -187,7 +219,7 @@ export function computeAging({ partyId, role, documents, payments, openingBalanc
   for (const payment of payments || []) {
     if (payment.partyId !== partyId || payment.role !== role) continue;
     if (!chequeCountsForParty(payment, mode)) continue;
-    const amount = Math.trunc(payment.amount || 0) + Math.trunc(payment.discount || 0);
+    const amount = Math.max(0, Math.trunc(payment.amount || 0) + Math.trunc(payment.discount || 0) - (allocatedOfPayment.get(payment.id) || 0));
     const isCredit = role === 'customer' ? payment.direction === 'in' : payment.direction === 'out';
     credit += isCredit ? amount : -amount;
   }

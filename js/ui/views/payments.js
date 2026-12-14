@@ -154,6 +154,7 @@ export async function openPaymentSheet(ctx, { division, partyId, direction }) {
   };
   const body = el('div', { class: 'stack' });
   const allocationsNode = el('div', { class: 'stack' });
+  let allocationSummary = null;
 
   // A receipt (سند تحصيل) comes from a customer, a payment voucher (سند سداد) goes to a
   // supplier, so the field and its picker follow the direction instead of saying «الطرف».
@@ -276,6 +277,40 @@ export async function openPaymentSheet(ctx, { division, partyId, direction }) {
     }));
   };
 
+  // Auto-allocation: while he has not touched a row, the voucher is spread over the party's
+  // open invoices oldest first, exactly as the manual rows are built, so they stay editable.
+  // The first manual edit stops the automatic pass for this voucher: his numbers win.
+  let allocationTouched = false;
+
+  function autoAllocations(open) {
+    let left = Math.max(0, Math.trunc(draft.amount || 0));
+    const rows = [];
+    for (const invoice of open) {
+      if (left <= 0) break;
+      const take = Math.min(left, Math.max(0, invoice.remaining));
+      if (take <= 0) continue;
+      rows.push({ documentId: invoice.documentId, amount: take });
+      left -= take;
+    }
+    return rows;
+  }
+
+  function allocatedTotal() {
+    return draft.allocations.reduce((sum, row) => sum + Math.max(0, Math.trunc(row.amount || 0)), 0);
+  }
+
+  function renderAllocationSummary() {
+    if (!allocationSummary) return;
+    clear(allocationSummary);
+    const total = allocatedTotal();
+    const left = Math.max(0, Math.trunc(draft.amount || 0) - total);
+    allocationSummary.appendChild(el('p', { class: left > 0 ? 'muted' : 'muted' },
+      t('payments.allocatedLine', { allocated: money(total), left: money(left) })));
+    if (total > Math.trunc(draft.amount || 0)) {
+      allocationSummary.appendChild(el('p', { class: 'field__error' }, t('payments.allocateExceeds')));
+    }
+  }
+
   function renderAllocations() {
     clear(allocationsNode);
     if (!draft.partyId) return;
@@ -289,11 +324,13 @@ export async function openPaymentSheet(ctx, { division, partyId, direction }) {
     });
     const open = aging.items.filter((item) => item.kind === 'document');
     if (open.length === 0) {
+      draft.allocations = [];
       allocationsNode.appendChild(el('p', { class: 'muted' }, t('payments.noOpenInvoices')));
       return;
     }
+    if (!allocationTouched) draft.allocations = autoAllocations(open);
     allocationsNode.appendChild(sectionTitle(t('payments.allocate')));
-    allocationsNode.appendChild(el('p', { class: 'muted' }, t('payments.allocateHint')));
+    allocationsNode.appendChild(el('p', { class: 'muted' }, t(allocationTouched ? 'payments.allocateHint' : 'payments.allocateAutoHint')));
     for (const invoice of open) {
       const existing = draft.allocations.find((row) => row.documentId === invoice.documentId);
       allocationsNode.appendChild(el('div', { class: 'alloc-row' },
@@ -303,12 +340,17 @@ export async function openPaymentSheet(ctx, { division, partyId, direction }) {
           value: existing ? existing.amount : 0,
           scale: 2,
           onChange: (value) => {
+            allocationTouched = true;
             const found = draft.allocations.find((entry) => entry.documentId === invoice.documentId);
             if (found) found.amount = value || 0;
             else draft.allocations.push({ documentId: invoice.documentId, amount: value || 0 });
+            renderAllocationSummary();
           },
         })));
     }
+    allocationSummary = el('div');
+    allocationsNode.appendChild(allocationSummary);
+    renderAllocationSummary();
   }
 
   body.appendChild(partyFieldNode);
@@ -316,7 +358,15 @@ export async function openPaymentSheet(ctx, { division, partyId, direction }) {
   body.appendChild(el('div', { class: 'grid-2' },
     field({
       label: t('common.amount'),
-      control: numberInput({ value: draft.amount, scale: 2, onChange: (value) => { draft.amount = value || 0; } }),
+      control: numberInput({
+        value: draft.amount,
+        scale: 2,
+        onChange: (value) => {
+          draft.amount = value || 0;
+          if (!allocationTouched) renderAllocations();
+          else renderAllocationSummary();
+        },
+      }),
     }),
     field({
       label: t('payments.discount'),
@@ -362,6 +412,11 @@ export async function openPaymentSheet(ctx, { division, partyId, direction }) {
             }
             if (isCheque && !draft.cheque.dueDate) throw new Error(t('validation.chequeDueDateRequired'));
             const allocations = draft.allocations.filter((row) => row.amount > 0);
+            const allocatedSum = allocations.reduce((sum, row) => sum + Math.trunc(row.amount || 0), 0);
+            if (allocatedSum > Math.trunc(draft.amount || 0)) {
+              renderAllocationSummary();
+              return;
+            }
             await store.create('payments', {
               division: draft.division,
               partyId: draft.partyId,
