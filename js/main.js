@@ -479,13 +479,9 @@ function openSettingsSheet() {
       type: 'button',
       class: 'list-row',
       onClick: () => {
-        // closeTopSheet() pops the sheet's history entry asynchronously, and that
-        // back navigation would land after the new route and re-render the
-        // launcher under it. Replace the sheet's entry with the route instead.
-        const target = routeFor('consolidated', option.view);
-        closeSheetSilently();
-        history.replaceState(null, '', target);
-        window.dispatchEvent(new HashChangeEvent('hashchange'));
+        // the sheet owns a history entry: replace it with the route rather than closing
+        // first, or the pop lands after the new route and re-renders the launcher under it
+        goFromSheet('consolidated', option.view);
       },
     }, el('span', { class: 'list-row__main' }, el('span', { class: 'list-row__title' }, option.label))));
   }
@@ -570,6 +566,20 @@ function navButton(item, route) {
   }, el('span', { class: 'app-nav__glyph', 'aria-hidden': 'true' }, item.glyph), el('span', { class: 'app-nav__label' }, item.label));
 }
 
+/**
+ * Leaving a sheet for a route. A sheet owns a history entry, and closing it with
+ * history.back() lands after the new route and cancels it: a real tap on «مصروف جديد»
+ * traced back → popstate → #/chicks/expenses/new → popstate → #/chicks/sales in 3 ms, so
+ * the menu item looked dead. Replace the sheet's entry with the destination instead, so
+ * Back returns to the page he was on rather than to the launcher.
+ */
+function goFromSheet(division, view, id) {
+  const target = routeFor(division, view, id);
+  closeSheetSilently();
+  history.replaceState(null, '', target);
+  window.dispatchEvent(new HashChangeEvent('hashchange'));
+}
+
 function openMoreMenu(items) {
   const route = parseRoute(location.hash);
   const content = el('div', { class: 'list' });
@@ -577,19 +587,13 @@ function openMoreMenu(items) {
     content.appendChild(el('button', {
       type: 'button',
       class: 'list-row',
-      onClick: () => {
-        closeTopSheet();
-        navigate(route.division, item.view);
-      },
+      onClick: () => goFromSheet(route.division, item.view),
     }, el('span', { class: 'list-row__glyph' }, item.glyph), el('span', { class: 'list-row__main' }, el('span', { class: 'list-row__title' }, item.label))));
   }
   content.appendChild(el('button', {
     type: 'button',
     class: 'list-row',
-    onClick: () => {
-      closeTopSheet();
-      navigate(route.division, 'backup');
-    },
+    onClick: () => goFromSheet(route.division, 'backup'),
   }, el('span', { class: 'list-row__glyph' }, '⤓'), el('span', { class: 'list-row__main' }, el('span', { class: 'list-row__title' }, t('nav.backup')))));
   openSheet({ title: t('nav.more'), content });
 }
@@ -664,11 +668,7 @@ function openSyncDetailSheet(status) {
     content.appendChild(el('button', {
       type: 'button',
       class: 'button button--primary',
-      onClick: () => {
-        closeSheetSilently();
-        history.replaceState(null, '', routeFor('consolidated', 'sync'));
-        window.dispatchEvent(new HashChangeEvent('hashchange'));
-      },
+      onClick: () => goFromSheet('consolidated', 'sync'),
     }, t('status.openSync')));
     openSheet({ title: t('status.title'), content });
     return;
@@ -739,10 +739,7 @@ function openQuickAdd() {
     content.appendChild(el('button', {
       type: 'button',
       class: 'list-row',
-      onClick: () => {
-        closeTopSheet();
-        navigate(division, option.view, 'new');
-      },
+      onClick: () => goFromSheet(division, option.view, 'new'),
     }, el('span', { class: 'list-row__main' }, el('span', { class: 'list-row__title' }, option.label))));
   }
   openSheet({ title: t('common.add'), content });
@@ -773,11 +770,10 @@ export async function openGlobalSearch() {
         type: 'button',
         class: 'list-row',
         onClick: () => {
-          closeTopSheet();
           const view = result.kind === 'party'
             ? (result.subtitle === 'supplier' ? 'parties' : 'parties')
             : result.kind === 'item' ? 'item' : 'documents';
-          navigate(result.division, view, result.id);
+          goFromSheet(result.division, view, result.id);
         },
       }, el('span', { class: 'list-row__main' },
         el('span', { class: 'list-row__title' }, title),
