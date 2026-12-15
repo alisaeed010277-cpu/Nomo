@@ -25,7 +25,7 @@
  * Every response carries serverTime so a device can measure its clock offset.
  */
 
-const WORKER_VERSION = '3.2.5';
+const WORKER_VERSION = '3.2.6';
 
 // ===== RULES-DATA BEGIN =====
 export const SYNC_LIMITS = {
@@ -272,7 +272,6 @@ export const STORE_RULES = {
       creditDaysSupplier: 'int|null',
       chequeBalanceAt: 'string',
       medsExpiryRequired: 'bool',
-      showInvoiceBalances: 'bool',
       categories: 'json',
       divisionNames: 'json',
     },
@@ -583,6 +582,17 @@ function errorResponse(error, cors) {
 
 /* ------------------------------------------------------------------ tokens */
 
+/**
+ * A token is only as good as the secret behind it. Signing with an empty or missing
+ * TOKEN_SECRET would mint a token anyone could forge, so a bad secret stops the request
+ * here instead of quietly producing garbage: 500 token-secret-not-configured.
+ */
+function requireTokenSecret(env) {
+  const secret = String(env.TOKEN_SECRET || '');
+  if (secret.length < 16) throw new ApiError(500, 'token-secret-not-configured');
+  return secret;
+}
+
 async function issueToken(env, { userId, deviceId, workspaceId }) {
   const expiresAt = new Date(Date.now() + SYNC_LIMITS.tokenTtlSeconds * 1000).toISOString();
   const payload = base64UrlEncode(JSON.stringify({
@@ -591,7 +601,7 @@ async function issueToken(env, { userId, deviceId, workspaceId }) {
     w: workspaceId,
     exp: Math.floor(Date.parse(expiresAt) / 1000),
   }));
-  const signature = await hmacSign(env.TOKEN_SECRET, payload);
+  const signature = await hmacSign(requireTokenSecret(env), payload);
   return { token: `${payload}.${signature}`, expiresAt };
 }
 
@@ -599,7 +609,7 @@ async function verifyToken(env, token) {
   if (typeof token !== 'string' || token.indexOf('.') === -1) return null;
   const [payload, signature] = token.split('.');
   if (!payload || !signature) return null;
-  const expected = await hmacSign(env.TOKEN_SECRET, payload);
+  const expected = await hmacSign(requireTokenSecret(env), payload);
   if (!timingSafeEqual(expected, signature)) return null;
   let claims;
   try {
@@ -627,6 +637,9 @@ async function loadActor(env, request) {
   if (user.workspace_id !== claims.w) throw new ApiError(401, 'invalid-token');
   const device = await dbFirst(env, 'SELECT * FROM devices WHERE id = ?', claims.d);
   if (!device || device.workspace_id !== user.workspace_id) throw new ApiError(401, 'invalid-token');
+  // A device belongs to exactly one user. A token naming someone else's device is not a
+  // valid session for this user, whatever the signature says.
+  if (device.user_id && device.user_id !== user.id) throw new ApiError(401, 'invalid-token');
   if (device.revoked_at) throw new ApiError(403, 'device-revoked');
   let permissions = {};
   try {
@@ -815,6 +828,12 @@ async function handleLogin(env, request, cors) {
   let deviceId = typeof body.deviceId === 'string' && body.deviceId.length ? body.deviceId.slice(0, 120) : randomId('device');
   let device = await dbFirst(env, 'SELECT * FROM devices WHERE id = ? AND workspace_id = ?', deviceId, user.workspace_id);
   if (device && device.revoked_at) throw new ApiError(403, 'device-revoked');
+  // Never rebind another user's device to this login: mint a fresh device for this user
+  // instead, so the device list and the audit trail keep naming the same person.
+  if (device && device.user_id && device.user_id !== user.id) {
+    deviceId = randomId('device');
+    device = null;
+  }
   if (!device) {
     const code = await nextDeviceCode(env, user.workspace_id);
     await dbRun(
@@ -844,13 +863,40 @@ async function handleLogin(env, request, cors) {
       displayName: user.display_name,
       role: user.role,
       // set when the owner reset this PIN: the app must ask for a new one
-      mustChangePin: !!(JSON.parse(user.permissions || '{}').mustChangePin),
+      mustChangePin: Boolean((safeParse(user.permissions) || {}).mustChangePin),
     },
     device: { id: device.id, code: device.code, label: device.label },
     token: issued.token,
     expiresAt: issued.expiresAt,
     hashMs,
   }, 200, cors);
+}
+
+/**
+ * POST /auth/change-pin — the user replaces their own PIN. This is the only route that
+ * clears `mustChangePin`, and it clears it in the same UPDATE that writes the new hash, so
+ * a reset can never leave a user stuck on the flag.
+ */
+async function handleChangePin(env, request, actor, cors) {
+  const body = await readJson(request);
+  if (!validatePin(body.newPin)) throw new ApiError(400, 'pin-too-short', { minLength: SYNC_LIMITS.pinMinLength });
+  if (String(body.newPin) === String(body.currentPin || '')) throw new ApiError(400, 'pin-unchanged');
+  const user = await dbFirst(env, 'SELECT * FROM users WHERE id = ? AND workspace_id = ?', actor.user.id, actor.workspaceId);
+  if (!user || !user.active) throw new ApiError(401, 'invalid-token');
+  const current = await pbkdf2(String(body.currentPin || ''), user.pin_salt, Number(user.pin_iterations) || SYNC_LIMITS.pinIterations);
+  if (!timingSafeEqual(current, user.pin_hash)) throw new ApiError(403, 'wrong-pin');
+  const iterations = await pinIterations(env);
+  const salt = randomBase64(16);
+  const hash = await pbkdf2(String(body.newPin), salt, iterations);
+  const permissions = { ...(safeParse(user.permissions) || {}) };
+  delete permissions.mustChangePin;
+  await dbRun(
+    env,
+    'UPDATE users SET pin_salt = ?, pin_hash = ?, pin_iterations = ?, permissions = ?, updated_at = ? WHERE id = ?',
+    salt, hash, iterations, JSON.stringify(permissions), nowIso(), user.id,
+  );
+  await writeAudit(env, actor, 'user.change-pin', 'user', user.id, { self: true });
+  return jsonResponse({ ok: true, userId: user.id, mustChangePin: false }, 200, cors);
 }
 
 /* --------------------------------------------------------------- sync pull */
@@ -1577,6 +1623,10 @@ export default {
       }
       if (url.pathname === '/auth/login' && request.method === 'POST') {
         return await handleLogin(env, request, cors);
+      }
+      if (url.pathname === '/auth/change-pin' && request.method === 'POST') {
+        const actor = await loadActor(env, request);
+        return await handleChangePin(env, request, actor, cors);
       }
       if (url.pathname === '/me' && request.method === 'GET') {
         const actor = await loadActor(env, request);
