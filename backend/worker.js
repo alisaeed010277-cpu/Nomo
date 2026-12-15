@@ -25,7 +25,7 @@
  * Every response carries serverTime so a device can measure its clock offset.
  */
 
-const WORKER_VERSION = '3.2.4';
+const WORKER_VERSION = '3.2.5';
 
 // ===== RULES-DATA BEGIN =====
 export const SYNC_LIMITS = {
@@ -1148,6 +1148,9 @@ function planChange({ change, actor, existing, now, seenNumbers }) {
   }
   if (change.deleted === true && !stamped.deletedAt) stamped = { ...stamped, deletedAt: stamped.updatedAt || new Date(now).toISOString() };
 
+  const incomingDeleted = Boolean(stamped.deletedAt);
+  const wantsRestore = change.restore === true;
+
   if (stored) {
     let storedBody = null;
     try {
@@ -1155,6 +1158,11 @@ function planChange({ change, actor, existing, now, seenNumbers }) {
     } catch {
       storedBody = null;
     }
+    // A delete is only meaningful for a record this device actually saw. Without a base seq
+    // the sender never pulled the row, so applying its tombstone would wipe a record it has
+    // never read from every other device. A device that pulled and then deleted carries a
+    // real base and passes.
+    if (incomingDeleted && baseSeq === 0) return reject('delete-without-base');
     // Identity never changes, whatever the concurrency says — except where the table exempts
     // it (the settings singletons keep their createdAt free, everything else stays locked).
     if (storedBody) {
@@ -1162,7 +1170,13 @@ function planChange({ change, actor, existing, now, seenNumbers }) {
       if (broken) return reject(`immutable-field:${broken}`);
     }
     const sequential = Number(stored.seq) === baseSeq;
-    const incomingWins = sequential || winsOver(stamped, stored);
+    // A tombstone is final. A device that still holds the old copy cannot resurrect a deleted
+    // record by editing it: the delete stands, the edit becomes the losing side of a conflict,
+    // and the owner gets it back only through an explicit restore (change.restore === true),
+    // which is the same «استرجاع هذه النسخة» path the conflicts screen offers.
+    const storedDeleted = Boolean(stored.deleted_at);
+    const tombstoneBlocks = storedDeleted && !incomingDeleted && !wantsRestore;
+    const incomingWins = !tombstoneBlocks && (sequential || wantsRestore || winsOver(stamped, stored));
     if (!incomingWins) {
       const winner = storedBody || {};
       const conflict = {
