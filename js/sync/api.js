@@ -14,6 +14,9 @@ export const ENDPOINTS = {
   changePin: '/auth/change-pin',
   pairIssue: '/auth/pair/issue',
   pairRedeem: '/auth/pair/redeem',
+  renewEnroll: '/auth/renew/enroll',
+  signOutAll: '/admin/sign-out-all',
+  renew: '/auth/renew',
   pull: '/sync/pull',
   push: '/sync/push',
   devices: '/admin/devices',
@@ -127,6 +130,18 @@ export async function issuePair(token, base) {
 
 export async function redeemPair(code, base) {
   return request(ENDPOINTS.pairRedeem, { method: 'POST', body: { code }, base, redirect: 'error' });
+}
+
+export async function enrollRenewal(secret, token, base) {
+  return request(ENDPOINTS.renewEnroll, { method: 'POST', body: { secret }, token, base, redirect: 'error' });
+}
+
+export async function renewSession(deviceId, secret, base) {
+  return request(ENDPOINTS.renew, { method: 'POST', body: { deviceId, secret }, base, redirect: 'error' });
+}
+
+export async function signOutAll(token) {
+  return request(ENDPOINTS.signOutAll, { method: 'POST', token });
 }
 
 export async function changePin(payload, token) {

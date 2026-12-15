@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS users (
   pin_iterations INTEGER NOT NULL,
   permissions TEXT NOT NULL DEFAULT '{}',
   active INTEGER NOT NULL DEFAULT 1,
+  session_epoch INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );

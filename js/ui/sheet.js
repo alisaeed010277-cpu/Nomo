@@ -43,6 +43,7 @@ export function closeTopSheet(fromHistory, force) {
   setTimeout(() => {
     entry.node.remove();
     entry.backdrop.remove();
+    document.dispatchEvent(new Event('pt:sheet-closed'));
   }, 180);
   if (typeof entry.onClose === 'function') entry.onClose();
   clearUnsavedIfEmpty();
@@ -58,6 +59,7 @@ export function closeSheetSilently() {
   setTimeout(() => {
     entry.node.remove();
     entry.backdrop.remove();
+    document.dispatchEvent(new Event('pt:sheet-closed'));
   }, 180);
   if (typeof entry.onClose === 'function') entry.onClose();
   return true;

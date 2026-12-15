@@ -174,8 +174,10 @@ export async function render(ctx) {
       },
     }),
   }));
-  if (app.needsLogin && app.needsLogin()) {
-    actionRows.appendChild(listRow({ title: t('sync.login'), subtitle: t('sync.loginExpiredHint'), onClick: () => app.openLogin('expired') }));
+  if (status?.message === 'device-revoked') {
+    actionRows.appendChild(el('p', { class: 'muted' }, t('sync.reconnectRevoked')));
+  } else if (app.needsLogin && app.needsLogin()) {
+    actionRows.appendChild(listRow({ title: t('sync.reconnect'), subtitle: t('sync.reconnectHint'), onClick: () => app.openLogin('expired') }));
   }
   container.appendChild(card({ title: t('sync.actionsCard'), children: actionRows }));
 

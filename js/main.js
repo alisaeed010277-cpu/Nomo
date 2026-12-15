@@ -2,11 +2,12 @@
 
 import { DB_NAME, DEMO_DB_NAME, SCHEMA_VERSION, SYNCED_STORES, createDbAccess, currentVersion, openDatabase } from './db.js';
 import { createAppStore } from './store.js';
-import { startLocalSession, getSession, loadSession, clearSession, isLinked, needsLogin as sessionNeedsLogin } from './auth/session.js';
+import { createSessionRenewal } from './auth/renewal.js';
+import { startLocalSession, getSession, loadSession, clearSession, watchSessionChanges, signalSessionChange, isLinked, needsLogin as sessionNeedsLogin } from './auth/session.js';
 import { loadApiBase } from './config/backend.js';
 import { createSyncEngine } from './sync/engine.js';
 import { syncedNow } from './sync/clock.js';
-import { needsQuickUnlock, openLockScreen, openDeviceLogin, openSetupFlow, runInitialPull, showBlockedScreen } from './ui/views/login.js';
+import { needsQuickUnlock, openLockScreen, openDeviceLogin, openSetupFlow, showBlockedScreen } from './ui/views/login.js';
 import { can, canAny, visibleDivisions } from './auth/permissions.js';
 import { createRouter, navigate, parseRoute, routeFor } from './router.js';
 import { digits, today, date, dateTime } from './ui/format.js';
@@ -126,7 +127,7 @@ export async function boot() {
         get engine() {
           return state.engine;
         },
-        needsLogin: () => Boolean(isLinked() && sessionNeedsLogin()),
+        needsLogin: () => Boolean(isLinked() && (sessionNeedsLogin() || state.engine?.state.lastError === 'login-required')),
         syncNow: () => (state.engine ? state.engine.syncNow({ reason: 'manual' }) : Promise.resolve()),
         fullRepull: () => (state.engine ? state.engine.fullRepull() : Promise.resolve()),
         openLogin: (reason) => openLoginOverlay(reason || 'expired'),
@@ -165,8 +166,19 @@ async function setupSync(db, store) {
     getSession,
     statusStore: state.statusStore,
     mode: state.mode,
+    ensureAccess: state.mode === 'real' ? createSessionRenewal(db, () => {
+      if (state.router && parseRoute(location.hash).view === 'sync' && !document.querySelector('.sheet, .sync-overlay')) state.router.refresh();
+    }) : null,
+    pullBeforeFirstPush: true,
+    onFirstPull: async () => { await seedWorkspaceDefaults(store); state.router.refresh(); },
+    onRemoteData: queueRemoteViewRefresh,
+    // A dead session is the one thing that must reach the person: the PIN screen is the
+    // only way back, so never leave a device sitting on a stopped pill.
     onNeedsLogin: () => openLoginOverlay('expired'),
-    onBlocked: (blocked) => showBlocked(blocked),
+    onBlocked: (blocked) => {
+      if (blocked.kind === 'revoked') signalSessionChange('revoked', getSession()?.deviceId);
+      else showBlocked(blocked);
+    },
   });
   state.engine = engine;
   const session = getSession();
@@ -174,27 +186,23 @@ async function setupSync(db, store) {
     state.statusStore.set(localStatus(await store.pendingChangeCount()));
     return;
   }
+  watchSessionChanges(async (event) => {
+    if (state.engine !== engine) return;
+    if (event?.kind === 'unlinked') {
+      if ((await loadSession(db)).workspaceId) return;
+      engine.stop();
+      engine.clearBlocked();
+      await engine.publish();
+    } else if (event?.kind === 'revoked' && event.deviceId && event.deviceId === getSession()?.deviceId) {
+      engine.state.blocked = { kind: 'revoked' };
+      engine.state.lastError = 'device-revoked';
+      await engine.publish();
+    } else return;
+    if (parseRoute(location.hash).view === 'sync' && !document.querySelector('.sheet, .sync-overlay')) state.router.refresh();
+  });
+  engine.state.lastSyncAt = await store.getMeta('lastSyncAt', null);
   engine.start();
-  const proceed = async () => {
-    const syncedBefore = Boolean(await store.getMeta('hasSyncedBefore', false));
-    if (!syncedBefore) {
-      await runInitialPull({
-        db,
-        store,
-        engine,
-        onDone: async () => {
-          await seedWorkspaceDefaults(store);
-          state.router.refresh();
-        },
-      });
-      return;
-    }
-    if (sessionNeedsLogin()) {
-      openLoginOverlay('expired');
-      return;
-    }
-    engine.syncNow({ reason: 'open' });
-  };
+  const proceed = () => engine.syncNow({ reason: 'open' });
   if (await needsQuickUnlock(db)) {
     openLockScreen({ db, onUnlock: () => { proceed(); } });
     return;
@@ -202,14 +210,45 @@ async function setupSync(db, store) {
   await proceed();
 }
 
+// Pulling already updates IndexedDB. Repaint open business screens too, without
+// moving the user away from a sheet, input in progress, or their current filters.
+const liveBusinessViews = new Set(['dashboard', 'sales', 'purchases', 'returns', 'compensations',
+  'documents', 'customers', 'suppliers', 'parties', 'items', 'item', 'payments', 'accounts', 'cheques', 'expenses']);
+let pendingRemoteView;
+function queueRemoteViewRefresh() {
+  pendingRemoteView = location.hash;
+  requestAnimationFrame(flushRemoteViewRefresh);
+}
+
+async function flushRemoteViewRefresh() {
+  if (!pendingRemoteView || !state.router) return;
+  if (pendingRemoteView !== location.hash || !liveBusinessViews.has(parseRoute(location.hash).view)) {
+    pendingRemoteView = null;
+    return;
+  }
+  if (document.hidden || document.querySelector('.sheet, .sync-overlay')
+    || document.activeElement?.matches('input, select, textarea, [contenteditable]')
+    || [...document.querySelectorAll('#view .filters input, #view .filters select')].some((field) => field.value)) return;
+  const hash = pendingRemoteView;
+  pendingRemoteView = null;
+  const top = window.scrollY;
+  await state.router.refresh();
+  if (location.hash === hash && top) window.scrollTo(0, top);
+}
+for (const event of ['focusout', 'input', 'pt:sheet-closed', 'visibilitychange']) {
+  document.addEventListener(event, () => { if (pendingRemoteView) requestAnimationFrame(flushRemoteViewRefresh); });
+}
+
+let loginOverlay = null;
 function openLoginOverlay(reason) {
-  if (!state.store) return;
-  openDeviceLogin({
+  if (!state.store || loginOverlay?.root.isConnected) return;
+  loginOverlay = openDeviceLogin({
     db: state.store.db,
     store: state.store,
     engine: state.engine,
     reason,
     onDone: () => {
+      if (state.engine) state.engine.clearBlocked();
       state.router.refresh();
       if (state.engine) state.engine.syncNow({ reason: 'login' });
     },
@@ -694,6 +733,7 @@ function pillLabel(status) {
   return t(`status.${status.state}`);
 }
 
+let authNotice = null;
 function updateStatusPill(status) {
   const pill = document.getElementById('status-pill');
   if (!pill) return;
@@ -710,6 +750,13 @@ function updateStatusPill(status) {
   pill.dataset.state = status.state;
   pill.dataset.linked = status.linked ? '1' : '0';
   pill.onclick = () => openSyncDetailSheet(status);
+  const stopped = ['login-required', 'device-revoked'].includes(status.message) ? status.message : null;
+  if (stopped && authNotice !== stopped) {
+    authNotice = stopped;
+    if (state.router && parseRoute(location.hash).view === 'sync' && !document.querySelector('.sheet, .sync-overlay')) state.router.refresh();
+  } else if (['synced', 'pending'].includes(status.state) && status.lastSyncAt) {
+    authNotice = null;
+  }
 }
 
 /** The pill's detail sheet: last sync, pending count, last error, and the two actions. */
@@ -729,6 +776,13 @@ function openSyncDetailSheet(status) {
   }
   content.appendChild(el('p', { class: 'muted' }, t('status.lastSyncAt', { date: status.lastSyncAt ? dateTime(status.lastSyncAt) : t('sync.never') })));
   content.appendChild(el('p', { class: 'muted' }, t('status.pendingCount', { count: digits(status.pendingChanges) })));
+  if (status.message === 'login-required' || status.message === 'device-revoked') {
+    content.appendChild(el('p', {}, t(status.message === 'device-revoked' ? 'sync.reconnectRevoked' : 'sync.reconnectHint')));
+    content.appendChild(button({ label: t('status.openSync'), tone: 'primary',
+      onClick: () => goFromSheet('consolidated', 'sync') }));
+    openSheet({ title: t('status.title'), content });
+    return;
+  }
   if (status.message) content.appendChild(el('p', { class: 'inline-error' }, t('status.lastError', { code: String(status.message) })));
   const actions = el('div', { class: 'row-actions' });
   actions.appendChild(button({

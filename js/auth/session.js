@@ -11,9 +11,27 @@
 
 export const OWNER_USER_ID = 'local-owner';
 export const SESSION_KEY = 'syncSession';
+export const RENEWAL_KEY = 'syncRenewal';
 export const QUICK_UNLOCK_KEY = 'quickUnlock';
 
 let session = null;
+
+let signals = null;
+function sessionSignals() {
+  if (!signals && typeof window !== 'undefined' && typeof window.BroadcastChannel === 'function') {
+    signals = new BroadcastChannel('nomo:device-session');
+  }
+  return signals;
+}
+
+// Local same-origin notification only. Never broadcast a PIN, access token or renewal key.
+export function signalSessionChange(kind, deviceId = null) {
+  sessionSignals()?.postMessage({ kind, deviceId });
+}
+
+export function watchSessionChanges(callback) {
+  sessionSignals()?.addEventListener('message', (event) => callback(event.data));
+}
 
 /** The unlinked session: the owner, working fully offline. */
 export function startLocalSession() {
@@ -37,6 +55,7 @@ export async function loadSession(db) {
   if (stored && stored.workspaceId && stored.userId) {
     session = {
       userId: stored.userId,
+      username: stored.username || '',
       displayName: stored.displayName || 'المالك',
       role: stored.role || 'owner',
       deviceCode: stored.deviceCode || 'A',
@@ -89,6 +108,7 @@ export async function saveSession(db, patch) {
   if (!db) return session;
   const stored = {
     userId: session.userId,
+    username: session.username || '',
     displayName: session.displayName,
     role: session.role,
     deviceCode: session.deviceCode,
@@ -99,14 +119,27 @@ export async function saveSession(db, patch) {
     expiresAt: session.expiresAt,
     linkedAt: session.linkedAt,
   };
-  await db.put('meta', { key: SESSION_KEY, value: stored });
+  await db.tx(['meta'], 'readwrite', async (tx) => {
+    // The renewal credential belongs to the device, not to one access token. Saving the
+    // session again for the same device (a re-login after an expiry, a forced PIN change)
+    // must not throw it away, or the next restart would ask for the PIN again.
+    const key = (await tx.get('meta', RENEWAL_KEY))?.value;
+    const keep = Boolean(key && stored.deviceId && key.deviceId === stored.deviceId
+      && key.workspaceId === stored.workspaceId && key.userId === stored.userId);
+    if (!keep) await tx.remove('meta', RENEWAL_KEY);
+    await tx.put('meta', { key: SESSION_KEY, value: stored });
+  });
   return session;
 }
 
 /** Forgets the link on this device. Local data is never touched by this. */
 export async function clearSession(db) {
   session = null;
-  if (db) await db.put('meta', { key: SESSION_KEY, value: null });
+  if (db) await db.tx(['meta'], 'readwrite', async (tx) => {
+    await tx.remove('meta', RENEWAL_KEY);
+    await tx.put('meta', { key: SESSION_KEY, value: null });
+  });
+  signalSessionChange('unlinked');
   return startLocalSession();
 }
 

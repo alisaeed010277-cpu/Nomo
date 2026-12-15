@@ -60,6 +60,31 @@ export async function render(ctx) {
     rows.appendChild(listRow({ title, subtitle, trailing }));
   }
   holder.appendChild(card({ title: t('sync.devicesTitle'), subtitle: t('sync.devicesCount', { count: digits((response.devices || []).length) }), children: rows }));
+
+  const danger = el('div', { class: 'stack' });
+  danger.appendChild(el('p', { class: 'muted' }, t('sync.signOutAllHint')));
+  danger.appendChild(el('div', { class: 'row-actions' },
+    button({ label: t('sync.signOutAll'), tone: 'danger', onClick: () => signOutAll({ ctx }) })));
+  holder.appendChild(card({ title: t('sync.signOutAllTitle'), children: danger }));
+}
+
+function signOutAll({ ctx }) {
+  confirmSheet({
+    title: t('sync.signOutAll'),
+    message: t('sync.signOutAllConfirm'),
+    confirmLabel: t('sync.signOutAll'),
+    tone: 'danger',
+    onConfirm: async () => {
+      try {
+        const session = getSession();
+        await api.signOutAll(session.token);
+        toast(t('sync.signOutAllDone'), { tone: 'success' });
+        if (ctx.app && ctx.app.openLogin) ctx.app.openLogin('expired');
+      } catch (error) {
+        toast(t('sync.devicesErrorHint'), { tone: 'error' });
+      }
+    },
+  });
 }
 
 function openRename({ ctx, device }) {

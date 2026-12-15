@@ -125,12 +125,13 @@ function isOnline() {
   return navigator.onLine !== false;
 }
 
-export function createSyncEngine({ store, db, getSession, statusStore, mode = 'real', onNeedsLogin, onBlocked, onProgress } = {}) {
+export function createSyncEngine({ store, db, getSession, statusStore, mode = 'real', ensureAccess, pullBeforeFirstPush = false, onFirstPull, onRemoteData, onNeedsLogin, onBlocked, onProgress } = {}) {
   const state = {
     started: false,
     running: false,
     rerun: false,
     lastSyncAt: null,
+    checkedThisRun: false,
     lastError: null,
     backoffMs: 0,
     blocked: null,
@@ -158,10 +159,11 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
       else if (state.blocked) statusState = 'error';
       else if (!isOnline()) statusState = 'offline';
       else if (state.running) statusState = 'syncing';
-      else if (state.lastError === 'login-required') statusState = 'locked';
+      else if (state.lastError === 'login-required' || !session.token
+        || (session.expiresAt && Date.parse(session.expiresAt) <= Date.now())) statusState = 'locked';
       else if (state.lastError) statusState = 'error';
       else if (pending > 0) statusState = 'pending';
-      else statusState = 'synced';
+      else statusState = state.checkedThisRun ? 'synced' : 'waiting';
     }
     if (statusStore) {
       statusStore.set({
@@ -421,7 +423,7 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
 
   async function syncNow(options = {}) {
     if (mode === 'demo') return { skipped: 'demo' };
-    const session = getSession ? getSession() : null;
+    let session = getSession ? getSession() : null;
     if (!session || !session.workspaceId) return { skipped: 'not-linked' };
     if (state.blocked) return { skipped: 'blocked' };
     if (state.running) {
@@ -432,21 +434,25 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
       await publish();
       return { skipped: 'offline' };
     }
-    if (!session.token || (session.expiresAt && Date.parse(session.expiresAt) <= Date.now())) {
-      state.lastError = 'login-required';
-      await publish();
-      if (onNeedsLogin) onNeedsLogin();
-      return { skipped: 'login' };
-    }
     state.running = true;
     state.lastError = null;
-    await publish();
     let result = {};
     try {
-      const pushed = await pushAll(session);
-      const pulled = await pullAll(session, {});
+      await publish();
+      if (ensureAccess) session = await ensureAccess();
+      if (!session?.token || (session.expiresAt && Date.parse(session.expiresAt) <= Date.now())) {
+        state.lastError = 'login-required';
+        if (onNeedsLogin) onNeedsLogin();
+        return { skipped: 'login' };
+      }
+      const first = pullBeforeFirstPush && !(await store.getMeta('hasSyncedBefore', false));
+      const pushed = first ? { sent: 0, skipped: 'first-pull' } : await pushAll(session);
+      const pulled = await pullAll(session, { reset: first });
+      if (first && onFirstPull) await onFirstPull();
+      else if (pulled.applied && onRemoteData) onRemoteData(pulled);
       state.lastSyncAt = syncedNow();
       await store.setMeta('lastSyncAt', state.lastSyncAt);
+      state.checkedThisRun = true;
       state.backoffMs = 0;
       result = { pushed, pulled };
     } catch (error) {
@@ -476,24 +482,28 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
   }
 
   async function initialPull(options = {}) {
-    const session = getSession ? getSession() : null;
+    const session = ensureAccess ? await ensureAccess() : (getSession ? getSession() : null);
     if (!session || !session.workspaceId) throw new SyncEngineNotAvailableError('initial pull');
+    if (!session.token || (session.expiresAt && Date.parse(session.expiresAt) <= Date.now())) throw new api.SyncHttpError(401, 'login-required');
     const pulled = await pullAll(session, { ...options, reset: options.reset !== false });
     state.lastSyncAt = syncedNow();
     await store.setMeta('lastSyncAt', state.lastSyncAt);
+    state.checkedThisRun = true;
     await publish();
     return pulled;
   }
 
   async function fullRepull() {
-    const session = getSession ? getSession() : null;
-    if (!session || !session.workspaceId) throw new SyncEngineNotAvailableError('full re-pull');
     state.running = true;
     await publish();
     try {
+      const session = ensureAccess ? await ensureAccess() : (getSession ? getSession() : null);
+      if (!session || !session.workspaceId) throw new SyncEngineNotAvailableError('full re-pull');
+      if (!session.token || (session.expiresAt && Date.parse(session.expiresAt) <= Date.now())) throw new api.SyncHttpError(401, 'login-required');
       const pulled = await pullAll(session, { reset: true });
       state.lastSyncAt = syncedNow();
       await store.setMeta('lastSyncAt', state.lastSyncAt);
+      state.checkedThisRun = true;
       state.lastError = null;
       return pulled;
     } catch (error) {

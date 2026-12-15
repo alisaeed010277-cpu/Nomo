@@ -965,7 +965,8 @@ test('device pairing: only owner issues; new code replaces the old, and one conc
     assert.equal(db.prepare('SELECT device_id FROM device_pairs').get().device_id, null);
     const reset = await call(server.base, `/admin/users/${owner.userId}`, { method: 'PATCH', token: owner.token, body: { pin: '862915' } });
     assert.equal(reset.status, 200);
-    assert.equal((await issue(owner.token)).body.error, 'pair-pin-change-required');
+    // A PIN reset now invalidates the old bearer outright, before any route-level guard.
+    assert.equal((await issue(owner.token)).body.error, 'credential-changed');
     db.prepare('UPDATE device_pair_limits SET attempts = 0').run();
     assert.equal((await redeem(latest.body.code)).body.error, 'pair-invalid');
     const temporary = await login('device-a', 'Fixture A', 'ali', '862915');
@@ -973,7 +974,7 @@ test('device pairing: only owner issues; new code replaces the old, and one conc
     const changed = await call(server.base, '/auth/change-pin', { method: 'POST', token: temporary.body.token, body: { currentPin: '862915', newPin: '264829' } });
     assert.equal(changed.status, 200);
     assert.equal((await redeem(latest.body.code)).body.error, 'pair-invalid', 'completion does not bring back a pre-reset code');
-    assert.equal((await issue(owner.token)).body.error, 'pair-sign-in-required', 'completion does not authorize the pre-reset bearer for pairing');
+    assert.equal((await issue(owner.token)).body.error, 'credential-changed', 'completion does not authorize the pre-reset bearer for pairing');
     const fresh = await login('device-a', 'Fixture A', 'ali', '264829');
     assert.equal((await issue(fresh.body.token)).status, 201);
     const claims = JSON.parse(Buffer.from(fresh.body.token.split('.')[0], 'base64url'));
@@ -985,5 +986,94 @@ test('device pairing: only owner issues; new code replaces the old, and one conc
     const shortCode = await issue(shortSession);
     assert.equal(shortCode.status, 201);
     assert.equal(Date.parse(shortCode.body.expiresAt), cap * 1000, 'issued code cannot outlive the issuing session');
+  } finally { db.close(); }
+});
+
+test('trusted renewal needs a live credential, survives access expiry, and stops on reset, revoke and its own expiry', async () => {
+  const auth = await login('renew-fixture', 'Renewal fixture', 'ali', '264829');
+  assert.equal(auth.status, 200);
+  const enroll = (token, secret) => call(server.base, '/auth/renew/enroll', { method: 'POST', token, body: { secret } });
+  const redeem = (deviceId, secret) => call(server.base, '/auth/renew', { method: 'POST', body: { deviceId, secret } });
+  const fixtureSecret = () => Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('hex');
+  const secret = fixtureSecret();
+  const otherSecret = fixtureSecret();
+  assert.equal((await enroll(null, secret)).status, 401);
+  const claims = JSON.parse(Buffer.from(auth.body.token.split('.')[0], 'base64url'));
+  const message = Buffer.from(JSON.stringify({ ...claims, exp: Math.floor(Date.now() / 1000) - 1 })).toString('base64url');
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(server.tokenSecret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(message));
+  const expired = `${message}.${Buffer.from(new Uint8Array(sig)).toString('base64url')}`;
+  assert.equal((await enroll(expired, secret)).status, 401, 'expired legacy access is not eligible to enroll');
+  const enrollment = await enroll(auth.body.token, secret);
+  assert.equal(enrollment.status, 200, JSON.stringify(enrollment.body));
+  assert.equal(enrollment.body.deviceId, 'renew-fixture');
+  assert.ok(Date.parse(enrollment.body.renewalExpiresAt) > Date.parse(enrollment.body.expiresAt));
+  assert.equal((await enroll(enrollment.body.token, otherSecret)).status, 401, 'a renewed access token cannot replace the device credential');
+  assert.equal((await redeem('wrong-device', secret)).status, 401);
+  assert.equal((await redeem('renew-fixture', otherSecret)).status, 401);
+  const renewed = await redeem('renew-fixture', secret);
+  assert.equal(renewed.status, 200, JSON.stringify(renewed.body));
+  assert.equal((await pull(renewed.body.token)).status, 200);
+  const db = sqlite();
+  try {
+    let row = db.prepare('SELECT * FROM device_renewals WHERE device_id = ?').get('renew-fixture');
+    assert.notEqual(row.digest, secret);
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    assert.ok(row.hard_until > nowSeconds + 300 * 86400, 'an active device has no absolute cap to run into');
+    // Every renewal rotates the secret, and the one it replaces keeps working briefly so a
+    // response lost on the way back cannot lock the device out.
+    // The earlier renewal already rotated once, so `secret` is now the previous one and this
+    // call succeeds on the ten-minute grace, which is what a lost response relies on.
+    const rotated = await redeem('renew-fixture', secret);
+    assert.equal(rotated.status, 200, JSON.stringify(rotated.body));
+    assert.match(String(rotated.body.secret || ''), /^[0-9a-f]{64}$/);
+    assert.notEqual(rotated.body.secret, secret);
+    const withNew = await redeem('renew-fixture', rotated.body.secret);
+    assert.equal(withNew.status, 200);
+    assert.equal((await redeem('renew-fixture', secret)).status, 401, 'two rotations back the old secret is gone');
+    // The idle window is the only time-based stop: an unused credential must ask for the PIN.
+    db.prepare('UPDATE device_renewals SET idle_until = unixepoch() - 1 WHERE device_id = ?').run('renew-fixture');
+    assert.equal((await redeem('renew-fixture', withNew.body.secret)).status, 401, 'an idle credential stops renewing');
+    // Relogin and a new random credential are the supported route after idle expiry.
+    const fresh = await login('renew-fixture', 'Renewal fixture', 'ali', '264829');
+    assert.equal((await enroll(fresh.body.token, otherSecret)).status, 200);
+    assert.equal((await redeem('renew-fixture', secret)).status, 401);
+    const revocable = await redeem('renew-fixture', otherSecret);
+    assert.equal(revocable.status, 200);
+    const timing = await login('renew-reset-fixture', 'Renewal reset fixture', 'ali', '264829');
+    const resetSecret = fixtureSecret();
+    const resetAccess = await enroll(timing.body.token, resetSecret);
+    assert.equal(resetAccess.status, 200);
+    // The PIN reset in the pairing test already killed the setup bearer, so the owner
+    // gets a fresh session here — the same thing a real owner does after changing a PIN.
+    const ownerSession = await login('device-a', 'Fixture A', 'ali', '264829');
+    const adminToken = ownerSession.body.token;
+    assert.equal((await call(server.base, '/admin/devices/renew-fixture/revoke', { method: 'POST', token: adminToken })).status, 200);
+    assert.equal((await redeem('renew-fixture', otherSecret)).body.error, 'device-revoked');
+    assert.equal((await pull(revocable.body.token)).status, 403);
+    const reset = await call(server.base, `/admin/users/${owner.userId}`, { method: 'PATCH', token: adminToken, body: { pin: '314729' } });
+    assert.equal(reset.status, 200);
+    assert.equal((await redeem('renew-reset-fixture', resetSecret)).status, 401);
+    assert.equal((await pull(resetAccess.body.token)).body.error, 'credential-changed');
+    const pending = await login('renew-reset-fixture', 'Renewal reset fixture', 'ali', '314729');
+    assert.equal((await enroll(pending.body.token, resetSecret)).status, 403);
+    const changed = await call(server.base, '/auth/change-pin', { method: 'POST', token: pending.body.token, body: { currentPin: '314729', newPin: '381924' } });
+    assert.equal(changed.status, 200);
+    assert.equal((await enroll(changed.body.token, fixtureSecret())).status, 200);
+    assert.equal((await redeem('renew-reset-fixture', resetSecret)).status, 401, 'old renewal cannot come back after reset has finished');
+
+    // «sign out all devices» is the owner's lever that does not touch the PIN: every access
+    // token and every renewal credential for the workspace stops at once.
+    const signOutToken = changed.body.token;
+    const signOutSecret = fixtureSecret();
+    assert.equal((await enroll(signOutToken, signOutSecret)).status, 200);
+    assert.equal((await pull(signOutToken)).status, 200);
+    const signOut = await call(server.base, '/admin/sign-out-all', { method: 'POST', token: signOutToken });
+    assert.equal(signOut.status, 200, JSON.stringify(signOut.body));
+    assert.equal((await pull(signOutToken)).body.error, 'credential-changed');
+    assert.equal((await redeem('renew-reset-fixture', signOutSecret)).status, 401, 'renewal dies with the sign-out');
+    const afterSignOut = await login('renew-reset-fixture', 'Renewal reset fixture', 'ali', '381924');
+    assert.equal(afterSignOut.status, 200, 'the PIN itself still works');
+    assert.equal((await enroll(afterSignOut.body.token, fixtureSecret())).status, 200);
   } finally { db.close(); }
 });

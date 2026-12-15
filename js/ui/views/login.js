@@ -575,7 +575,13 @@ export function openChangePin({ db, store, token, currentPin, onChanged }) {
       }
       submit.disabled = true;
       try {
-        await api.changePin({ currentPin: currentPin || '', newPin: state.next }, token);
+        const changed = await api.changePin({ currentPin: currentPin || '', newPin: state.next }, token);
+        // The server returns a fresh access token for the new PIN. Without it the device
+        // would keep the pre-change token, which is already dead, and bounce straight back
+        // to the login screen it just came from.
+        if (changed && changed.token) {
+          await saveSession(db, { token: changed.token, expiresAt: changed.expiresAt });
+        }
         overlay.close();
         toast(t('sync.changePinDone'), { tone: 'success' });
         if (onChanged) await onChanged();

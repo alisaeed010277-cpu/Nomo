@@ -10,7 +10,7 @@
  * - activate deletes only caches whose name starts with pt-cache- and is not current
  */
 
-const CACHE_NAME = 'pt-cache-v55b';
+const CACHE_NAME = 'pt-cache-v56b';
 const CACHE_PREFIX = 'pt-cache-';
 
 const APP_SHELL = [
@@ -72,6 +72,7 @@ const APP_SHELL = [
   './js/sync/engine.js',
   './js/sync/status.js',
   './js/auth/session.js',
+  './js/auth/renewal.js',
   './js/auth/permissions.js',
   './js/ui/components.js',
   './js/ui/sheet.js',

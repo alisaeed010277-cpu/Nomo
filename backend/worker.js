@@ -25,7 +25,7 @@
  * Every response carries serverTime so a device can measure its clock offset.
  */
 
-const WORKER_VERSION = '3.2.7';
+const WORKER_VERSION = '3.2.9';
 
 // ===== RULES-DATA BEGIN =====
 export const SYNC_LIMITS = {
@@ -593,15 +593,19 @@ function requireTokenSecret(env) {
   return secret;
 }
 
-async function issueToken(env, { userId, deviceId, workspaceId }) {
+async function issueToken(env, { userId, deviceId, workspaceId, credentialVersion, maxExpiresAt = Infinity, renewal = false }) {
   const issuedAt = Date.now();
-  const expiresAt = new Date(issuedAt + SYNC_LIMITS.tokenTtlSeconds * 1000).toISOString();
+  const expiresAt = new Date(Math.min(issuedAt + SYNC_LIMITS.tokenTtlSeconds * 1000, maxExpiresAt * 1000)).toISOString();
   const payload = base64UrlEncode(JSON.stringify({
     u: userId,
     d: deviceId,
     w: workspaceId,
     exp: Math.floor(Date.parse(expiresAt) / 1000),
     iat: issuedAt,
+    ...(credentialVersion ? { v: credentialVersion } : {}),
+    // Only a token minted by renewal carries this, and only such a token is barred from
+    // replacing the device credential: that needs a fresh PIN sign-in.
+    ...(renewal ? { r: 1 } : {}),
   }));
   const signature = await hmacSign(requireTokenSecret(env), payload);
   return { token: `${payload}.${signature}`, expiresAt };
@@ -643,6 +647,9 @@ async function loadActor(env, request) {
   // valid session for this user, whatever the signature says.
   if (device.user_id && device.user_id !== user.id) throw new ApiError(401, 'invalid-token');
   if (device.revoked_at) throw new ApiError(403, 'device-revoked');
+  if (claims.v && !timingSafeEqual(claims.v, await pinVersion(env, user.pin_salt, user.session_epoch))) {
+    throw new ApiError(401, 'credential-changed');
+  }
   let permissions = {};
   try {
     permissions = JSON.parse(user.permissions || '{}');
@@ -661,6 +668,9 @@ async function loadActor(env, request) {
     device: { id: device.id, code: device.code, label: device.label },
     workspaceId: user.workspace_id,
     sessionExpiresAt: claims.exp,
+    credentialSalt: user.pin_salt,
+    credentialEpoch: Number(user.session_epoch) || 0,
+    credentialBound: Boolean(claims.r),
     // Older clients can keep their existing tokens. For an old token (no signed iat),
     // exp minus the original TTL gives a conservative lower bound on authentication.
     authenticatedAt: Number.isFinite(claims.iat) ? claims.iat : (claims.exp - SYNC_LIMITS.tokenTtlSeconds) * 1000,
@@ -766,7 +776,7 @@ async function handleSetup(env, request, cors) {
       'INSERT INTO devices (id, workspace_id, user_id, code, label, created_at, last_seen_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)',
     ).bind(deviceId, workspaceId, userId, 'A', deviceLabel, createdAt, createdAt),
   ]);
-  const issued = await issueToken(env, { userId, deviceId, workspaceId });
+  const issued = await issueToken(env, { userId, deviceId, workspaceId, credentialVersion: await pinVersion(env, salt, 0) });
   return jsonResponse({
     ok: true,
     workspaceId,
@@ -859,7 +869,8 @@ async function handleLogin(env, request, cors) {
   }
   await clearFailures(env, userKey);
   await clearFailures(env, ipKey);
-  const issued = await issueToken(env, { userId: user.id, deviceId: device.id, workspaceId: user.workspace_id });
+  const issued = await issueToken(env, { userId: user.id, deviceId: device.id, workspaceId: user.workspace_id,
+    credentialVersion: await pinVersion(env, user.pin_salt, user.session_epoch) });
   return jsonResponse({
     ok: true,
     workspaceId: user.workspace_id,
@@ -902,7 +913,9 @@ async function handleChangePin(env, request, actor, cors) {
     salt, hash, iterations, JSON.stringify(permissions), nowIso(), user.id,
   );
   await writeAudit(env, actor, 'user.change-pin', 'user', user.id, { self: true });
-  return jsonResponse({ ok: true, userId: user.id, mustChangePin: false }, 200, cors);
+  const issued = await issueToken(env, { userId: user.id, workspaceId: actor.workspaceId, deviceId: actor.device.id,
+    credentialVersion: await pinVersion(env, salt, user.session_epoch) });
+  return jsonResponse({ ok: true, userId: user.id, mustChangePin: false, ...issued }, 200, cors);
 }
 
 /* --------------------------------------------------------------- sync pull */
@@ -1320,6 +1333,11 @@ function ensureSchema(env) {
     for (const statement of LAZY_SCHEMA) {
       await env.DB.prepare(statement).run();
     }
+    try {
+      await env.DB.prepare('ALTER TABLE users ADD COLUMN session_epoch INTEGER NOT NULL DEFAULT 0').run();
+    } catch (error) {
+      // already present: the column is added once and every later call lands here
+    }
   })().catch((error) => {
     schemaReady.delete(key);
     throw error;
@@ -1375,6 +1393,16 @@ async function handleAdmin(env, request, actor, cors, url) {
     if (!target) throw new ApiError(404, 'device-not-found');
     await dbRun(env, 'UPDATE devices SET revoked_at = ? WHERE id = ?', nowIso(), target.id);
     return jsonResponse({ ok: true, deviceId: target.id, revokedAt: nowIso() }, 200, cors);
+  }
+
+  if (parts[1] === 'sign-out-all' && parts.length === 2 && request.method === 'POST') {
+    await ensureSchema(env);
+    await ensureRenewalSchema(env);
+    const now = nowIso();
+    await dbRun(env, 'UPDATE users SET session_epoch = session_epoch + 1, updated_at = ? WHERE id = ?', now, actor.user.id);
+    await dbRun(env, 'DELETE FROM device_renewals WHERE workspace_id = ?', actor.workspaceId);
+    await writeAudit(env, actor, 'user.sign-out-all', 'user', actor.user.id, {});
+    return jsonResponse({ ok: true, signedOutAt: now }, 200, cors);
   }
 
   if (parts[1] === 'devices' && parts.length === 3 && request.method === 'PATCH') {
@@ -1694,11 +1722,12 @@ async function handlePairRedeem(env, request, cors) {
     JOIN devices d ON d.id = p.issuer_device_id
     WHERE p.digest = ? AND p.device_id IS NULL AND p.expires_at > unixepoch()
       AND p.user_version = u.updated_at AND ${PAIR_AUTH}`;
-  const pair = await dbFirst(env, `SELECT u.id, u.workspace_id, u.username, u.display_name, u.role ${eligible}`, digest);
+  const pair = await dbFirst(env, `SELECT u.id, u.workspace_id, u.username, u.display_name, u.role, u.pin_salt, u.session_epoch ${eligible}`, digest);
   if (!pair) throw new ApiError(401, 'pair-invalid');
   await ensureSchema(env);
   const deviceId = randomId('device');
-  const issued = await issueToken(env, { userId: pair.id, deviceId, workspaceId: pair.workspace_id });
+  const issued = await issueToken(env, { userId: pair.id, deviceId, workspaceId: pair.workspace_id,
+    credentialVersion: await pinVersion(env, pair.pin_salt, pair.session_epoch) });
   const label = 'جهاز مرتبط';
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const code = await nextDeviceCode(env, pair.workspace_id);
@@ -1720,6 +1749,138 @@ async function handlePairRedeem(env, request, cors) {
     if (!(await dbFirst(env, `SELECT 1 AS usable ${eligible}`, digest))) throw new ApiError(401, 'pair-invalid');
   }
   throw new ApiError(409, 'pair-unavailable');
+}
+
+/* ----------------------------------------------------- trusted-device renewal */
+
+// An actively used paired device never has to re-enter the PIN: the idle window slides
+// forward on every renewal, and there is no absolute lifetime. Revocation, a PIN change
+// and the owner's sign-out-all remain the ways a device loses this.
+const RENEW_IDLE_SECONDS = 180 * 86400;
+const RENEW_MAX_SECONDS = 100 * 365 * 86400;
+const renewalSchemaReady = new WeakMap();
+
+function ensureRenewalSchema(env) {
+  const db = env.DB;
+  if (!renewalSchemaReady.has(db)) {
+    const ready = db.prepare(`CREATE TABLE IF NOT EXISTS device_renewals (
+      device_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, user_id TEXT NOT NULL,
+      digest TEXT NOT NULL, credential_version TEXT NOT NULL, idle_until INTEGER NOT NULL,
+      hard_until INTEGER NOT NULL, prev_digest TEXT, prev_until INTEGER NOT NULL DEFAULT 0
+    )`).run().catch((error) => { renewalSchemaReady.delete(db); throw error; });
+    renewalSchemaReady.set(db, ready);
+  }
+  return renewalSchemaReady.get(db);
+}
+
+function renewalSecret(body) {
+  if (typeof body.secret !== 'string' || !/^[0-9a-f]{64}$/.test(body.secret)) throw new ApiError(400, 'invalid-renewal-request');
+  return body.secret;
+}
+
+function pinVersion(env, salt, epoch = 0) {
+  // The epoch is what «sign out all devices» bumps: it invalidates every access token
+  // and every renewal credential at once, without touching the PIN itself.
+  return hmacSign(requireTokenSecret(env), `nomo-credential-v1:${salt}:${Number(epoch) || 0}`);
+}
+
+function newRenewalSecret() {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function renewalDigest(env, secret, deviceId) {
+  return hmacSign(requireTokenSecret(env), `nomo-renewal-v1:${deviceId}:${secret}`);
+}
+
+const RENEW_ELIGIBLE = `d.workspace_id = u.workspace_id AND d.user_id = u.id
+  AND d.revoked_at IS NULL AND u.active = 1 AND u.pin_salt = ?
+  AND CASE WHEN json_valid(u.permissions) THEN COALESCE(json_extract(u.permissions, '$.mustChangePin'), 0) = 0 ELSE 0 END`;
+
+async function handleRenewEnroll(env, request, actor, cors) {
+  await ensureSchema(env);
+  const secret = renewalSecret(await readJson(request));
+  if (actor.user.permissions.mustChangePin) throw new ApiError(403, 'renewal-reauth-required');
+  await ensureRenewalSchema(env);
+  const now = Math.floor(Date.now() / 1000);
+  const version = await pinVersion(env, actor.credentialSalt, actor.credentialEpoch);
+  const digest = await renewalDigest(env, secret, actor.device.id);
+  // A valid, current PIN-derived access token may provision renewal. A token obtained
+  // by renewal may only retry registering the same credential (e.g. a lost response),
+  // not reset the hard lifetime or replace the secret without another sign-in.
+  const row = await dbFirst(env, `INSERT INTO device_renewals
+    (device_id, workspace_id, user_id, digest, credential_version, idle_until, hard_until)
+    SELECT d.id, u.workspace_id, u.id, ?, ?, ?, ? FROM users u JOIN devices d ON d.id = ?
+    WHERE u.id = ? AND u.workspace_id = ? AND ${RENEW_ELIGIBLE} AND unixepoch() < ?
+      AND (? OR u.updated_at <= ?)
+      AND (NOT ? OR EXISTS (SELECT 1 FROM device_renewals old WHERE old.device_id = d.id
+        AND old.digest = ? AND old.credential_version = ?))
+    ON CONFLICT(device_id) DO UPDATE SET
+      digest = excluded.digest, credential_version = excluded.credential_version,
+      idle_until = CASE WHEN device_renewals.digest = excluded.digest AND device_renewals.credential_version = excluded.credential_version
+        THEN device_renewals.idle_until ELSE excluded.idle_until END,
+      hard_until = CASE WHEN device_renewals.digest = excluded.digest AND device_renewals.credential_version = excluded.credential_version
+        THEN device_renewals.hard_until ELSE excluded.hard_until END
+    WHERE (NOT ? OR (device_renewals.digest = excluded.digest AND device_renewals.credential_version = excluded.credential_version))
+      AND device_renewals.workspace_id = excluded.workspace_id AND device_renewals.user_id = excluded.user_id
+    RETURNING idle_until, hard_until`, digest, version, now + RENEW_IDLE_SECONDS, now + RENEW_MAX_SECONDS,
+  actor.device.id, actor.user.id, actor.workspaceId, actor.credentialSalt, actor.sessionExpiresAt,
+  Number(actor.credentialBound), new Date(actor.authenticatedAt).toISOString(),
+  Number(actor.credentialBound), digest, version, Number(actor.credentialBound));
+  if (!row || row.idle_until <= now || row.hard_until <= now) throw new ApiError(401, 'renewal-reauth-required');
+  return renewalResponse(env, { workspaceId: actor.workspaceId, userId: actor.user.id, deviceId: actor.device.id,
+    username: actor.user.username, version, idleUntil: row.idle_until, hardUntil: row.hard_until }, cors);
+}
+
+function renewalDate(seconds) {
+  return new Date(seconds * 1000).toISOString();
+}
+
+async function renewalResponse(env, { workspaceId, userId, deviceId, username, version, idleUntil, hardUntil, secret }, cors) {
+  const issued = await issueToken(env, { userId, deviceId, workspaceId, credentialVersion: version,
+    maxExpiresAt: Math.min(idleUntil, hardUntil), renewal: true });
+  return jsonResponse({ ...issued, workspaceId, userId, deviceId, username,
+    ...(secret ? { secret } : {}),
+    renewalExpiresAt: renewalDate(Math.min(idleUntil, hardUntil)) }, 200, cors);
+}
+
+async function handleRenew(env, request, cors) {
+  await ensureSchema(env);
+  const body = await readJson(request);
+  const secret = renewalSecret(body);
+  if (typeof body.deviceId !== 'string' || !body.deviceId || body.deviceId.length > 120) throw new ApiError(400, 'invalid-renewal-request');
+  await ensureRenewalSchema(env);
+  const digest = await renewalDigest(env, secret, body.deviceId);
+  const row = await dbFirst(env, `SELECT r.*, u.pin_salt, u.username, u.session_epoch, d.revoked_at FROM device_renewals r
+    JOIN devices d ON d.id = r.device_id AND d.user_id = r.user_id AND d.workspace_id = r.workspace_id
+    JOIN users u ON u.id = r.user_id AND u.workspace_id = r.workspace_id
+    WHERE r.device_id = ? AND (r.digest = ? OR (r.prev_digest = ? AND r.prev_until > unixepoch())) AND u.active = 1`,
+    body.deviceId, digest, digest);
+  if (!row) throw new ApiError(401, 'renewal-reauth-required');
+  if (row.revoked_at) throw new ApiError(403, 'device-revoked');
+  const version = await pinVersion(env, row.pin_salt, row.session_epoch);
+  if (!timingSafeEqual(version, row.credential_version)) throw new ApiError(401, 'renewal-reauth-required');
+  // Validate again in the same DB statement that extends the idle window, including revocation
+  // and credential rotation races. Only the pinned, unexpired credential can mint access.
+  // Every renewal rotates the secret. The one it replaces stays valid for ten minutes, so a
+  // response lost on the way back cannot lock the device out; the device then retries with it.
+  const nextSecret = newRenewalSecret();
+  const nextDigest = await renewalDigest(env, nextSecret, row.device_id);
+  const renewed = await dbFirst(env, `UPDATE device_renewals AS r
+    SET digest = ?, prev_digest = r.digest, prev_until = unixepoch() + 600,
+        idle_until = min(hard_until, unixepoch() + ?)
+    WHERE r.device_id = ? AND (r.digest = ? OR (r.prev_digest = ? AND r.prev_until > unixepoch()))
+      AND r.credential_version = ? AND r.idle_until > unixepoch()
+      AND r.hard_until > unixepoch() AND EXISTS (
+        SELECT 1 FROM users u JOIN devices d ON d.id = r.device_id
+        WHERE u.id = r.user_id AND u.workspace_id = r.workspace_id AND ${RENEW_ELIGIBLE}
+      ) RETURNING idle_until, hard_until`,
+    nextDigest, RENEW_IDLE_SECONDS, row.device_id, digest, digest, version, row.pin_salt);
+  if (!renewed) throw new ApiError(401, 'renewal-reauth-required');
+  return renewalResponse(env, { workspaceId: row.workspace_id, userId: row.user_id, deviceId: row.device_id,
+    username: row.username, version, idleUntil: renewed.idle_until, hardUntil: renewed.hard_until,
+    secret: nextSecret }, cors);
 }
 
 /* ----------------------------------------------------------------- router */
@@ -1763,6 +1924,12 @@ export default {
       }
       if (url.pathname === '/auth/pair/redeem' && request.method === 'POST') {
         return await handlePairRedeem(env, request, cors);
+      }
+      if (url.pathname === '/auth/renew/enroll' && request.method === 'POST') {
+        return await handleRenewEnroll(env, request, await loadActor(env, request), cors);
+      }
+      if (url.pathname === '/auth/renew' && request.method === 'POST') {
+        return await handleRenew(env, request, cors);
       }
       if (url.pathname === '/me' && request.method === 'GET') {
         const actor = await loadActor(env, request);
