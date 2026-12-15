@@ -6,6 +6,14 @@
 // wants a default, and as the single place the static QA check allows a remote URL.
 export const API_BASE = '';
 
+// Ten-digit codes are redeemed only at this Nomo release's own Worker. Local
+// browser tests serve the app and dev Worker from the same loopback origin.
+export function pairingBase() {
+  const here = globalThis.location;
+  if (here && ['127.0.0.1', 'localhost'].includes(here.hostname)) return here.origin;
+  return 'https://nomo-sync.alisalem010277.workers.dev';
+}
+
 // Protocol the app speaks on the wire. The server publishes minClientProtocol on
 // /health, /me and every sync response; a client below that minimum pauses sync (reads
 // and local work keep working) and shows 'يلزم تحديث التطبيق'. Bump this together with

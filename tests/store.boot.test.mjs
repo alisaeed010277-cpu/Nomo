@@ -214,3 +214,28 @@ test('one real business row, or a changed default, makes the device not pristine
   await d.store.update('accounts', own[1].id, { name: 'بنك مصر - فرع العاشر' });
   assert.equal(await d.store.isPristineDefaults(), false, 'a renamed account is his data');
 });
+
+test('pairing cleans only untouched defaults and atomically records the linked identity', async () => {
+  const { store, db } = await bootStore('pair-clean');
+  await store.seedDefaults();
+  assert.equal(await store.preparePairing(), true);
+  assert.equal((await db.getAll('accounts')).length, 2, 'preflight must not write');
+  const session = { userId: 'test-owner', workspaceId: 'test-workspace', deviceId: 'paired-b', deviceCode: 'B' };
+  assert.equal(await store.preparePairing(session, 'http://localhost:1234'), true);
+  assert.deepEqual((await db.get('meta', 'syncSession')).value, session);
+  assert.equal((await db.getAll('outbox')).length, 0);
+  assert.equal((await db.getAll('auditLog')).length, 0);
+  assert.equal((await db.getAll('accounts')).length, 0);
+  assert.equal(await store.preparePairing(), false, 'existing links cannot be replaced');
+});
+
+test('pairing blocks real data or tombstones added since preflight, without deleting or merging', async () => {
+  const { store, db } = await bootStore('pair-dirty');
+  await store.seedDefaults();
+  assert.equal(await store.preparePairing(), true);
+  const party = await store.create('parties', { division: 'feed', name: 'fixture', isCustomer: true });
+  await store.remove('parties', party.id);
+  const before = await db.readSnapshot(['accounts', 'parties', 'outbox', 'auditLog', 'meta']);
+  assert.equal(await store.preparePairing({ workspaceId: 'blocked' }, 'http://localhost:1234'), false);
+  assert.deepEqual(await db.readSnapshot(Object.keys(before)), before);
+});

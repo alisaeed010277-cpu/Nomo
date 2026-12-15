@@ -722,6 +722,72 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     return { accounts: accountIds.size, auditRows: auditIds.size, queueRows: queue.length };
   }
 
+  /** Validate a virgin device and, on success, commit its pairing session and discard
+   * only the outbox/audit records for the automatically seeded accounts. No network
+   * requests run in this transaction. Re-check after the network operation, so a
+   * concurrent tab cannot have its data deleted or merged into the linked workspace. */
+  async function preparePairing(session, base) {
+    const result = await db.tx([...SYNCED_STORES, 'outbox', 'recordSync', 'meta'], session ? 'readwrite' : 'readonly', async (tx) => {
+      if ((await tx.get('meta', 'syncSession'))?.value?.workspaceId
+        || (await tx.get('meta', 'hasSyncedBefore'))?.value
+        || (await tx.get('meta', 'syncCursor'))?.value
+        || await tx.count('recordSync')) return false;
+      for (const name of BUSINESS_STORES) {
+        if (name !== 'accounts' && await tx.count(name)) return false;
+      }
+      const settings = await tx.getAll('settings');
+      if (settings.some((row) => !['public', 'private'].includes(row.id) || row.rev !== 0
+        || row.createdBy !== 'system-default' || row.updatedBy !== 'system-default' || row.deletedAt)) return false;
+      const accounts = await tx.getAll('accounts');
+      const templates = new Set();
+      const ids = new Set();
+      for (const row of accounts) {
+        const template = DEFAULT_ACCOUNTS.find((entry) => Object.entries(entry).every(([key, value]) => row[key] === value));
+        if (!template || templates.has(template) || row.rev !== 1 || row.deletedAt !== null
+          || row.createdAt !== row.updatedAt || row.deviceId !== deviceId
+          || row.createdBy !== userId || row.updatedBy !== userId
+          || Object.keys(row).length !== Object.keys(template).length + 8) return false;
+        templates.add(template);
+        ids.add(row.id);
+      }
+      const audit = await tx.getAll('auditLog');
+      const auditIds = new Set();
+      const audited = new Set();
+      for (const row of audit) {
+        if (row.action !== 'create' || row.entity !== 'accounts' || !ids.has(row.entityId)
+          || audited.has(row.entityId) || row.rev !== 1 || row.deletedAt || row.deviceId !== deviceId
+          || row.userId !== userId) return false;
+        auditIds.add(row.id);
+        audited.add(row.entityId);
+      }
+      if (audited.size !== accounts.length) return false;
+      const queue = await tx.getAll('outbox');
+      if (queue.length !== accounts.length + audit.length || queue.some((row) => row.op !== 'put' || row.rev !== 1
+        || row.rejected || !(row.store === 'accounts' && ids.has(row.recordId)
+          || row.store === 'auditLog' && auditIds.has(row.recordId)))) return false;
+      if (session) {
+        const done = tx.transaction;
+        try {
+          for (const row of accounts) await tx.remove('accounts', row.id);
+          for (const row of audit) await tx.remove('auditLog', row.id);
+          for (const row of queue) await tx.remove('outbox', row.id);
+          await tx.put('meta', { key: 'apiBase', value: base });
+          await tx.put('meta', { key: 'deviceCode', value: session.deviceCode });
+          await tx.put('meta', { key: 'deviceId', value: session.deviceId });
+          await tx.put('meta', { key: 'syncSession', value: session });
+          await tx.put('meta', { key: 'linkedByCode', value: true });
+        } catch (error) {
+          try { done.abort(); } catch { /* transaction already aborted by IndexedDB */ }
+          // Let db.tx await the aborted transaction and report the error.
+          return false;
+        }
+      }
+      return true;
+    });
+    if (result && session) invalidate();
+    return result;
+  }
+
   /** True when no business record exists (settings and audit rows do not count). */
   async function isEmpty() {
     for (const storeName of BUSINESS_STORES) {
@@ -773,6 +839,7 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     counts,
     isEmpty,
     isPristineDefaults,
+    preparePairing,
     clearPristineDefaults,
     documentTotals,
     auditInside,

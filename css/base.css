@@ -277,3 +277,5 @@ ul {
     grid-template-columns: 1fr 1fr;
   }
 }
+
+.sync-pair-code { display: block; text-align: center; font-size: clamp(1.4rem, 7vw, 2.2rem); letter-spacing: 0.08em; font-variant-numeric: tabular-nums; }

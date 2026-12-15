@@ -12,6 +12,8 @@ export const ENDPOINTS = {
   login: '/auth/login',
   me: '/me',
   changePin: '/auth/change-pin',
+  pairIssue: '/auth/pair/issue',
+  pairRedeem: '/auth/pair/redeem',
   pull: '/sync/pull',
   push: '/sync/push',
   devices: '/admin/devices',
@@ -60,8 +62,7 @@ export function configuredBase() {
   return apiBase();
 }
 
-async function request(path, { method = 'GET', body, token, timeoutMs = SYNC_TIMEOUT_MS } = {}) {
-  const base = apiBase();
+async function request(path, { method = 'GET', body, token, timeoutMs = SYNC_TIMEOUT_MS, base = apiBase(), redirect = 'follow' } = {}) {
   if (!base) throw new SyncHttpError(0, 'no-server');
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -77,7 +78,7 @@ async function request(path, { method = 'GET', body, token, timeoutMs = SYNC_TIM
       mode: 'cors',
       cache: 'no-store',
       credentials: 'omit',
-      redirect: 'follow',
+      redirect,
     });
     requestStats.count += 1;
     requestStats.byPath[path] = (requestStats.byPath[path] || 0) + 1;
@@ -118,6 +119,14 @@ export async function login(payload) {
 
 export async function me(token) {
   return request(ENDPOINTS.me, { token, timeoutMs: PING_TIMEOUT_MS });
+}
+
+export async function issuePair(token, base) {
+  return request(ENDPOINTS.pairIssue, { method: 'POST', token, base, redirect: 'error' });
+}
+
+export async function redeemPair(code, base) {
+  return request(ENDPOINTS.pairRedeem, { method: 'POST', body: { code }, base, redirect: 'error' });
 }
 
 export async function changePin(payload, token) {

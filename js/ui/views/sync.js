@@ -11,9 +11,9 @@ import { requestStatsSnapshot } from '../../sync/api.js';
 import { downloadText } from '../../backup.js';
 import { today, date as fmtDate } from '../format.js';
 import * as api from '../../sync/api.js';
-import { apiBase, validateBase, setApiBase } from '../../config/backend.js';
-import { getSession, clearSession } from '../../auth/session.js';
-import { openSetupFlow, openDeviceLogin } from './login.js';
+import { apiBase, pairingBase, validateBase, setApiBase } from '../../config/backend.js';
+import { getSession, clearSession, isSignedIn } from '../../auth/session.js';
+import { openSetupFlow, openDeviceLogin, openPairIssue, openPairRedeem } from './login.js';
 import { toast } from '../toast.js';
 import { dateTime, digits } from '../format.js';
 import { pendingCount, rejectedCount } from '../../sync/outbox.js';
@@ -39,6 +39,10 @@ export async function render(ctx) {
   const status = app.statusStore ? app.statusStore.get() : null;
 
   if (!linked) {
+    container.appendChild(card({
+      title: t('sync.pairEnter'), subtitle: t('sync.pairEnterHint'),
+      children: button({ label: t('sync.pairEnter'), tone: 'primary', onClick: () => openPairRedeem(store) }),
+    }));
     container.appendChild(card({
       title: t('sync.localTitle'),
       subtitle: t('sync.localHint'),
@@ -148,6 +152,9 @@ export async function render(ctx) {
   container.appendChild(card({ title: t('sync.deviceCard'), children: deviceRows }));
 
   const actionRows = el('div', { class: 'stack' });
+  if (session.role === 'owner' && isSignedIn() && apiBase() === pairingBase()) {
+    actionRows.appendChild(listRow({ title: t('sync.pairNew'), subtitle: t('sync.pairShowHint'), onClick: () => openPairIssue(session) }));
+  }
   actionRows.appendChild(listRow({ title: t('sync.now'), subtitle: t('sync.nowHint'), onClick: async () => { await app.syncNow(); ctx.rerender(); } }));
   actionRows.appendChild(listRow({
     title: t('sync.fullRepull'),

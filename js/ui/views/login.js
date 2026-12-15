@@ -7,7 +7,7 @@
 import { el, clear, field, textInput, button, progressBar, inlineError } from '../components.js';
 import { t } from '../../i18n/ar.js';
 import * as api from '../../sync/api.js';
-import { validateBase, setApiBase, apiBase, PROTOCOL_VERSION } from '../../config/backend.js';
+import { validateBase, setApiBase, apiBase, pairingBase, PROTOCOL_VERSION } from '../../config/backend.js';
 import { saveSession, getSession, readQuickUnlock, verifyQuickUnlock, derivePinHash } from '../../auth/session.js';
 import { toast } from '../toast.js';
 import { openBackupDatabase, saveSnapshot, buildBackupFile, downloadText, backupFileName } from '../../backup.js';
@@ -352,6 +352,83 @@ function showSeedFailure({ db, store, engine, result, onDone }) {
       },
     }),
   ]);
+}
+
+/* ------------------------------------------------------------ code pairing */
+
+function pairError(error) {
+  if (error?.code === 'pair-invalid') return t('sync.pairInvalid');
+  if (error?.code === 'pair-throttled') return t('sync.pairThrottled', { seconds: error.payload?.retryAfterSeconds || 300 });
+  if (error?.code === 'pair-pin-change-required') return t('sync.pairResetRequired');
+  if ([401, 403].includes(error?.status)) return t('sync.pairSignIn');
+  if (error?.status === 404) return t('sync.pairUnavailable');
+  return t('sync.pairFailed');
+}
+
+export function openPairIssue(session) {
+  const overlay = createOverlay({ title: t('sync.pairNew'), subtitle: t('sync.pairShowHint') });
+  const hint = el('p', {}, t('sync.checking'));
+  overlay.body.appendChild(hint);
+  let closed = false;
+  let timer;
+  const close = () => { closed = true; clearTimeout(timer); overlay.close(); };
+  const cancel = button({ label: t('common.close'), onClick: close });
+  overlay.setFooter([cancel]);
+  (async () => {
+    try {
+      const result = await api.issuePair(session.token, pairingBase());
+      if (closed) return;
+      if (!/^[0-9]{10}$/.test(result.code || '')) throw new Error('invalid-code');
+      hint.replaceChildren(el('strong', { dir: 'ltr', class: 'sync-pair-code', 'aria-label': t('sync.pairCode') }, result.code));
+      timer = setTimeout(() => { hint.textContent = t('sync.pairExpired'); }, 1000 * Math.min(300, result.expiresInSeconds || 300));
+    } catch (error) {
+      if (!closed) hint.textContent = pairError(error);
+    }
+  })();
+  return overlay;
+}
+
+export function openPairRedeem(store) {
+  const overlay = createOverlay({ title: t('sync.pairEnter'), subtitle: t('sync.pairEnterHint') });
+  const note = el('div', { 'aria-live': 'polite' });
+  let busy = false;
+  const input = textInput({ id: 'pair-code', dir: 'ltr', onEnter: () => submit.click() });
+  input.setAttribute('inputmode', 'numeric');
+  input.setAttribute('autocomplete', 'one-time-code');
+  const cancel = button({ label: t('common.cancel'), tone: 'ghost', onClick: () => { if (!busy) overlay.close(); } });
+  const submit = button({ label: t('sync.pairLink'), tone: 'primary', onClick: async () => {
+    if (busy) return;
+    clear(note);
+    const code = input.value.trim().replace(/[\u0660-\u0669\u06f0-\u06f9]/g, (digit) => String(digit.charCodeAt(0) & 15));
+    if (!/^[0-9]{10}$/.test(code)) { note.appendChild(inlineError(t('sync.pairFormat'))); return; }
+    busy = true;
+    submit.disabled = cancel.disabled = input.disabled = true;
+    let redeemed = false;
+    try {
+      if (!(await store.preparePairing())) { note.appendChild(inlineError(t('sync.pairHasData'))); return; }
+      const base = pairingBase();
+      const response = await api.redeemPair(code, base);
+      redeemed = true;
+      const session = {
+        userId: response.user.id, displayName: response.user.displayName, role: response.user.role,
+        deviceId: response.device.id, deviceCode: response.device.code, deviceLabel: response.device.label,
+        token: response.token, expiresAt: response.expiresAt, workspaceId: response.workspaceId,
+        linkedAt: new Date().toISOString(),
+      };
+      if (!(await store.preparePairing(session, base))) { note.appendChild(inlineError(t('sync.pairHasData'))); return; }
+      // Boot uses the paired identity to build the store and performs first pull before push.
+      location.reload();
+    } catch (error) {
+      note.appendChild(inlineError(redeemed ? t('sync.pairLocalFailed') : pairError(error)));
+    } finally {
+      busy = false;
+      submit.disabled = cancel.disabled = input.disabled = false;
+    }
+  } });
+  overlay.body.appendChild(field({ label: t('sync.pairCode'), control: input }));
+  overlay.body.appendChild(note);
+  overlay.setFooter([cancel, submit]);
+  return overlay;
 }
 
 /* ------------------------------------------------------------- login flow */

@@ -106,7 +106,11 @@ export async function boot() {
   applySettings(state.settings);
   if (localStorage.getItem('pt-nav-collapsed') === '1') document.body.classList.add('nav-collapsed');
 
-  await recoverIfEmpty(db, store, backupDatabase);
+  // A just-paired device starts empty on purpose. Its authoritative book comes from
+  // the first server pull, never from a snapshot of the previous unlinked book.
+  if (!(linkedBefore && !syncedBefore && await store.getMeta('linkedByCode', false))) {
+    await recoverIfEmpty(db, store, backupDatabase);
+  }
   await ensureDemoSeed(db, store);
 
   buildShell();
