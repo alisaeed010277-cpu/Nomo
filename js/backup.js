@@ -52,6 +52,27 @@ export function totalRecords(counts) {
 }
 
 /**
+ * The stores that hold the owner's actual book. Settings, audit rows and recurring
+ * templates are not a book on their own, so a snapshot holding only those is empty.
+ */
+export const BUSINESS_STORES = ['parties', 'items', 'documents', 'payments', 'accounts', 'transfers', 'expenses'];
+
+export function businessRecordCount(counts) {
+  return BUSINESS_STORES.reduce((sum, storeName) => sum + Number((counts || {})[storeName] || 0), 0);
+}
+
+/**
+ * A fresh book is not empty in the literal sense: the app seeds two default accounts
+ * (cash and bank) on first run. Counting those would still make an untouched book look
+ * like data, so «has a book» means one of the stores the owner actually fills.
+ */
+export const BOOK_STORES = ['parties', 'items', 'documents', 'payments', 'transfers', 'expenses'];
+
+export function hasBookData(counts) {
+  return BOOK_STORES.some((storeName) => Number((counts || {})[storeName] || 0) > 0);
+}
+
+/**
  * A backup never carries a secret or sync metadata: no token, no PIN hash, no base seq.
  * `meta`, `outbox` and `recordSync` are local-only stores and are not in SYNCED_STORES at
  * all; this also strips the fields a rule marks as never-synced (settings.quickUnlock).
@@ -211,7 +232,7 @@ export async function pruneSnapshots(database) {
 export async function latestUsableSnapshot(database) {
   const rows = await backupRequest(database, 'readonly', (store) => store.getAll());
   const usable = (rows || [])
-    .filter((row) => totalRecords(row.counts || countRecords(row.data || {})) > 0)
+    .filter((row) => hasBookData(row.counts || countRecords(row.data || {})))
     .sort((a, b) => (a.at < b.at ? 1 : -1));
   return usable[0] || null;
 }

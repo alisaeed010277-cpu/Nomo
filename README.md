@@ -120,7 +120,7 @@ fonts/ icons/
 2. `documents.totals` لا تُخزَّن ولا تُزامَن؛ تُحسب من الأسطر وخصم الفاتورة على كل جهاز.
 3. الجداول المتزامنة: parties, openingBalances, items, documents, payments, accounts, transfers, expenses, recurringExpenseTemplates, allocationPolicies, auditLog, settings — مع عمود `division` في `openingBalances` و`accounts`.
 4. ملفات M2/M3 موجودة كواجهات فقط.
-5. في الأدوية: رقم اللوط وتاريخ الانتهاء مطلوبان في أي سطر شراء جديد أو معدَّل؛ تعديل فاتورة قديمة بدون لوط مسموح مع تحذير ظاهر.
+5. في الأدوية: تاريخ الانتهاء (شهر/سنة) مطلوب في أي سطر شراء جديد، ورقم اللوط **غير مطلوب** — الأدوية بتتتبع بالصلاحية مش باللوط، و`lotRequiredOnPurchase` مساوية false في الأقسام الثلاثة. تعديل فاتورة قديمة بدون تاريخ انتهاء مسموح مع تحذير ظاهر.
 
 ## 8. الافتراضات التي لم يذكرها الطلب
 

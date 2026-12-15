@@ -14,7 +14,7 @@ import { digits, today, date, dateTime } from './ui/format.js';
 import { el, clear, button, iconButton } from './ui/components.js';
 import { openSheet, closeTopSheet, closeSheetSilently, sheetDepth, confirmSheet } from './ui/sheet.js';
 import { toast, showBanner, hideBanner } from './ui/toast.js';
-import { openBackupDatabase, saveSnapshot, listSnapshots, latestUsableSnapshot, shouldRunAutoBackup, snapshotDay, requestPersistentStorage, storageStatus, buildBackupFile, downloadText, backupFileName } from './backup.js';
+import { openBackupDatabase, saveSnapshot, listSnapshots, latestUsableSnapshot, shouldRunAutoBackup, snapshotDay, requestPersistentStorage, storageStatus, buildBackupFile, downloadText, backupFileName, hasBookData } from './backup.js';
 import { localStatus, createStatusStore } from './sync/status.js';
 import { searchAll } from './domain/search.js';
 import { generateDemoData } from './demo.js';
@@ -317,6 +317,9 @@ export async function reloadSettings() {
 
 /** Silent recovery only when the main database is completely empty. */
 async function recoverIfEmpty(db, store, backupDatabase) {
+  // The demo book is a shop window: it must never announce that the owner's data was
+  // restored from a snapshot, and it must never import the real book into the demo.
+  if (state.mode !== 'real') return;
   if (!(await store.isEmpty())) return;
   const pending = await db.count('outbox');
   if (pending > 0) return;
@@ -405,7 +408,9 @@ export async function attemptAutoBackup(store, backupDatabase) {
     const data = {};
     for (const storeName of SYNCED_STORES) data[storeName] = await store.db.getAll(storeName);
     const file = buildBackupFile({ data, createdAt: new Date().toISOString(), schemaVersion: SCHEMA_VERSION });
-    const hasData = Object.values(file.counts).some((value) => value > 0);
+    // Settings, the audit trail and the two seeded default accounts are not a book: a fresh
+    // install holds only those, and they used to count as data and download an empty backup.
+    const hasData = hasBookData(file.counts);
     if (!hasData) return;
     // Once per calendar day, in the device's own timezone, checked twice:
     //  - the day key on the device (meta), which an import never touches, so a restore cannot

@@ -134,7 +134,10 @@ class D1Database {
 
 const sqlite = new DatabaseSync(DB_PATH);
 sqlite.exec('PRAGMA journal_mode = WAL;');
-const schema = await readFile(join(ROOT, 'backend', 'schema.sql'), 'utf8');
+// --schema lets a test start the Worker on an older schema on purpose (the M4 lazy-schema
+// test needs the M2 schema). Without it the shipped schema.sql is used, as before.
+const SCHEMA_PATH = String(flag('schema', join(ROOT, 'backend', 'schema.sql')));
+const schema = await readFile(SCHEMA_PATH, 'utf8');
 sqlite.exec(schema);
 
 const workerModule = await import(new URL('./worker.js', import.meta.url));

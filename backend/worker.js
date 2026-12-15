@@ -25,7 +25,7 @@
  * Every response carries serverTime so a device can measure its clock offset.
  */
 
-const WORKER_VERSION = '3.2.9';
+const WORKER_VERSION = '3.3.0';
 
 // ===== RULES-DATA BEGIN =====
 export const SYNC_LIMITS = {
