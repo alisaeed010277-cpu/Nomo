@@ -10,6 +10,7 @@
 import { DIVISION_IDS, itemAltUnits } from './config/divisions.js';
 import { normalizeArabic } from './domain/search.js';
 import { addDays, today } from './ui/format.js';
+import { planAllocationRepair } from './domain/ledger.js';
 
 /** ISO date of the last day of the month that contains the given date. */
 function endOfMonthIso(iso) {
@@ -90,6 +91,38 @@ const PLAN = {
     openingBalance: [15, 35],
   },
 };
+
+/**
+ * Point every seeded voucher at the invoices it settles, the way the app's own
+ * «توزيع المبالغ غير الموزعة» does. Without this the demo shipped payments with
+ * `allocations: []`, so every invoice read as unpaid in aging while the party balance
+ * (which nets the payments) was right: the dashboard showed «مديونيات العملاء 253,843»
+ * with «متأخر 1,754,419» underneath it, and parties who owed nothing were listed as
+ * overdue. Same plan function the repair button uses, so the demo cannot drift from it.
+ */
+export function allocateDemoPayments({ documents, payments, openingBalances, parties, asOf, chequeOptions }) {
+  const updates = [];
+  for (const party of parties || []) {
+    for (const role of ['customer', 'supplier']) {
+      const plan = planAllocationRepair({
+        partyId: party.id,
+        role,
+        documents,
+        payments,
+        openingBalances,
+        asOf,
+      }, chequeOptions || {});
+      for (const row of plan.rows) {
+        if (!row.allocations || row.allocations.length === 0) continue;
+        updates.push({
+          paymentId: row.paymentId,
+          allocations: row.allocations.map((allocation) => ({ documentId: allocation.documentId, amount: allocation.amount })),
+        });
+      }
+    }
+  }
+  return updates;
+}
 
 export async function generateDemoData(store) {
   const random = mulberry32(20261213);
@@ -441,6 +474,25 @@ export async function generateDemoData(store) {
     accountId: bank.id,
     active: true,
   });
+  const [allDocuments, allPayments, allOpenings, allParties] = await Promise.all([
+    store.list('documents'),
+    store.list('payments'),
+    store.list('openingBalances'),
+    store.list('parties'),
+  ]);
+  const updates = allocateDemoPayments({
+    documents: allDocuments,
+    payments: allPayments,
+    openingBalances: allOpenings,
+    parties: allParties,
+    asOf: today(),
+  });
+  for (const update of updates) {
+    const payment = allPayments.find((row) => row.id === update.paymentId);
+    if (!payment) continue;
+    await store.update('payments', payment.id, { allocations: [...(payment.allocations || []), ...update.allocations] });
+  }
+
   await store.refreshDerivedStores();
   return true;
 }
