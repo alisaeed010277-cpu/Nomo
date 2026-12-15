@@ -11,6 +11,7 @@ export const ENDPOINTS = {
   setup: '/setup',
   login: '/auth/login',
   me: '/me',
+  changePin: '/auth/change-pin',
   pull: '/sync/pull',
   push: '/sync/push',
   devices: '/admin/devices',
@@ -117,6 +118,10 @@ export async function login(payload) {
 
 export async function me(token) {
   return request(ENDPOINTS.me, { token, timeoutMs: PING_TIMEOUT_MS });
+}
+
+export async function changePin(payload, token) {
+  return request(ENDPOINTS.changePin, { method: 'POST', body: payload, token });
 }
 
 export async function pull(payload, token) {

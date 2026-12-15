@@ -172,3 +172,45 @@ test('one queue row per record: a second write replaces the first, so no older b
   assert.equal(rows[0].body.phone, '0222', 'and it carries the newest body');
   assert.equal(rows[0].id, `parties\u0000${party.id}`, 'the row is keyed by the record');
 });
+
+test('a brand-new device is pristine, not empty, and its defaults can be cleared cleanly', async () => {
+  const { store } = await bootStore('pristine');
+  const seeded = await store.seedDefaults({});
+  assert.equal(seeded.created, 2);
+  assert.equal(await store.isEmpty(), false, 'the seeded accounts are real rows');
+  assert.equal(await store.isPristineDefaults(), true, 'but they are only the untouched defaults');
+
+  const cleared = await store.clearPristineDefaults();
+  assert.deepEqual(cleared, { accounts: 2, auditRows: 2, queueRows: 4 });
+  assert.equal((await store.db.getAll('accounts')).length, 0);
+  assert.equal((await store.db.getAll('auditLog')).length, 0);
+  assert.equal((await store.db.getAll('outbox')).length, 0, 'nothing left to push over the server\'s own accounts');
+  assert.equal(await store.pendingChangeCount(), 0);
+  assert.equal(await store.isEmpty(), true);
+});
+
+test('one real business row, or a changed default, makes the device not pristine', async () => {
+  const a = await bootStore('pristine-party');
+  await a.store.seedDefaults({});
+  assert.equal(await a.store.isPristineDefaults(), true);
+  await a.store.create('parties', { division: 'feed', name: 'أحمد علي', isCustomer: true, isSupplier: false });
+  assert.equal(await a.store.isPristineDefaults(), false, 'a party is his data, so the warning must stay');
+
+  const b = await bootStore('pristine-balance');
+  await b.store.seedDefaults({});
+  const accounts = await b.store.list('accounts');
+  await b.store.update('accounts', accounts[0].id, { openingBalance: 1500 });
+  assert.equal(await b.store.isPristineDefaults(), false, 'an opening balance is money he typed');
+
+  const c = await bootStore('pristine-third');
+  await c.store.seedDefaults({});
+  await c.store.create('accounts', { name: 'بنك القاهرة', kind: 'bank', scope: 'shared', division: 'shared', openingBalance: 0, active: true });
+  assert.equal(await c.store.isPristineDefaults(), false, 'a third account is his data');
+
+  // an account he renamed keeps the seeded name's slot but its rev moved on
+  const d = await bootStore('pristine-renamed');
+  await d.store.seedDefaults({});
+  const own = await d.store.list('accounts');
+  await d.store.update('accounts', own[1].id, { name: 'بنك مصر - فرع العاشر' });
+  assert.equal(await d.store.isPristineDefaults(), false, 'a renamed account is his data');
+});

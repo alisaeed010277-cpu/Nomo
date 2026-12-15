@@ -36,6 +36,10 @@ body {
 
 html {
   -webkit-text-size-adjust: 100%;
+  /* Anchored scrolls (in-page links, focus jumps, scrollIntoView) must not land under the
+     sticky header or behind the fixed bottom nav. main.js measures both and sets these. */
+  scroll-padding-top: var(--app-header-height, 60px);
+  scroll-padding-bottom: var(--app-nav-height, 64px);
 }
 
 body {

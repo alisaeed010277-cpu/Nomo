@@ -1,3 +1,10 @@
+/* Heights of the sticky header and the bottom nav, measured by main.js (syncChromeMetrics).
+   The fallbacks match the mobile layout; the desktop rail sets the nav height to 0. */
+:root {
+  --app-header-height: 60px;
+  --app-nav-height: 64px;
+}
+
 /* Layout: app shell, header, navigation, responsive breakpoints. */
 
 #app {
@@ -398,6 +405,11 @@
 
 /* Tablet: navigation rail */
 @media (min-width: 640px) {
+  :root {
+    /* the nav becomes a side rail, so nothing covers the bottom of the page */
+    --app-nav-height: 0px;
+  }
+
   body {
     padding-block-end: 0;
     padding-inline-start: 84px;

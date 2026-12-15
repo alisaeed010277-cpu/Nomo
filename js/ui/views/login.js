@@ -291,6 +291,8 @@ function describeError(error) {
     if (error.code === 'pin-too-short') return t('sync.pinTooShort');
     if (error.code === 'too-many-attempts') return t('sync.errorTooMany');
     if (error.code === 'device-revoked') return t('sync.errorRevoked');
+    if (error.code === 'wrong-pin') return t('sync.wrongPin');
+    if (error.code === 'pin-unchanged') return t('sync.pinUnchanged');
     if (error.isNetwork) return t('sync.errorNetwork');
     return t('sync.errorServer', { code: error.code });
   }
@@ -402,14 +404,19 @@ export function openDeviceLogin({ db, store, engine, onDone, reason }) {
           linkedAt: new Date().toISOString(),
         });
         await store.setMeta('deviceCode', response.device.code);
-        const empty = await localBusinessEmpty(store);
-        if (!empty) {
-          submit.disabled = false;
-          showNotEmptyDevice({ db, store, engine, onDone, overlay });
+        // A PIN the owner reset must be replaced before anything else happens.
+        if (response.user && response.user.mustChangePin) {
+          overlay.close();
+          openChangePin({
+            db,
+            store,
+            token: response.token,
+            currentPin: state.pin,
+            onChanged: () => afterLogin({ db, store, engine, onDone }),
+          });
           return;
         }
-        overlay.close();
-        await runInitialPull({ db, store, engine, onDone });
+        await afterLogin({ db, store, engine, onDone, overlay, onNotReady: () => { submit.disabled = false; } });
       } catch (error) {
         submit.disabled = false;
         errorNode.appendChild(inlineError(describeError(error)));
@@ -417,6 +424,72 @@ export function openDeviceLogin({ db, store, engine, onDone, reason }) {
     },
   });
   overlay.setFooter([button({ label: t('common.cancel'), tone: 'ghost', onClick: () => overlay.close() }), submit]);
+  return overlay;
+}
+
+/**
+ * What happens once a device holds a valid session: either it is a new device and pulls, or
+ * it holds real data and the owner is warned before anything is cleared.
+ */
+async function afterLogin({ db, store, engine, onDone, overlay, onNotReady }) {
+  const empty = await store.isEmpty();
+  const pristine = empty ? false : await store.isPristineDefaults();
+  if (!empty && !pristine) {
+    if (onNotReady) onNotReady();
+    showNotEmptyDevice({ db, store, engine, onDone, overlay });
+    return 'not-empty';
+  }
+  if (pristine) await store.clearPristineDefaults();
+  if (overlay) overlay.close();
+  await runInitialPull({ db, store, engine, onDone });
+  return 'pulled';
+}
+
+/**
+ * The owner reset this PIN, so the device must set a new one before it can work. There is no
+ * cancel: the old PIN is already dead as far as the owner is concerned, and the server clears
+ * the flag in the same write that stores the new hash.
+ */
+export function openChangePin({ db, store, token, currentPin, onChanged }) {
+  const overlay = createOverlay({ title: t('sync.changePinTitle'), subtitle: t('sync.changePinHint') });
+  const state = { next: '', confirm: '' };
+  const errorNode = el('div', {});
+  overlay.body.appendChild(field({
+    label: t('sync.newPin'),
+    control: passwordInput({ value: '', onInput: (value) => { state.next = value; } }),
+    hint: t('sync.pinHint'),
+  }));
+  overlay.body.appendChild(field({
+    label: t('sync.confirmPin'),
+    control: passwordInput({ value: '', onInput: (value) => { state.confirm = value; } }),
+  }));
+  overlay.body.appendChild(errorNode);
+  const submit = button({
+    label: t('sync.changePinSave'),
+    tone: 'primary',
+    onClick: async () => {
+      clear(errorNode);
+      if (!state.next) {
+        errorNode.appendChild(inlineError(t('sync.pinMissing')));
+        return;
+      }
+      if (state.next !== state.confirm) {
+        errorNode.appendChild(inlineError(t('sync.pinMismatch')));
+        return;
+      }
+      submit.disabled = true;
+      try {
+        await api.changePin({ currentPin: currentPin || '', newPin: state.next }, token);
+        overlay.close();
+        toast(t('sync.changePinDone'), { tone: 'success' });
+        if (onChanged) await onChanged();
+      } catch (error) {
+        submit.disabled = false;
+        errorNode.appendChild(inlineError(describeError(error)));
+      }
+    },
+  });
+  overlay.setFooter([submit]);
   return overlay;
 }
 

@@ -260,7 +260,6 @@ export const STORE_RULES = {
       creditDaysSupplier: 'int|null',
       chequeBalanceAt: 'string',
       medsExpiryRequired: 'bool',
-      showInvoiceBalances: 'bool',
       categories: 'json',
       divisionNames: 'json',
     },

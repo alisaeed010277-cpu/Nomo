@@ -1,0 +1,11 @@
+{
+  "name": "nomo",
+  "version": "3.2.6",
+  "private": true,
+  "type": "module",
+  "description": "Nomo - offline-first poultry farm accounting PWA with an optional Cloudflare Worker sync backend.",
+  "scripts": {
+    "qa": "node tests/qa.check.mjs",
+    "test": "node --test tests/*.test.mjs"
+  }
+}

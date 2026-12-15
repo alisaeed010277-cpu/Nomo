@@ -672,6 +672,56 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
 
   const BUSINESS_STORES = SYNCED_STORES.filter((name) => name !== 'settings' && name !== 'auditLog');
 
+  /**
+   * True when the device holds nothing but the two accounts every fresh workspace starts
+   * with, exactly as seeded: default name/kind/scope, zero opening balance, rev 1, alive.
+   * seedDefaults() writes those with an outbox row and an audit row, so isEmpty() says
+   * "not empty" on a brand-new device and a login would warn him about data he does not
+   * have. This is the narrower question the login flow needs to ask.
+   */
+  async function isPristineDefaults() {
+    for (const storeName of BUSINESS_STORES) {
+      const rows = (await db.getAll(storeName)).filter((row) => !row.deletedAt);
+      if (storeName !== 'accounts') {
+        if (rows.length) return false;
+        continue;
+      }
+      if (rows.length > DEFAULT_ACCOUNTS.length) return false;
+      const pristine = rows.every((row) => DEFAULT_ACCOUNTS.some((account) => account.name === row.name
+        && account.kind === row.kind
+        && account.scope === row.scope
+        && account.division === row.division)
+        && Number(row.openingBalance || 0) === 0
+        && Number(row.rev || 1) === 1);
+      if (!pristine) return false;
+    }
+    return true;
+  }
+
+  /**
+   * Drops the seeded default accounts together with the queue rows and audit rows that
+   * seedDefaults() wrote for them, so a first pull can land the server's own accounts
+   * without this device pushing two it invented. Only ever called when isPristineDefaults()
+   * says nothing else exists on this device.
+   */
+  async function clearPristineDefaults() {
+    const accounts = await db.getAll('accounts');
+    const accountIds = new Set(accounts.map((row) => row.id));
+    const audit = (await db.getAll('auditLog'))
+      .filter((row) => row.entity === 'accounts' && accountIds.has(row.entityId));
+    const auditIds = new Set(audit.map((row) => row.id));
+    const queue = (await db.getAll('outbox'))
+      .filter((row) => (row.store === 'accounts' && accountIds.has(row.recordId))
+        || (row.store === 'auditLog' && auditIds.has(row.recordId)));
+    await db.tx([...SYNCED_STORES, 'outbox'], 'readwrite', async (tx) => {
+      for (const id of accountIds) await tx.remove('accounts', id);
+      for (const id of auditIds) await tx.remove('auditLog', id);
+      for (const row of queue) await tx.remove('outbox', row.id);
+    });
+    invalidate();
+    return { accounts: accountIds.size, auditRows: auditIds.size, queueRows: queue.length };
+  }
+
   /** True when no business record exists (settings and audit rows do not count). */
   async function isEmpty() {
     for (const storeName of BUSINESS_STORES) {
@@ -722,6 +772,8 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     pendingChangeCount,
     counts,
     isEmpty,
+    isPristineDefaults,
+    clearPristineDefaults,
     documentTotals,
     auditInside,
     notifySaved,

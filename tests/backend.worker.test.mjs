@@ -808,3 +808,114 @@ test('a delete with no base is refused and leaves the record alone', async () =>
   ]);
   assert.equal(real.body.results[0].status, 'applied');
 });
+
+test('a weak or missing TOKEN_SECRET stops the server instead of signing tokens', async () => {
+  // A Worker deployed without the secret used to sign tokens with a constant it shipped
+  // with, which means anyone could mint one. It must refuse to run, loudly, instead.
+  const weak = await startDevServer({ tokenSecret: 'short', iterations: 1000 });
+  try {
+    const setup = await call(weak.base, '/setup', {
+      method: 'POST',
+      body: { setupKey: weak.setupKey, username: 'ali', displayName: 'علي', pin: '123456', deviceId: 'device-a', deviceLabel: 'الموبايل' },
+    });
+    assert.equal(setup.status, 500);
+    assert.equal(setup.body.error, 'token-secret-not-configured');
+    assert.equal(setup.body.token, undefined, 'no token is handed out');
+    const health = await call(weak.base, '/health');
+    assert.equal(health.status, 200, 'health still answers so the owner can see what is wrong');
+  } finally {
+    await weak.stop();
+  }
+});
+
+test('POST /auth/change-pin replaces the PIN, clears mustChangePin, and refuses everything else', async () => {
+  // the owner reset mona's PIN above and a later test left her disabled: switch her back on
+  const list0 = await call(server.base, '/admin/users', { token: owner.token });
+  const monaRow = list0.body.users.find((user) => user.username === 'mona');
+  const on = await call(server.base, `/admin/users/${monaRow.id}`, {
+    method: 'PATCH', token: owner.token, body: { active: true },
+  });
+  assert.equal(on.status, 200);
+  const wipe = sqlite();
+  wipe.exec('DELETE FROM login_attempts');
+  wipe.close();
+  const mona = await call(server.base, '/auth/login', {
+    method: 'POST', body: { username: 'mona', pin: '246802', deviceId: 'device-mona', deviceLabel: 'هاتف منى' },
+  });
+  assert.equal(mona.status, 200);
+  assert.equal(mona.body.user.mustChangePin, true, 'a reset PIN is flagged on login');
+  const token = mona.body.token;
+
+  const anon = await call(server.base, '/auth/change-pin', {
+    method: 'POST', body: { currentPin: '246802', newPin: '135791' },
+  });
+  assert.equal(anon.status, 401, 'no token, no change');
+
+  const short = await call(server.base, '/auth/change-pin', {
+    method: 'POST', token, body: { currentPin: '246802', newPin: '135' },
+  });
+  assert.equal(short.status, 400);
+  assert.equal(short.body.error, 'pin-too-short');
+
+  const same = await call(server.base, '/auth/change-pin', {
+    method: 'POST', token, body: { currentPin: '246802', newPin: '246802' },
+  });
+  assert.equal(same.status, 400);
+  assert.equal(same.body.error, 'pin-unchanged');
+
+  const wrong = await call(server.base, '/auth/change-pin', {
+    method: 'POST', token, body: { currentPin: '000000', newPin: '135791' },
+  });
+  assert.equal(wrong.status, 403);
+  assert.equal(wrong.body.error, 'wrong-pin');
+
+  const changed = await call(server.base, '/auth/change-pin', {
+    method: 'POST', token, body: { currentPin: '246802', newPin: '135791' },
+  });
+  assert.equal(changed.status, 200);
+  assert.equal(changed.body.ok, true);
+  assert.equal(changed.body.mustChangePin, false);
+
+  const old = await call(server.base, '/auth/login', {
+    method: 'POST', body: { username: 'mona', pin: '246802', deviceId: 'device-mona', deviceLabel: 'هاتف منى' },
+  });
+  assert.equal(old.status, 401, 'the old PIN is dead');
+  const fresh = await call(server.base, '/auth/login', {
+    method: 'POST', body: { username: 'mona', pin: '135791', deviceId: 'device-mona', deviceLabel: 'هاتف منى' },
+  });
+  assert.equal(fresh.status, 200);
+  assert.equal(fresh.body.user.mustChangePin, false, 'the flag is gone in the same write that stored the hash');
+
+  const db = sqlite();
+  const audit = db.prepare("SELECT * FROM audit WHERE target_id = ? AND action = 'user.change-pin'").all(mona.body.user.id);
+  const row = db.prepare('SELECT pin_hash, permissions FROM users WHERE id = ?').get(mona.body.user.id);
+  db.close();
+  assert.equal(audit.length, 1, 'the change is audited');
+  assert.ok(row.permissions && !JSON.parse(row.permissions).mustChangePin);
+  assert.ok(row.pin_hash && row.pin_hash.length > 20);
+});
+
+test('a device that belongs to another user is neither accepted on login nor trusted on a request', async () => {
+  // device-mona is mona's. Logging in as the owner with that id must mint a fresh device
+  // for the owner instead of rebinding mona's, and mona's own token must keep working.
+  const asOwner = await login('device-mona', 'هاتف منى', 'ali');
+  assert.equal(asOwner.status, 200);
+  assert.notEqual(asOwner.body.device.id, 'device-mona', 'never rebind another user\'s device');
+  const monaDevices = await call(server.base, '/admin/devices', { token: owner.token });
+  const stillMona = monaDevices.body.devices.find((device) => device.id === 'device-mona');
+  assert.ok(stillMona, 'mona\'s device row is untouched');
+
+  const mona = await call(server.base, '/auth/login', {
+    method: 'POST', body: { username: 'mona', pin: '135791', deviceId: 'device-mona', deviceLabel: 'هاتف منى' },
+  });
+  assert.equal(mona.status, 200);
+
+  // now the row itself is handed to the owner behind mona's back: her token must die
+  const db = sqlite();
+  const ownerId = db.prepare("SELECT id FROM users WHERE username = 'ali'").get().id;
+  db.prepare('UPDATE devices SET user_id = ? WHERE id = ?').run(ownerId, mona.body.device.id);
+  db.close();
+  const stolen = await call(server.base, '/me', { token: mona.body.token });
+  assert.equal(stolen.status, 401, 'a token is only as good as its device owner');
+  assert.equal(stolen.body.error, 'invalid-token');
+});

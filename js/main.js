@@ -427,6 +427,8 @@ function buildShell() {
   root.appendChild(nav);
   root.appendChild(view);
   renderHeader(parseRoute(location.hash));
+  syncChromeMetrics();
+  observeChrome();
   state.statusStore.subscribe(updateStatusPill);
   updateStatusPill(state.statusStore.get());
 }
@@ -615,6 +617,10 @@ function highlightNav(route) {
   }
   renderHeader(route);
   document.body.classList.toggle('is-launcher', route.division === 'launcher');
+  // the nav is replaced above and the header changes height with the route, so re-measure
+  // and re-attach the observer to the nodes that are actually in the page now
+  syncChromeMetrics();
+  observeChrome();
 }
 
 /**
@@ -637,10 +643,44 @@ function toggleNav() {
   localStorage.setItem('pt-nav-collapsed', collapsed ? '1' : '0');
 }
 
+/**
+ * The header is sticky and the nav is fixed, so a tall header on a narrow screen (or after the
+ * font settles) hides the top of anything scrolled to. Measure both and hand the heights to
+ * CSS, which uses them for html's scroll-padding.
+ */
+function syncChromeMetrics() {
+  const root = document.documentElement;
+  const header = document.getElementById('app-header');
+  const nav = document.getElementById('app-nav');
+  if (header) root.style.setProperty('--app-header-height', `${Math.round(header.getBoundingClientRect().height)}px`);
+  if (!nav) return;
+  const rect = nav.getBoundingClientRect();
+  // A side rail (desktop) spans the viewport height; the bottom bar does not.
+  const isRail = rect.height > window.innerHeight * 0.4;
+  root.style.setProperty('--app-nav-height', isRail ? '0px' : `${Math.round(rect.height)}px`);
+}
+
+// Held at module scope on purpose: an observer nothing references can be collected, and
+// then the header's growth on a division route would never reach the CSS variable.
+let chromeObserver = null;
+
+function observeChrome() {
+  if (!window.ResizeObserver) return;
+  if (chromeObserver) chromeObserver.disconnect();
+  chromeObserver = new ResizeObserver(() => syncChromeMetrics());
+  for (const id of ['app-header', 'app-nav']) {
+    const node = document.getElementById(id);
+    if (node) chromeObserver.observe(node);
+  }
+}
+
 let resizeTimer = null;
 window.addEventListener('resize', () => {
   clearTimeout(resizeTimer);
-  resizeTimer = setTimeout(() => highlightNav(parseRoute(location.hash)), 150);
+  resizeTimer = setTimeout(() => {
+    highlightNav(parseRoute(location.hash));
+    syncChromeMetrics();
+  }, 150);
 });
 
 function pillLabel(status) {
