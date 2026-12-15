@@ -145,22 +145,41 @@ export async function render(ctx) {
       wrapper.appendChild(el('p', { class: 'muted' }, t(`reports.basis.${report.meta.basis}`)));
     }
     {
-      const columns = report.columns.map((column) => ({ key: column.key, label: t(column.labelKey), align: column.type === 'money' || column.type === 'qty' || column.type === 'number' || column.type === 'percent' ? 'end' : null }));
-      const rows = report.rows;
       const totalsAsRow = Boolean(report.totalsRow) && report.totals && Object.keys(report.totals).length;
+      // A summary report keeps a real table on every screen: header row, one row per party,
+      // totals as the last row, scrolling sideways on a phone. Every other report keeps the
+      // app's phone cards, so the columns on screen match the printed page here only.
+      const grid = totalsAsRow;
+      const screenColumns = report.columns
+        .filter((column) => !(grid && column.key === 'scope'))
+        .map((column) => ({
+          key: column.key,
+          label: t(column.labelKey),
+          align: column.type === 'money' || column.type === 'qty' || column.type === 'number' || column.type === 'percent' ? 'end' : null,
+        }));
+      const columns = grid ? screenColumns : report.columns.map((column) => ({ key: column.key, label: t(column.labelKey), align: column.type === 'money' || column.type === 'qty' || column.type === 'number' || column.type === 'percent' ? 'end' : null }));
+      const rows = report.rows;
       wrapper.appendChild(rows.length
         ? dataTable({
           columns,
           rows,
+          grid,
           footer: totalsAsRow
-            ? report.columns.map((column, index) => ({
+            ? columns.map((column, index) => ({
               key: column.key,
               content: index === 0
                 ? el('strong', {}, t('common.total'))
-                : (column.total ? el('strong', {}, formatCell(report.totals[column.key], column.type)) : ''),
+                : (column.key === 'scope'
+                  ? ''
+                  : (report.totals[column.key] !== undefined ? el('strong', {}, formatCell(report.totals[column.key], 'money')) : '')),
             }))
             : null,
           renderCell: (row, column) => {
+            if (grid && column.key === 'name') {
+              return el('div', { class: 'cell-stack' },
+                el('span', {}, row.name || ''),
+                row.scope ? el('span', { class: 'muted' }, t(`divisions.${row.scope}`)) : null);
+            }
             if (column.key === 'scope' && row.scope) return t(`divisions.${row.scope}`);
             const source = report.columns.find((entry) => entry.key === column.key);
             return formatCell(row[column.key], source ? source.type : 'text', row, source);

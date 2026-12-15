@@ -326,12 +326,15 @@ export function listRow({ title, subtitle, trailing, onClick, tone, badge }) {
   trailing ? el('span', { class: 'list-row__trailing' }, trailing) : null);
 }
 
-export function dataTable({ columns, rows, renderCell, onRowClick, empty, compact, footer }) {
+export function dataTable({ columns, rows, renderCell, onRowClick, empty, compact, footer, grid }) {
   if (!rows || rows.length === 0) return empty || emptyState({ title: t('common.noData'), hint: t('common.noDataHint') });
-  const table = el('table', { class: `table${compact ? ' table--compact' : ''}` });
+  // grid: keep a real table on every screen size (header row, columns, totals row) and let
+  // it scroll sideways inside its card, instead of the phone card layout other tables use.
+  const table = el('table', { class: `table${compact ? ' table--compact' : ''}${grid ? ' table--grid' : ''}` });
+  const shown = columns;
   const head = el('thead');
   const headRow = el('tr');
-  for (const column of columns) {
+  for (const column of shown) {
     headRow.appendChild(el('th', { class: column.align ? `align-${column.align}` : null, scope: 'col' }, column.label));
   }
   head.appendChild(headRow);
@@ -339,7 +342,7 @@ export function dataTable({ columns, rows, renderCell, onRowClick, empty, compac
   const body = el('tbody');
   for (const row of rows) {
     const tr = el('tr', { onClick: onRowClick ? () => onRowClick(row) : null, class: onRowClick ? 'table__row--clickable' : null });
-    for (const column of columns) {
+    for (const column of shown) {
       const content = renderCell ? renderCell(row, column) : row[column.key];
       tr.appendChild(el('td', { class: column.align ? `align-${column.align}` : null, 'data-label': column.label }, content === null || content === undefined ? '' : content));
     }
@@ -351,7 +354,7 @@ export function dataTable({ columns, rows, renderCell, onRowClick, empty, compac
   if (footer && footer.length) {
     const foot = el('tfoot');
     const tr = el('tr', { class: 'table__total' });
-    for (const column of columns) {
+    for (const column of shown) {
       const value = footer.find((cell) => cell.key === column.key);
       tr.appendChild(el('td', { class: column.align ? `align-${column.align}` : null, 'data-label': column.label },
         value ? value.content : ''));
@@ -359,7 +362,7 @@ export function dataTable({ columns, rows, renderCell, onRowClick, empty, compac
     foot.appendChild(tr);
     table.appendChild(foot);
   }
-  return el('div', { class: 'table-wrap' }, table);
+  return el('div', { class: `table-wrap${grid ? ' table-wrap--grid' : ''}` }, table);
 }
 
 export function emptyState({ title, hint, actionLabel, onAction, icon }) {
