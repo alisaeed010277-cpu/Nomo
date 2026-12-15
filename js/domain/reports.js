@@ -191,7 +191,9 @@ export function agingReport({ parties, documents, payments, openingBalances, rol
  * Opening balance is the balance brought forward at the period start (the opening row
  * plus every movement before `from`), never the current balance, so for every row
  *   opening + net sales - net collections = ending balance
- * holds for any range. Net collections carry the money paid at invoice time, the
+ * holds for any range, and the supplier row carries the same opening column so that
+ *   opening + net purchases - paid = ending balance
+ * holds there too. Net collections carry the money paid at invoice time, the
  * discount given on a collection, and the money handed back on a return, because all
  * three move the balance without being a collection record of their own. Cheques follow
  * the same setting as the balance itself: a bounced or cancelled cheque never counts.
@@ -208,6 +210,9 @@ export function partySummaryReport({ parties, documents, payments, openingBalanc
     ? [
       { key: 'name', labelKey: 'reports.columns.party', type: 'text', printWidth: 2 },
       { key: 'scope', labelKey: 'reports.columns.scope', type: 'text', printWidth: 1.1 },
+      // The supplier row carries its opening balance first, exactly like the customer row,
+      // so a supplier with an old balance ties on screen: opening + net - paid = ending.
+      { key: 'opening', labelKey: 'reports.columns.summaryOpening', printLabelKey: 'reports.columns.summaryOpeningShort', type: 'money', total: true, printWidth: 1.35 },
       { key: 'purchases', labelKey: 'reports.columns.summaryPurchases', printLabelKey: 'reports.columns.summaryPurchasesShort', type: 'money', total: true, printWidth: 1.35 },
       { key: 'returns', labelKey: 'reports.columns.summaryPurchaseReturns', printLabelKey: 'reports.columns.summaryReturnsShort', type: 'money', total: true, printWidth: 1.35 },
       { key: 'net', labelKey: 'reports.columns.summaryNet', printLabelKey: 'reports.columns.summaryNetShort', type: 'money', total: true, printWidth: 1.35 },
@@ -297,7 +302,7 @@ export function partySummaryReport({ parties, documents, payments, openingBalanc
     const ending = opening + net - settled;
     if (!opening && !entry.sales && !entry.returns && !settled && !ending) continue;
     rows.push(supplier
-      ? { partyId: party.id, name: party.name, scope: party.division, purchases: entry.sales,
+      ? { partyId: party.id, name: party.name, scope: party.division, opening, purchases: entry.sales,
         returns: entry.returns, net, paid: settled, ending }
       : { partyId: party.id, name: party.name, scope: party.division, opening, sales: entry.sales,
         returns: entry.returns, net, collections: settled, ending });

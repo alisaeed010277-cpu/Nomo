@@ -91,7 +91,45 @@ test('supplier summary: purchases, returns, net and paid', () => {
   assert.equal(row.net, 65000);
   assert.equal(row.paid, 30000, 'paid at invoice plus the supplier payment');
   assert.equal(row.ending, 35000);
-  assert.equal(row.net - row.paid, row.ending, 'with no opening balance the supplier row adds up');
+  assert.equal(row.opening, 0, 'no stored opening row for this supplier');
+  assert.equal(row.opening + row.net - row.paid, row.ending, 'the supplier row adds up');
+  assert.equal(report.columns.findIndex((column) => column.key === 'opening'), 2, 'opening is the first money column');
+});
+
+test('supplier summary: a stored opening balance is brought forward and the row still ties', () => {
+  const supplierOpenings = [
+    { partyId: 's', role: 'supplier', amount: 44628 },
+    { partyId: 's2', role: 'supplier', amount: 321425 },
+  ];
+  const withSecond = parties.concat([{ id: 's2', division: 'chicks', name: 'مورد تاني', isSupplier: true }]);
+  const report = partySummaryReport({ parties: withSecond, documents, payments, openingBalances: supplierOpenings, range, division: 'consolidated', role: 'supplier', options: {} });
+  const first = report.rows.find((entry) => entry.partyId === 's');
+  assert.equal(first.opening, 44628, 'the stored opening row is the opening');
+  assert.equal(first.ending, 44628 + 65000 - 30000);
+  assert.equal(first.opening + first.net - first.paid, first.ending, 'the row ties with an opening balance');
+  const idle = report.rows.find((entry) => entry.partyId === 's2');
+  assert.ok(idle, 'a supplier with only an opening balance is still a row');
+  assert.equal(idle.opening, 321425);
+  assert.equal(idle.net, 0);
+  assert.equal(idle.paid, 0);
+  assert.equal(idle.opening + idle.net - idle.paid, idle.ending, 'the idle row ties too');
+  assert.equal(report.totals.opening, 44628 + 321425, 'totals carry the openings');
+  assert.equal(report.totals.opening + report.totals.net - report.totals.paid, report.totals.ending, 'the totals row ties');
+});
+
+test('supplier summary: every division ties, opening plus net minus paid', () => {
+  const supplierOpenings = [{ partyId: 's', role: 'supplier', amount: 44628 }];
+  for (const division of ['feed', 'chicks', 'meds', 'consolidated']) {
+    const report = partySummaryReport({ parties, documents, payments, openingBalances: supplierOpenings, range, division, role: 'supplier', options: {} });
+    for (const row of report.rows) {
+      assert.equal(row.opening + row.net - row.paid, row.ending, `${division}: ${row.name}`);
+    }
+    assert.equal(report.totals.opening + report.totals.net - report.totals.paid, report.totals.ending, `${division}: totals`);
+    for (const column of report.columns.filter((entry) => entry.total)) {
+      const sum = report.rows.reduce((total, row) => total + Math.trunc(row[column.key] || 0), 0);
+      assert.equal(report.totals[column.key], sum, `${division}: totals.${column.key}`);
+    }
+  }
 });
 
 test('the totals row is the sum of the rows, for every column', () => {
