@@ -25,7 +25,7 @@
  * Every response carries serverTime so a device can measure its clock offset.
  */
 
-const WORKER_VERSION = '3.2.6';
+const WORKER_VERSION = '3.2.7';
 
 // ===== RULES-DATA BEGIN =====
 export const SYNC_LIMITS = {
@@ -594,12 +594,14 @@ function requireTokenSecret(env) {
 }
 
 async function issueToken(env, { userId, deviceId, workspaceId }) {
-  const expiresAt = new Date(Date.now() + SYNC_LIMITS.tokenTtlSeconds * 1000).toISOString();
+  const issuedAt = Date.now();
+  const expiresAt = new Date(issuedAt + SYNC_LIMITS.tokenTtlSeconds * 1000).toISOString();
   const payload = base64UrlEncode(JSON.stringify({
     u: userId,
     d: deviceId,
     w: workspaceId,
     exp: Math.floor(Date.parse(expiresAt) / 1000),
+    iat: issuedAt,
   }));
   const signature = await hmacSign(requireTokenSecret(env), payload);
   return { token: `${payload}.${signature}`, expiresAt };
@@ -658,6 +660,10 @@ async function loadActor(env, request) {
     },
     device: { id: device.id, code: device.code, label: device.label },
     workspaceId: user.workspace_id,
+    sessionExpiresAt: claims.exp,
+    // Older clients can keep their existing tokens. For an old token (no signed iat),
+    // exp minus the original TTL gives a conservative lower bound on authentication.
+    authenticatedAt: Number.isFinite(claims.iat) ? claims.iat : (claims.exp - SYNC_LIMITS.tokenTtlSeconds) * 1000,
   };
   return actor;
 }
@@ -1592,6 +1598,130 @@ async function readJson(request) {
   }
 }
 
+/* --------------------------------------------------------- device pairing */
+
+const PAIR_SECONDS = 300;
+const PAIR_SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS device_pairs (
+    workspace_id TEXT PRIMARY KEY, digest TEXT NOT NULL UNIQUE, user_id TEXT NOT NULL,
+    issuer_device_id TEXT NOT NULL, user_version TEXT NOT NULL, expires_at INTEGER NOT NULL, device_id TEXT
+  )`,
+  `CREATE TABLE IF NOT EXISTS device_pair_limits (
+    key TEXT PRIMARY KEY, window INTEGER NOT NULL, attempts INTEGER NOT NULL
+  )`,
+];
+const pairSchemaReady = new WeakMap();
+
+function ensurePairSchema(env) {
+  const db = env.DB;
+  if (!pairSchemaReady.has(db)) {
+    const ready = db.batch(PAIR_SCHEMA.map((sql) => db.prepare(sql))).catch((error) => {
+      pairSchemaReady.delete(db);
+      throw error;
+    });
+    pairSchemaReady.set(db, ready);
+  }
+  return pairSchemaReady.get(db);
+}
+
+function newPairCode() {
+  // Rejection sampling avoids bias even when the code begins with zero.
+  const bytes = new Uint8Array(5);
+  let value;
+  do {
+    crypto.getRandomValues(bytes);
+    value = bytes.reduce((n, byte) => n * 256 + byte, 0);
+  } while (value >= 109 * 10000000000);
+  return String(value % 10000000000).padStart(10, '0');
+}
+
+function pairDigest(env, value) {
+  return hmacSign(requireTokenSecret(env), `nomo-pair-v1:${value}`);
+}
+
+// Do not offer pairing from accounts or devices that can no longer authenticate.
+const PAIR_AUTH = `d.workspace_id = u.workspace_id AND d.user_id = u.id
+  AND d.revoked_at IS NULL AND u.role = 'owner' AND u.active = 1
+  AND CASE WHEN json_valid(u.permissions) THEN COALESCE(json_extract(u.permissions, '$.mustChangePin'), 0) = 0 ELSE 0 END`;
+
+async function handlePairIssue(env, actor, cors) {
+  requireOwner(actor);
+  if (actor.user.permissions.mustChangePin) throw new ApiError(403, 'pair-pin-change-required');
+  await ensurePairSchema(env);
+  const code = newPairCode();
+  const digest = await pairDigest(env, `code:${code}`);
+  const now = Math.floor(Date.now() / 1000);
+  const expiresAt = Math.min(actor.sessionExpiresAt, now + PAIR_SECONDS);
+  const result = await dbRun(env, `INSERT INTO device_pairs (workspace_id, digest, user_id, issuer_device_id, user_version, expires_at, device_id)
+    SELECT u.workspace_id, ?, u.id, d.id, u.updated_at, ?, NULL FROM users u JOIN devices d ON d.id = ?
+    WHERE u.id = ? AND u.workspace_id = ? AND ${PAIR_AUTH}
+      AND u.updated_at <= ? AND unixepoch() < ?
+    ON CONFLICT(workspace_id) DO UPDATE SET digest = excluded.digest, user_id = excluded.user_id,
+      issuer_device_id = excluded.issuer_device_id, user_version = excluded.user_version, expires_at = excluded.expires_at, device_id = NULL`,
+  digest, expiresAt, actor.device.id, actor.user.id, actor.workspaceId, new Date(actor.authenticatedAt).toISOString(), expiresAt);
+  if (!result.meta?.changes) throw new ApiError(403, 'pair-sign-in-required');
+  return jsonResponse({ code, expiresAt: new Date(expiresAt * 1000).toISOString(), expiresInSeconds: expiresAt - now }, 201, cors);
+}
+
+async function reservePairAttempt(env, key, window, limit) {
+  return dbFirst(env, `INSERT INTO device_pair_limits (key, window, attempts) VALUES (?, ?, 1)
+    ON CONFLICT(key) DO UPDATE SET window = excluded.window,
+      attempts = CASE WHEN device_pair_limits.window < excluded.window THEN 1 ELSE attempts + 1 END
+    WHERE device_pair_limits.window < excluded.window OR (device_pair_limits.window = excluded.window AND attempts < ?)
+    RETURNING attempts`, key, window, limit);
+}
+
+async function handlePairRedeem(env, request, cors) {
+  const body = await readJson(request);
+  if (typeof body.code !== 'string' || !/^[0-9]{10}$/.test(body.code)) throw new ApiError(400, 'pair-format');
+  await ensurePairSchema(env);
+  const now = Math.floor(Date.now() / 1000);
+  const window = Math.floor(now / PAIR_SECONDS);
+  const retryAfterSeconds = PAIR_SECONDS - (now % PAIR_SECONDS);
+  const ip = request.headers.get('CF-Connecting-IP') || 'local';
+  // Fixed-size global window bounds distributed guessing. Check it before creating any
+  // per-IP rows, so arbitrary senders cannot grow this table without bound in a window.
+  if (!(await reservePairAttempt(env, 'global', window, 120))) {
+    throw new ApiError(429, 'pair-throttled', { retryAfterSeconds });
+  }
+  const ipKey = await pairDigest(env, `ip:${ip}`);
+  if (!(await reservePairAttempt(env, ipKey, window, 8))) {
+    throw new ApiError(429, 'pair-throttled', { retryAfterSeconds });
+  }
+  await dbRun(env, 'DELETE FROM device_pair_limits WHERE window < ?', window - 1);
+  const digest = await pairDigest(env, `code:${body.code}`);
+  const eligible = `FROM device_pairs p JOIN users u ON u.id = p.user_id AND u.workspace_id = p.workspace_id
+    JOIN devices d ON d.id = p.issuer_device_id
+    WHERE p.digest = ? AND p.device_id IS NULL AND p.expires_at > unixepoch()
+      AND p.user_version = u.updated_at AND ${PAIR_AUTH}`;
+  const pair = await dbFirst(env, `SELECT u.id, u.workspace_id, u.username, u.display_name, u.role ${eligible}`, digest);
+  if (!pair) throw new ApiError(401, 'pair-invalid');
+  await ensureSchema(env);
+  const deviceId = randomId('device');
+  const issued = await issueToken(env, { userId: pair.id, deviceId, workspaceId: pair.workspace_id });
+  const label = 'جهاز مرتبط';
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const code = await nextDeviceCode(env, pair.workspace_id);
+    const stamp = nowIso();
+    const [inserted] = await env.DB.batch([
+      env.DB.prepare(`INSERT OR IGNORE INTO devices (id, workspace_id, user_id, code, label, created_at, last_seen_at, revoked_at)
+        SELECT ?, u.workspace_id, u.id, ?, ?, ?, ?, NULL ${eligible}`).bind(deviceId, code, label, stamp, stamp, digest),
+      env.DB.prepare(`UPDATE device_pairs SET device_id = ? WHERE digest = ? AND device_id IS NULL
+        AND EXISTS (SELECT 1 FROM devices WHERE id = ? AND workspace_id = device_pairs.workspace_id AND user_id = device_pairs.user_id)`).bind(deviceId, digest, deviceId),
+      env.DB.prepare(`INSERT INTO audit (id, workspace_id, actor_user_id, actor_name, action, target_type, target_id, details, created_at)
+        SELECT ?, p.workspace_id, p.user_id, ?, 'device.pair', 'device', ?, '{}', ?
+        FROM device_pairs p WHERE p.digest = ? AND p.device_id = ?`).bind(randomId('audit'), pair.display_name, deviceId, stamp, digest, deviceId),
+    ]);
+    if (inserted.meta?.changes) {
+      return jsonResponse({ ok: true, workspaceId: pair.workspace_id,
+        user: { id: pair.id, username: pair.username, displayName: pair.display_name, role: pair.role },
+        device: { id: deviceId, code, label }, ...issued }, 200, cors);
+    }
+    if (!(await dbFirst(env, `SELECT 1 AS usable ${eligible}`, digest))) throw new ApiError(401, 'pair-invalid');
+  }
+  throw new ApiError(409, 'pair-unavailable');
+}
+
 /* ----------------------------------------------------------------- router */
 
 export default {
@@ -1627,6 +1757,12 @@ export default {
       if (url.pathname === '/auth/change-pin' && request.method === 'POST') {
         const actor = await loadActor(env, request);
         return await handleChangePin(env, request, actor, cors);
+      }
+      if (url.pathname === '/auth/pair/issue' && request.method === 'POST') {
+        return await handlePairIssue(env, await loadActor(env, request), cors);
+      }
+      if (url.pathname === '/auth/pair/redeem' && request.method === 'POST') {
+        return await handlePairRedeem(env, request, cors);
       }
       if (url.pathname === '/me' && request.method === 'GET') {
         const actor = await loadActor(env, request);
