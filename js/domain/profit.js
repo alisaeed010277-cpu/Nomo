@@ -38,7 +38,12 @@ export function computeDivisionRevenue({ division, documents, docCosts, expenses
     const totals = computeDocumentTotals(document);
     const cost = docCosts && docCosts.get(document.id) ? docCosts.get(document.id).totalCost : 0;
     if (document.type === 'sale') {
-      sales += totals.total;
+      // `sales` is the GROSS line value, before any discount: the income statement prints
+      // sales, then discounts as a negative line, then net sales, and the three have to
+      // add up. Totals.total is already net of the invoice discount, so adding it here and
+      // subtracting discounts below took the discount off twice — the dashboard showed
+      // 2,230.98 of net sales where the month's own report totalled 2,370.49 net.
+      sales += totals.subtotal + totals.lineDiscountTotal;
       discounts += totals.discountTotal;
       cogs += cost;
     } else if (document.type === 'saleReturn') {

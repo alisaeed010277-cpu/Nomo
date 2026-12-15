@@ -348,6 +348,8 @@ export const messages = {
     byType: {
       compensation: { empty: 'لا توجد تعويضات', plural: 'التعويضات' },
       purchaseCredit: { empty: 'لا توجد إشعارات خصم من مورد', plural: 'إشعارات خصم من مورد' },
+      saleReturn: { empty: 'لا توجد مرتجعات مبيعات', plural: 'مرتجعات المبيعات' },
+      purchaseReturn: { empty: 'لا توجد مرتجعات مشتريات', plural: 'مرتجعات المشتريات' },
     },
     list: {
       sales: { title: 'فواتير المبيعات', empty: 'لا توجد فواتير مبيعات', plural: 'الفواتير' },

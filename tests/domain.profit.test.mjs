@@ -99,9 +99,26 @@ test('an invoice discount in EGP reduces net sales and the division profit', () 
   const totals = computeDocumentTotals(discounted.find((row) => row.id === 's4'));
   assert.equal(totals.total, 150000);
   assert.equal(totals.invoiceDiscountAmount, 50000);
-  assert.equal(result.divisions.chicks.sales, 350000);
+  // sales is gross: the two sales are 200,000 each before the 50,000 discount
+  assert.equal(result.divisions.chicks.sales, 400000);
   assert.equal(result.divisions.chicks.discounts, 50000);
-  assert.equal(result.divisions.chicks.netSales, 300000);
+  assert.equal(result.divisions.chicks.netSales, 350000);
+});
+
+test('the income statement adds up: sales - discounts - returns = net sales', () => {
+  const discounted = [
+    ...documents,
+    doc('s4', 'sale', 'chicks', 'i1', '2026-01-09', 100000, 2000, 'كتكوت', { invoiceDiscount: { type: 'amount', value: 50000 } }),
+    doc('r1', 'saleReturn', 'chicks', 'i1', '2026-01-10', 10000, 2000, 'كتكوت'),
+  ];
+  const stock = replayStock({ documents: discounted, items });
+  const result = computeProfit({ documents: discounted, docCosts: stock.docCosts, expenses, range });
+  const chicks = result.divisions.chicks;
+  assert.equal(chicks.sales - chicks.discounts - chicks.saleReturns - chicks.compensations, chicks.netSales);
+  assert.equal(chicks.sales, 400000, 'gross, before the discount');
+  assert.equal(chicks.discounts, 50000);
+  assert.equal(chicks.saleReturns, 20000);
+  assert.equal(chicks.netSales, 330000, 'net of the discount and the return, once each');
 });
 
 test('a sale return reduces net sales and gives the cost back', () => {
