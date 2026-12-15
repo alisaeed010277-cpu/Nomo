@@ -373,30 +373,61 @@ export function sectionTitle(text, actionNode) {
 
 export function segmented({ options, value, onChange }) {
   const wrapper = el('div', { class: 'segmented', role: 'tablist' });
+  // The strip owns its own selection state. A caller that re-renders only part of the
+  // screen (the shared list screens rebuild the header and the rows on a type change)
+  // would otherwise leave the highlight on the type you just left, so the screen showed
+  // purchase returns under a selected «مرتجع مبيعات». Painting here keeps every caller
+  // honest, and a caller that rebuilds the whole strip just replaces these nodes.
+  const buttons = [];
+  const paint = (current) => {
+    for (const entry of buttons) {
+      const active = entry.option.value === current;
+      entry.node.setAttribute('aria-selected', active ? 'true' : 'false');
+      entry.node.className = `segmented__item${active ? ' segmented__item--active' : ''}`;
+    }
+  };
   for (const option of options) {
-    const active = option.value === value;
-    wrapper.appendChild(el('button', {
+    const node = el('button', {
       type: 'button',
       role: 'tab',
-      'aria-selected': active ? 'true' : 'false',
-      class: `segmented__item${active ? ' segmented__item--active' : ''}`,
-      onClick: () => onChange(option.value),
-    }, option.label));
+      'aria-selected': option.value === value ? 'true' : 'false',
+      class: `segmented__item${option.value === value ? ' segmented__item--active' : ''}`,
+      onClick: () => {
+        paint(option.value);
+        onChange(option.value);
+      },
+    }, option.label);
+    buttons.push({ node, option });
+    wrapper.appendChild(node);
   }
   return wrapper;
 }
 
 export function tabs({ items, active, onChange }) {
   const wrapper = el('div', { class: 'tabs', role: 'tablist' });
+  // Same reason as segmented(): the strip repaints itself so the active tab can never be
+  // left behind by a caller that only rebuilds the panel below it.
+  const buttons = [];
+  const paint = (current) => {
+    for (const entry of buttons) {
+      const isActive = entry.item.value === current;
+      entry.node.setAttribute('aria-selected', isActive ? 'true' : 'false');
+      entry.node.className = `tabs__item${isActive ? ' tabs__item--active' : ''}`;
+    }
+  };
   for (const item of items) {
-    const isActive = item.value === active;
-    wrapper.appendChild(el('button', {
+    const node = el('button', {
       type: 'button',
       role: 'tab',
-      'aria-selected': isActive ? 'true' : 'false',
-      class: `tabs__item${isActive ? ' tabs__item--active' : ''}`,
-      onClick: () => onChange(item.value),
-    }, item.label, item.count === undefined ? null : el('span', { class: 'tabs__count' }, String(item.count))));
+      'aria-selected': item.value === active ? 'true' : 'false',
+      class: `tabs__item${item.value === active ? ' tabs__item--active' : ''}`,
+      onClick: () => {
+        paint(item.value);
+        onChange(item.value);
+      },
+    }, item.label, item.count === undefined ? null : el('span', { class: 'tabs__count' }, String(item.count)));
+    buttons.push({ node, item });
+    wrapper.appendChild(node);
   }
   return wrapper;
 }
