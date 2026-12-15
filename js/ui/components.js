@@ -410,6 +410,9 @@ function splitTable({ columns, rows, renderCell, footer }) {
 
   const fixedTable = buildTable([pinned]);
   const laneTable = buildTable(values);
+  // Two whole value columns fill the lane exactly, so a column is never left half cut at
+  // either end of the scroll: the lane shows exactly two at a time.
+  laneTable.style.setProperty('--grid-cols', String(values.length));
   const pinnedBox = el('div', { class: 'grid-split__pinned' }, fixedTable);
   const lane = el('div', { class: 'grid-split__lane' }, laneTable);
   const root = el('div', { class: 'grid-split' }, pinnedBox, lane);

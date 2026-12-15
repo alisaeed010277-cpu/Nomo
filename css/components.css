@@ -323,23 +323,16 @@
 }
 
 .grid-split__lane table {
-  width: max-content;
+  width: calc(var(--grid-cols, 2) * 50%);
   table-layout: fixed;
-}
-
-/* one fixed column width for every value column, so two whole columns always fit beside
-   the party column on the narrowest phone */
-.grid-split__lane th,
-.grid-split__lane td {
-  width: 86px;
 }
 
 /* Narrow enough that two whole columns fit beside the party column on a 360 phone,
    small enough that the widest money figure still fits inside its column. */
 .grid-split__lane th,
 .grid-split__lane td {
-  padding: 8px 4px;
-  font-size: 11px;
+  padding: 8px 5px;
+  font-size: 12px;
 }
 
 .grid-split__lane th {
