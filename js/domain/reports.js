@@ -3,7 +3,7 @@
 
 import { DIVISION_IDS, DOCUMENT_TYPE_ROLE, divisionSuffix, itemDisplayName } from '../config/divisions.js';
 import { computeDocumentTotals, computeAging, buildStatement, computePartyBalances } from './ledger.js';
-import { inRange, computeProfit } from './profit.js';
+import { inRange, computeProfit, incomeStatement } from './profit.js';
 import { divRoundHalfUp } from './money.js';
 import { costPerBaseUnit, expiryReport as buildExpiryReport } from './stock.js';
 import { todayFigures } from './treasury.js';
@@ -403,25 +403,46 @@ export function chequesReport({ payments, parties, division, direction, status }
   return { id: 'cheques', columns, rows, totals };
 }
 
+/**
+ * «المبيعات آخر ١٢ شهراً» — NET sales per month, by the same definition as the dashboard
+ * card: gross, less discounts, less sale returns and compensations. It used to plot the
+ * sum of totals.total, so December read 2,370.49 under a card reading 2,300.49. Asking
+ * computeProfit for each month keeps the last point and the card on one definition.
+ */
+export function monthlyNetSales({ documents, expenses, docCosts, division, months = 12, asOf }) {
+  const points = [];
+  // The caller passes the device's local day; the fallback only keeps the function total.
+  const now = new Date(`${asOf || new Date().toISOString().slice(0, 10)}T00:00:00Z`);
+  for (let index = months - 1; index >= 0; index -= 1) {
+    const date = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - index, 1));
+    const key = date.toISOString().slice(0, 7);
+    const lastDay = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 0)).getUTCDate();
+    const range = { from: `${key}-01`, to: `${key}-${String(lastDay).padStart(2, '0')}` };
+    const profit = computeProfit({ documents, docCosts, expenses, range });
+    const value = division === 'consolidated' ? profit.netSalesTotal : profit.divisions[division].netSales;
+    points.push({ key, value });
+  }
+  return points;
+}
+
 /** Income statement: one division, or the three side by side plus shared and company net. */
 export function incomeStatementReport({ documents, docCosts, expenses, range, division }) {
   const profit = computeProfit({ documents, docCosts, expenses, range });
   if (division && division !== 'consolidated') {
-    const figures = profit.divisions[division];
+    // One list, built by incomeStatement() and rendered here. A second hand-built list
+    // drifted: it had no «تعويضات» row, so the printed lines added to 2,350.49 under a
+    // صافي المبيعات of 2,300.49. The rows below are that function's rows, nothing else.
+    const statement = incomeStatement({ division, documents, docCosts, expenses, range });
     const columns = [
       { key: 'label', labelKey: 'reports.columns.line', type: 'text' },
       { key: 'amount', labelKey: 'reports.columns.amount', type: 'money', total: false },
     ];
-    const rows = [
-      { key: 'sales', label: 'reports.lines.sales', amount: figures.sales },
-      { key: 'discounts', label: 'reports.lines.discounts', amount: -figures.discounts },
-      { key: 'saleReturns', label: 'reports.lines.saleReturns', amount: -figures.saleReturns },
-      { key: 'netSales', label: 'reports.lines.netSales', amount: figures.netSales, strong: true },
-      { key: 'cogs', label: 'reports.lines.cogs', amount: -figures.cogs },
-      { key: 'grossProfit', label: 'reports.lines.grossProfit', amount: figures.grossProfit, strong: true },
-      { key: 'directExpenses', label: 'reports.lines.directExpenses', amount: -figures.directExpenses },
-      { key: 'divisionProfit', label: 'reports.lines.divisionProfit', amount: figures.divisionProfit, strong: true },
-    ];
+    const rows = statement.rows.map((row) => ({
+      key: row.key,
+      label: `reports.lines.${row.key}`,
+      amount: row.amount,
+      strong: Boolean(row.total),
+    }));
     return { id: 'income-statement', columns, rows, totals: {}, meta: { basis: 'accrual' } };
   }
   const columns = [

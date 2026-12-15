@@ -5,6 +5,7 @@
 import { DIVISION_IDS, DIVISIONS } from '../../config/divisions.js';
 import { computeProfit } from '../../domain/profit.js';
 import { computeOverdueList, computeSupplierDues, computeDocumentTotals } from '../../domain/ledger.js';
+import { monthlyNetSales } from '../../domain/reports.js';
 import { expiryReport, costPerBaseUnit } from '../../domain/stock.js';
 import { chequeAlerts } from '../../domain/cheques.js';
 import { accountTotals, todayFigures } from '../../domain/treasury.js';
@@ -37,24 +38,6 @@ function deltaLabel(current, previous) {
   const change = Math.round(((current - previous) / Math.abs(previous)) * 100);
   const sign = change < 0 ? '\u2212' : '+';
   return { text: `\u2066${sign}${digits(Math.abs(change))}%\u2069`, dir: change < 0 ? 'down' : 'up' };
-}
-
-function monthPoints(documents, division) {
-  const points = [];
-  const now = new Date(`${today()}T00:00:00Z`);
-  for (let index = 11; index >= 0; index -= 1) {
-    const date = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - index, 1));
-    const key = date.toISOString().slice(0, 7);
-    let total = 0;
-    for (const document of documents) {
-      if (document.type !== 'sale') continue;
-      if (division !== 'consolidated' && document.division !== division) continue;
-      if (String(document.date).slice(0, 7) !== key) continue;
-      total += computeDocumentTotals(document).total;
-    }
-    points.push({ label: monthLabel(key).split(' ')[0], value: total });
-  }
-  return points;
 }
 
 export async function render(ctx) {
@@ -153,7 +136,7 @@ export async function render(ctx) {
     }
     body.appendChild(alertsCard(division, dataset, derived, settings, chequeOptions, asOf));
     if (division !== 'consolidated') body.appendChild(debtorsCard(division, dataset, chequeOptions, asOf));
-    body.appendChild(salesChartCard(dataset, division));
+    body.appendChild(salesChartCard(dataset, division, derived.stock.docCosts));
   }
 
   renderPeriod();
@@ -434,8 +417,9 @@ function debtorsCard(division, dataset, chequeOptions, asOf) {
   });
 }
 
-function salesChartCard(dataset, division) {
-  const points = monthPoints(dataset.documents, division);
+function salesChartCard(dataset, division, docCosts) {
+  const points = monthlyNetSales({ documents: dataset.documents, expenses: dataset.expenses, docCosts, division, asOf: today() })
+    .map((point) => ({ label: monthLabel(point.key).split(' ')[0], value: point.value }));
   return card({
     title: t('dashboard.salesChart'),
     children: lineChart({ points, formatValue: (value) => money(value) }),

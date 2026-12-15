@@ -1255,6 +1255,7 @@ mergeMessages(messages, {
       sales: 'المبيعات',
       discounts: 'الخصومات',
       saleReturns: 'مرتجعات المبيعات',
+      compensations: 'التعويضات',
       netSales: 'صافي المبيعات',
       cogs: 'تكلفة المبيعات',
       grossProfit: 'الربح الإجمالي',
