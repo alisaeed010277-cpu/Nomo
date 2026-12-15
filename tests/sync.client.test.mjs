@@ -533,3 +533,42 @@ test('demo mode never syncs', async () => {
   assert.equal(result.skipped, 'demo');
   assert.equal(await pendingCount(device.db), 2, 'the party and its audit row are still queued locally');
 });
+
+test('a queue of large bodies is cut by bytes, so no push ever exceeds the server limit', async () => {
+  const device = await makeDevice('bigbatch');
+  await device.login();
+  await device.store.setMeta('hasSyncedBefore', true);
+  const note = 'x'.repeat(5000);
+  const made = [];
+  for (let index = 0; index < 120; index += 1) made.push(await makeParty(device.store, `طرف كبير ${index}`, { notes: note }));
+  assert.ok(made.length === 120);
+
+  const result = await device.engine.pushAll(device.session);
+  assert.ok(result.sent >= 120, JSON.stringify(result));
+  assert.equal(await pendingCount(device.db), 0, 'the whole queue drained');
+
+  const pulled = await call(server.base, '/sync/pull', { method: 'POST', body: { since: 0, limit: 500 }, token: device.session.token });
+  assert.equal(pulled.status, 200);
+  const landed = pulled.body.changes.filter((change) => change.store === 'parties' && made.some((party) => party.id === change.id));
+  assert.equal(landed.length, 120, 'every large party reached the server');
+});
+
+test('one record larger than the server limit is rejected on its own, and the queue moves', async () => {
+  const device = await makeDevice('huge');
+  await device.login();
+  await device.store.setMeta('hasSyncedBefore', true);
+  const huge = await makeParty(device.store, 'طرف ضخم', { notes: 'y'.repeat(1100000) });
+  const small = await makeParty(device.store, 'طرف صغير');
+
+  const result = await device.engine.pushAll(device.session);
+  assert.ok(result.sent >= 1, 'the small record went through');
+  const rejected = await listRejected(device.db);
+  assert.equal(rejected.length, 1, JSON.stringify(rejected.map((row) => row.reason)));
+  assert.equal(rejected[0].recordId, huge.id);
+  assert.equal(rejected[0].reason, 'payload-too-large');
+  assert.equal(await pendingCount(device.db), 0, 'nothing is left stuck behind the oversized record');
+
+  const pulled = await call(server.base, '/sync/pull', { method: 'POST', body: { since: 0, limit: 500 }, token: device.session.token });
+  assert.ok(pulled.body.changes.some((change) => change.id === small.id), 'the small record is on the server');
+  assert.ok(!pulled.body.changes.some((change) => change.id === huge.id), 'the oversized record never landed');
+});

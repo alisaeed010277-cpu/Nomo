@@ -172,7 +172,9 @@ async function restoreVersion({ ctx, store, conflict, which }) {
   };
   await store.db.tx([storeName, 'outbox', 'auditLog'], 'readwrite', async (tx) => {
     await tx.put(storeName, record);
-    await tx.put('outbox', store.outboxRow(storeName, record, 'put'));
+    // `restore` tells the Worker this is a deliberate resurrection: a plain edit cannot bring a
+    // deleted record back, only this path can.
+    await tx.put('outbox', { ...store.outboxRow(storeName, record, 'put'), restore: true });
     await store.auditInside(tx, {
       action: 'update',
       entity: storeName,

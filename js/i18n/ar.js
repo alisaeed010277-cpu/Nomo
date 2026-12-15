@@ -961,6 +961,8 @@ export const messages = {
       'invalid-field': 'قيمة حقل غير مقبولة',
       'missing-field': 'حقل مطلوب ناقص',
       'duplicate-document-number': 'رقم الفاتورة مستخدم بالفعل على جهاز آخر',
+      'delete-without-base': 'حذف سجل لم يسحبه هذا الجهاز من الخادم — أعد السحب ثم احذفه',
+      'payload-too-large': 'حجم السجل أكبر من حد الخادم — قسّمه أو ألغِ تعديله',
       'immutable-field': 'محاولة تغيير حقل لا يتغيّر (القسم أو النوع أو الرقم)',
       'id-mismatch': 'معرّف السجل غير مطابق',
       'invalid-body': 'بيانات السجل غير صالحة',

@@ -22,6 +22,10 @@ export const SYNC_TIMINGS = {
   pullIntervalMs: 120000,
   pullLimit: 500,
   pushBatchLimit: 200,
+  // The Worker refuses a push body over 1 MB. A batch is cut by bytes as well as by count so
+  // that a queue of large bodies never builds a request the server will not take; the margin
+  // leaves room for the envelope and the batch id.
+  pushMaxBytes: 600000,
   requestTimeoutMs: api.SYNC_TIMEOUT_MS,
   backoffStartMs: 5000,
   backoffMaxMs: 300000,
@@ -73,6 +77,47 @@ function cleanBody(store, body) {
 
 function recordKey(store, id) {
   return `${store}\u0000${id}`;
+}
+
+/** One queued row as the change the server takes; `restore` marks a deliberate resurrection. */
+function changeFor(row, baseSeqs) {
+  return {
+    store: row.store,
+    id: row.recordId,
+    baseSeq: baseSeqs.get(recordKey(row.store, row.recordId)) || 0,
+    deleted: Boolean(row.body && row.body.deletedAt),
+    body: cleanBody(row.store, row.body),
+    ...(row.restore === true ? { restore: true } : {}),
+  };
+}
+
+function estimateChangeBytes(row) {
+  const body = cleanBody(row.store, row.body);
+  return JSON.stringify({ store: row.store, id: row.recordId, baseSeq: 0, deleted: false, body }).length + 64;
+}
+
+/**
+ * A prefix of the queue that fits the count cap AND the byte cap. At least one row is always
+ * taken, so a single oversized record is sent alone and comes back as its own rejection
+ * instead of blocking the queue forever.
+ */
+function takeBatch(rows, maxCount, maxBytes) {
+  const picked = [];
+  let bytes = 0;
+  for (const row of rows) {
+    if (picked.length >= maxCount) break;
+    const size = estimateChangeBytes(row);
+    if (picked.length && bytes + size > maxBytes) break;
+    picked.push(row);
+    bytes += size;
+  }
+  return picked;
+}
+
+/** The server's two refusals that mean "this request is too big", both HTTP 413. */
+function isPayloadTooLarge(error) {
+  return error instanceof api.SyncHttpError
+    && (error.status === 413 || error.code === 'payload-too-large' || error.code === 'too-many-changes');
 }
 
 function isOnline() {
@@ -220,27 +265,41 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
     for (let round = 0; round < SYNC_TIMINGS.maxPushRounds; round += 1) {
       const rows = (await listPending(db)).filter((row) => !isDefaultRecord(row.body));
       if (!rows.length) break;
-      const batch = rows.slice(0, SYNC_TIMINGS.pushBatchLimit);
+      const batch = takeBatch(rows, SYNC_TIMINGS.pushBatchLimit, SYNC_TIMINGS.pushMaxBytes);
       const baseSeqs = await readBaseSeqs(batch);
-      const changes = batch.map((row) => ({
-        store: row.store,
-        id: row.recordId,
-        baseSeq: baseSeqs.get(recordKey(row.store, row.recordId)) || 0,
-        deleted: Boolean(row.body && row.body.deletedAt),
-        body: cleanBody(row.store, row.body),
-      }));
-      const response = await api.push({
-        batchId: batchIdFor(batch),
-        workspaceId: session.workspaceId,
-        changes,
-      }, session.token);
+      const changes = batch.map((row) => changeFor(row, baseSeqs));
+      // A 413 is the server saying the request is too big, not a reason to leave the queue
+      // stuck: halve the attempt until it fits, and if a single record still does not fit,
+      // reject that one row so it shows up for the owner and everything behind it moves.
+      let attempt = changes;
+      let response = null;
+      for (;;) {
+        try {
+          response = await api.push({
+            batchId: batchIdFor(batch.slice(0, attempt.length)),
+            workspaceId: session.workspaceId,
+            changes: attempt,
+          }, session.token);
+          break;
+        } catch (error) {
+          if (!isPayloadTooLarge(error)) throw error;
+          if (attempt.length > 1) {
+            attempt = attempt.slice(0, Math.ceil(attempt.length / 2));
+            continue;
+          }
+          await markRejected(db, batch[0], 'payload-too-large');
+          attempt = null;
+          break;
+        }
+      }
+      if (!attempt) continue;
       checkProtocol(response);
       checkWorkspace(response, session);
       setServerTime(response.serverTime);
-      await applyPushResults(response.results || [], batch, session);
-      sent += batch.length;
+      await applyPushResults(response.results || [], batch.slice(0, attempt.length), session);
+      sent += attempt.length;
       if (options.onProgress) options.onProgress({ phase: 'push', sent, total });
-      if (batch.length < SYNC_TIMINGS.pushBatchLimit) break;
+      if (batch.length >= rows.length) break;
     }
     return { sent, repulled: false };
   }

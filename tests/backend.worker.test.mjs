@@ -328,7 +328,7 @@ test('sequential write applies, then both conflict directions resolve by (update
   assert.ok(!after.body.conflicts.some((row) => row.id === listed.id));
 });
 
-test('a tombstone is a normal write and can win or lose like any other', async () => {
+test('a tombstone is a normal write for an older edit, and a late edit still loses to it', async () => {
   const created = await push(owner.token, [
     { store: 'parties', id: 'party-4', baseSeq: 0, deleted: false, body: partyBody('party-4') },
   ]);
@@ -753,4 +753,58 @@ test('a settings row may carry a different creation stamp; no other row may', as
   }]);
   assert.equal(partyRestamped.body.results[0].status, 'rejected');
   assert.equal(partyRestamped.body.results[0].reason, 'immutable-field:createdAt');
+});
+
+test('a newer edit cannot resurrect a deleted record; only an explicit restore can', async () => {
+  const created = await push(owner.token, [
+    { store: 'parties', id: 'party-t1', baseSeq: 0, deleted: false, body: partyBody('party-t1') },
+  ]);
+  const seq = created.body.results[0].seq;
+  const deletedAt = new Date(Date.now() + 2000).toISOString();
+  const tomb = await push(owner.token, [
+    { store: 'parties', id: 'party-t1', baseSeq: seq, deleted: true, body: partyBody('party-t1', { deletedAt, updatedAt: deletedAt, rev: 2 }) },
+  ]);
+  assert.equal(tomb.body.results[0].status, 'applied');
+
+  // the other device still holds the old copy and edits it with a NEWER stamp
+  const edit = await push(owner.token, [
+    { store: 'parties', id: 'party-t1', baseSeq: seq, deleted: false, body: partyBody('party-t1', { phone: '0555', updatedAt: new Date(Date.now() + 60000).toISOString(), rev: 3 }) },
+  ]);
+  assert.equal(edit.body.results[0].status, 'conflict-lost', JSON.stringify(edit.body));
+  const still = (await pull(owner.token, 0, 500)).body.changes.find((change) => change.id === 'party-t1');
+  assert.ok(still.body.deletedAt, 'the tombstone survived a newer edit');
+
+  const db = sqlite();
+  const conflict = db.prepare("SELECT json_extract(winning_body,'$.deletedAt') AS windel, json_extract(losing_body,'$.phone') AS losephone FROM conflicts WHERE record_id='party-t1'").get();
+  db.close();
+  assert.ok(conflict.windel, 'the winning side is the tombstone');
+  assert.equal(conflict.losephone, '0555', 'the losing side is the edit');
+
+  // an explicit restore is the only way back
+  const restored = await push(owner.token, [
+    { store: 'parties', id: 'party-t1', baseSeq: Number(edit.body.results[0].seq), deleted: false, restore: true, body: partyBody('party-t1', { rev: 4, updatedAt: new Date(Date.now() + 120000).toISOString() }) },
+  ]);
+  assert.equal(restored.body.results[0].status, 'applied');
+  const back = (await pull(owner.token, 0, 500)).body.changes.find((change) => change.id === 'party-t1');
+  assert.equal(back.body.deletedAt, null, 'the restore cleared the tombstone');
+});
+
+test('a delete with no base is refused and leaves the record alone', async () => {
+  const created = await push(owner.token, [
+    { store: 'parties', id: 'party-t2', baseSeq: 0, deleted: false, body: partyBody('party-t2') },
+  ]);
+  const seq = created.body.results[0].seq;
+  const blind = await push(owner.token, [
+    { store: 'parties', id: 'party-t2', baseSeq: 0, deleted: true, body: partyBody('party-t2', { deletedAt: stamp(), rev: 2 }) },
+  ]);
+  assert.equal(blind.body.results[0].status, 'rejected');
+  assert.equal(blind.body.results[0].reason, 'delete-without-base');
+  const alive = (await pull(owner.token, 0, 500)).body.changes.find((change) => change.id === 'party-t2');
+  assert.equal(alive.body.deletedAt, null, 'a device that never pulled cannot delete the record');
+
+  // the device that pulled and then deleted carries a real base and still works
+  const real = await push(owner.token, [
+    { store: 'parties', id: 'party-t2', baseSeq: seq, deleted: true, body: partyBody('party-t2', { deletedAt: stamp(), rev: 2 }) },
+  ]);
+  assert.equal(real.body.results[0].status, 'applied');
 });
