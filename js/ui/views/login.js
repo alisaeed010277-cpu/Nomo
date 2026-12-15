@@ -460,6 +460,9 @@ export function openDeviceLogin({ db, store, engine, onDone, reason }) {
         return;
       }
       submit.disabled = true;
+      // This device may already be the linked owner of this workspace: signing in again
+      // after an expiry is a continuation, not a new device.
+      const previous = getSession();
       try {
         const response = await api.login({
           protocolVersion: PROTOCOL_VERSION,
@@ -482,6 +485,10 @@ export function openDeviceLogin({ db, store, engine, onDone, reason }) {
         });
         await store.setMeta('deviceCode', response.device.code);
         // A PIN the owner reset must be replaced before anything else happens.
+        // A forced PIN change on the device that already holds this workspace is still a
+        // continuation: after the new PIN is saved it must not be treated as a new device.
+        const continuation = Boolean(previous && previous.workspaceId && previous.deviceId
+          && previous.workspaceId === response.workspaceId && previous.deviceId === response.device.id);
         if (response.user && response.user.mustChangePin) {
           overlay.close();
           openChangePin({
@@ -489,11 +496,11 @@ export function openDeviceLogin({ db, store, engine, onDone, reason }) {
             store,
             token: response.token,
             currentPin: state.pin,
-            onChanged: () => afterLogin({ db, store, engine, onDone }),
+            onChanged: () => afterLogin({ db, store, engine, onDone, continuation }),
           });
           return;
         }
-        await afterLogin({ db, store, engine, onDone, overlay, onNotReady: () => { submit.disabled = false; } });
+        await afterLogin({ db, store, engine, onDone, overlay, continuation, onNotReady: () => { submit.disabled = false; } });
       } catch (error) {
         submit.disabled = false;
         errorNode.appendChild(inlineError(describeError(error)));
@@ -508,7 +515,19 @@ export function openDeviceLogin({ db, store, engine, onDone, reason }) {
  * What happens once a device holds a valid session: either it is a new device and pulls, or
  * it holds real data and the owner is warned before anything is cleared.
  */
-async function afterLogin({ db, store, engine, onDone, overlay, onNotReady }) {
+async function afterLogin({ db, store, engine, onDone, overlay, continuation, onNotReady }) {
+  // The server has already confirmed this device, workspace and user. Keep the book and
+  // the queue exactly where they are and go straight back to syncing.
+  if (continuation) {
+    if (overlay) overlay.close();
+    if (engine) {
+      engine.start();
+      await engine.syncNow({ reason: 'login' });
+      await engine.publish();
+    }
+    if (onDone) await onDone();
+    return 'continued';
+  }
   const empty = await store.isEmpty();
   const pristine = empty ? false : await store.isPristineDefaults();
   if (!empty && !pristine) {
