@@ -328,13 +328,11 @@ export function listRow({ title, subtitle, trailing, onClick, tone, badge }) {
 
 export function dataTable({ columns, rows, renderCell, onRowClick, empty, compact, footer, grid }) {
   if (!rows || rows.length === 0) return empty || emptyState({ title: t('common.noData'), hint: t('common.noDataHint') });
-  // grid: keep a real table on every screen size (header row, columns, totals row) and let
-  // it scroll sideways inside its card, instead of the phone card layout other tables use.
-  const table = el('table', { class: `table${compact ? ' table--compact' : ''}${grid ? ' table--grid' : ''}` });
-  const shown = columns;
+  if (grid) return splitTable({ columns, rows, renderCell, footer });
+  const table = el('table', { class: `table${compact ? ' table--compact' : ''}` });
   const head = el('thead');
   const headRow = el('tr');
-  for (const column of shown) {
+  for (const column of columns) {
     headRow.appendChild(el('th', { class: column.align ? `align-${column.align}` : null, scope: 'col' }, column.label));
   }
   head.appendChild(headRow);
@@ -342,7 +340,7 @@ export function dataTable({ columns, rows, renderCell, onRowClick, empty, compac
   const body = el('tbody');
   for (const row of rows) {
     const tr = el('tr', { onClick: onRowClick ? () => onRowClick(row) : null, class: onRowClick ? 'table__row--clickable' : null });
-    for (const column of shown) {
+    for (const column of columns) {
       const content = renderCell ? renderCell(row, column) : row[column.key];
       tr.appendChild(el('td', { class: column.align ? `align-${column.align}` : null, 'data-label': column.label }, content === null || content === undefined ? '' : content));
     }
@@ -354,7 +352,7 @@ export function dataTable({ columns, rows, renderCell, onRowClick, empty, compac
   if (footer && footer.length) {
     const foot = el('tfoot');
     const tr = el('tr', { class: 'table__total' });
-    for (const column of shown) {
+    for (const column of columns) {
       const value = footer.find((cell) => cell.key === column.key);
       tr.appendChild(el('td', { class: column.align ? `align-${column.align}` : null, 'data-label': column.label },
         value ? value.content : ''));
@@ -362,7 +360,86 @@ export function dataTable({ columns, rows, renderCell, onRowClick, empty, compac
     foot.appendChild(tr);
     table.appendChild(foot);
   }
-  return el('div', { class: `table-wrap${grid ? ' table-wrap--grid' : ''}` }, table);
+  return el('div', { class: 'table-wrap' }, table);
+}
+
+/**
+ * A report that stays a real table on a phone. The party column is its own fixed cell and
+ * the values live in a lane beside it that scrolls sideways on its own, so a number can
+ * never pass under the party column and be read short. The header row sits inside the lane
+ * and scrolls with its own column, and the totals row is the last row of both parts.
+ */
+function splitTable({ columns, rows, renderCell, footer }) {
+  const [pinned, ...values] = columns;
+  const cell = (row, column, tag, extra = {}) => el(tag, {
+    class: [column && column.align ? `align-${column.align}` : '', extra.class || ''].join(' ').trim() || null,
+    ...(tag === 'td' ? { 'data-label': column ? column.label : '' } : { scope: 'col' }),
+  }, extra.content !== undefined ? extra.content : (renderCell ? renderCell(row, column) : row[column.key]));
+
+  const buildTable = (columnsForTable, { footerCell } = {}) => {
+    const table = el('table', { class: 'table table--split' });
+    const head = el('thead');
+    const headRow = el('tr');
+    for (const column of columnsForTable) headRow.appendChild(el('th', { class: column.align ? `align-${column.align}` : null, scope: 'col' }, column.label));
+    head.appendChild(headRow);
+    table.appendChild(head);
+    const body = el('tbody');
+    for (const row of rows) {
+      const tr = el('tr');
+      for (const column of columnsForTable) {
+        const content = renderCell ? renderCell(row, column) : row[column.key];
+        tr.appendChild(el('td', { class: column.align ? `align-${column.align}` : null, 'data-label': column.label },
+          content === null || content === undefined ? '' : content));
+      }
+      body.appendChild(tr);
+    }
+    table.appendChild(body);
+    if (footer && footer.length) {
+      const foot = el('tfoot');
+      const tr = el('tr', { class: 'table__total' });
+      for (const column of columnsForTable) {
+        const found = footerCell ? footerCell(column) : footer.find((entry) => entry.key === column.key);
+        tr.appendChild(el('td', { class: column.align ? `align-${column.align}` : null, 'data-label': column.label },
+          found ? found.content : ''));
+      }
+      foot.appendChild(tr);
+      table.appendChild(foot);
+    }
+    return table;
+  };
+
+  const fixedTable = buildTable([pinned]);
+  const laneTable = buildTable(values);
+  const pinnedBox = el('div', { class: 'grid-split__pinned' }, fixedTable);
+  const lane = el('div', { class: 'grid-split__lane' }, laneTable);
+  const root = el('div', { class: 'grid-split' }, pinnedBox, lane);
+
+  // The two halves are separate tables, so their rows are measured against each other and
+  // both sides take the taller height. That keeps a row lined up even when a long party
+  // name wraps to a second line.
+  const syncHeights = () => {
+    const pairs = [
+      [fixedTable.querySelector('thead tr'), laneTable.querySelector('thead tr')],
+      ...Array.from({ length: rows.length }, (_, index) => [
+        fixedTable.querySelectorAll('tbody tr')[index],
+        laneTable.querySelectorAll('tbody tr')[index],
+      ]),
+      [fixedTable.querySelector('tfoot tr'), laneTable.querySelector('tfoot tr')],
+    ];
+    for (const [left, right] of pairs) {
+      if (!left || !right) continue;
+      left.style.height = '';
+      right.style.height = '';
+      const height = Math.max(left.getBoundingClientRect().height, right.getBoundingClientRect().height);
+      if (height > 0) {
+        left.style.height = `${Math.ceil(height)}px`;
+        right.style.height = `${Math.ceil(height)}px`;
+      }
+    }
+  };
+  requestAnimationFrame(syncHeights);
+  if (typeof ResizeObserver === 'function') new ResizeObserver(syncHeights).observe(lane);
+  return root;
 }
 
 export function emptyState({ title, hint, actionLabel, onAction, icon }) {

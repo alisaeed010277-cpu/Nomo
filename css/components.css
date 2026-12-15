@@ -287,53 +287,76 @@
   padding: var(--space-2) var(--space-3);
 }
 
-/* A report that stays a real table on every screen: header row, one row per party, the
-   totals as the last row. On a narrow phone it scrolls sideways inside its card and the
-   party column stays pinned to the start edge, so a row is never anonymous. */
-.table-wrap--grid {
+/* A report that stays a real table on every screen. The party column is a fixed cell and
+   the values scroll sideways in a lane beside it, so no number ever passes under the party
+   column. The header row lives in the lane and scrolls with its own column. */
+.grid-split {
+  display: flex;
+  align-items: stretch;
+  width: 100%;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+  overflow: hidden;
+}
+
+.grid-split__pinned {
+  flex: 0 0 116px;
+  border-inline-end: 1px solid var(--color-border);
+  background: var(--color-surface);
+}
+
+.grid-split__lane {
+  flex: 1 1 auto;
+  min-width: 0;
   overflow-x: auto;
   overscroll-behavior-x: contain;
 }
 
-.table--grid {
-  min-width: 760px;
+.grid-split table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.grid-split__pinned table {
   table-layout: fixed;
 }
 
-.table--grid th,
-.table--grid td {
+.grid-split__lane table {
+  width: max-content;
+  table-layout: fixed;
+}
+
+/* one fixed column width for every value column, so two whole columns always fit beside
+   the party column on the narrowest phone */
+.grid-split__lane th,
+.grid-split__lane td {
+  width: 86px;
+}
+
+/* Narrow enough that two whole columns fit beside the party column on a 360 phone,
+   small enough that the widest money figure still fits inside its column. */
+.grid-split__lane th,
+.grid-split__lane td {
+  padding: 8px 4px;
+  font-size: 11px;
+}
+
+.grid-split__lane th {
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.grid-split th,
+.grid-split td {
   white-space: nowrap;
 }
 
-.table--grid thead th {
-  position: sticky;
-  top: 0;
-}
-
-.table--grid th:first-child,
-.table--grid td:first-child {
-  position: sticky;
-  inset-inline-start: 0;
-  z-index: 2;
-  width: 152px;
-  background: var(--color-surface);
-  box-shadow: inset -1px 0 0 var(--color-border), -6px 0 10px -8px rgba(0, 0, 0, 0.35);
-}
-
-.table--grid thead th:first-child {
-  z-index: 3;
-  background: var(--color-surface-2);
-}
-
-.table--grid tfoot td:first-child {
-  background: var(--color-surface-2);
-}
-
-.table--grid .cell-stack {
+.grid-split .cell-stack {
   white-space: normal;
 }
 
-.table--grid .cell-stack .muted {
+.grid-split .cell-stack .muted {
   font-size: var(--font-size-xs);
 }
 
@@ -355,38 +378,38 @@
 }
 
 @media (max-width: 639px) {
-  .table:not(.table--grid) thead {
+  .table:not(.table--split) thead {
     display: none;
   }
 
-  .table:not(.table--grid),
-  .table:not(.table--grid) tbody,
-  .table:not(.table--grid) tfoot,
-  .table:not(.table--grid) tr,
-  .table:not(.table--grid) td {
+  .table:not(.table--split),
+  .table:not(.table--split) tbody,
+  .table:not(.table--split) tfoot,
+  .table:not(.table--split) tr,
+  .table:not(.table--split) td {
     display: block;
     width: 100%;
   }
 
-  .table:not(.table--grid) tfoot {
+  .table:not(.table--split) tfoot {
     padding: 0 var(--space-2) var(--space-2);
   }
 
-  .table:not(.table--grid) tbody {
+  .table:not(.table--split) tbody {
     display: flex;
     flex-direction: column;
     gap: var(--space-2);
     padding: var(--space-2);
   }
 
-  .table:not(.table--grid) tr {
+  .table:not(.table--split) tr {
     border: 1px solid var(--color-border);
     border-radius: var(--radius-md);
     background: var(--color-surface);
     padding: var(--space-2) 0;
   }
 
-  .table:not(.table--grid) td {
+  .table:not(.table--split) td {
     border: 0;
     display: flex;
     align-items: center;
@@ -395,7 +418,7 @@
     padding: var(--space-1) var(--space-3);
   }
 
-  .table:not(.table--grid) td::before {
+  .table:not(.table--split) td::before {
     content: attr(data-label);
     font-size: var(--font-size-xs);
     color: var(--color-muted);
