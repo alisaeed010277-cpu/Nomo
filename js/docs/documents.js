@@ -6,6 +6,15 @@ import { computeDocumentTotals, isOpenInvoiceType } from '../domain/ledger.js';
 import { createLayout, DIVISION_COLOR, PAGE, moneyText } from './renderer.js';
 import { amountInWords } from './amount-words.js';
 import { toWesternDigits } from '../domain/money.js';
+import { chequeStatusLabelKey } from '../domain/cheques.js';
+import { t } from '../i18n/ar.js';
+
+/** Arabic label for a stored cheque status; the raw code is never printed. */
+export function chequeStatusText(status) {
+  const key = chequeStatusLabelKey(status);
+  const label = t(key);
+  return label === key ? '—' : label;
+}
 
 const METHOD_LABEL = {
   cash: 'نقدي',
@@ -230,7 +239,10 @@ export function buildReceiptPlan({ payment, party, settings, balanceBefore, bala
     details.push({ label: 'رقم الشيك', value: payment.cheque.number || '—' });
     details.push({ label: 'البنك', value: payment.cheque.bankName || '—' });
     details.push({ label: 'استحقاق الشيك', value: formatDate(payment.cheque.dueDate) });
-    details.push({ label: 'حالة الشيك', value: payment.cheque.status });
+    // The paper used to print the stored code — «bounced» — in the middle of an Arabic
+    // receipt the owner hands to a customer. The label comes from the same i18n keys the
+    // cheque screens use, so the paper and the screen can never disagree.
+    details.push({ label: 'حالة الشيك', value: chequeStatusText(payment.cheque.status) });
   }
   if (details.length) layout.box({ title: 'التفاصيل', rows: details, width: layout.contentWidth });
   if (party) partyBlock(layout, party);
