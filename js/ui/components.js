@@ -326,7 +326,7 @@ export function listRow({ title, subtitle, trailing, onClick, tone, badge }) {
   trailing ? el('span', { class: 'list-row__trailing' }, trailing) : null);
 }
 
-export function dataTable({ columns, rows, renderCell, onRowClick, empty, compact }) {
+export function dataTable({ columns, rows, renderCell, onRowClick, empty, compact, footer }) {
   if (!rows || rows.length === 0) return empty || emptyState({ title: t('common.noData'), hint: t('common.noDataHint') });
   const table = el('table', { class: `table${compact ? ' table--compact' : ''}` });
   const head = el('thead');
@@ -346,6 +346,19 @@ export function dataTable({ columns, rows, renderCell, onRowClick, empty, compac
     body.appendChild(tr);
   }
   table.appendChild(body);
+  // A real totals row belongs to the table, not to a summary box beside it: it has to
+  // line up under its own column and it has to survive printing and the Excel export.
+  if (footer && footer.length) {
+    const foot = el('tfoot');
+    const tr = el('tr', { class: 'table__total' });
+    for (const column of columns) {
+      const value = footer.find((cell) => cell.key === column.key);
+      tr.appendChild(el('td', { class: column.align ? `align-${column.align}` : null, 'data-label': column.label },
+        value ? value.content : ''));
+    }
+    foot.appendChild(tr);
+    table.appendChild(foot);
+  }
   return el('div', { class: 'table-wrap' }, table);
 }
 

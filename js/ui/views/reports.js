@@ -1,7 +1,7 @@
 // Reports: an accordion of reports with a period filter, CSV export and print.
 
 import {
-  salesAndPurchasesReport, itemProfitabilityReport, partyProfitabilityReport, agingReport,
+  salesAndPurchasesReport, itemProfitabilityReport, partyProfitabilityReport, agingReport, partySummaryReport,
   supplierDuesReport, treasuryMovementReport, expensesByCategoryReport, stockValuationReport,
   slowMovingReport, nearExpiryReport, itemsWithoutCostReport, auditReport,
   chequesReport, incomeStatementReport as buildIncomeStatement, todaySummaryReport,
@@ -23,6 +23,8 @@ const REPORT_LIST = [
   { id: 'itemProfitability', titleKey: 'reports.titles.itemProfitability', needsCost: true },
   { id: 'customerProfitability', titleKey: 'reports.titles.customerProfitability', needsCost: true },
   { id: 'supplierProfitability', titleKey: 'reports.titles.supplierProfitability', needsCost: true },
+  { id: 'customerSummary', titleKey: 'reports.titles.customerSummary', needsCost: false },
+  { id: 'supplierSummary', titleKey: 'reports.titles.supplierSummary', needsCost: false },
   { id: 'customerAging', titleKey: 'reports.titles.customerAging', needsCost: false },
   { id: 'supplierAging', titleKey: 'reports.titles.supplierAging', needsCost: false },
   { id: 'supplierDues', titleKey: 'reports.titles.supplierDues', needsCost: false },
@@ -68,6 +70,10 @@ export async function render(ctx) {
         return partyProfitabilityReport({ parties: dataset.parties, documents: dataset.documents, docCosts: derived.stock.docCosts, range: r, division, role: 'customer' });
       case 'supplierProfitability':
         return partyProfitabilityReport({ parties: dataset.parties, documents: dataset.documents, docCosts: derived.stock.docCosts, range: r, division, role: 'supplier' });
+      case 'customerSummary':
+        return partySummaryReport({ parties: dataset.parties, documents: dataset.documents, payments: dataset.payments, openingBalances: dataset.openingBalances, range: r, division, role: 'customer', options: chequeOptions });
+      case 'supplierSummary':
+        return partySummaryReport({ parties: dataset.parties, documents: dataset.documents, payments: dataset.payments, openingBalances: dataset.openingBalances, range: r, division, role: 'supplier', options: chequeOptions });
       case 'customerAging':
         return agingReport({ parties: dataset.parties, documents: dataset.documents, payments: dataset.payments, openingBalances: dataset.openingBalances, role: 'customer', asOf, division, options: chequeOptions });
       case 'supplierAging':
@@ -141,10 +147,19 @@ export async function render(ctx) {
     {
       const columns = report.columns.map((column) => ({ key: column.key, label: t(column.labelKey), align: column.type === 'money' || column.type === 'qty' || column.type === 'number' || column.type === 'percent' ? 'end' : null }));
       const rows = report.rows;
+      const totalsAsRow = Boolean(report.totalsRow) && report.totals && Object.keys(report.totals).length;
       wrapper.appendChild(rows.length
         ? dataTable({
           columns,
           rows,
+          footer: totalsAsRow
+            ? report.columns.map((column, index) => ({
+              key: column.key,
+              content: index === 0
+                ? el('strong', {}, t('common.total'))
+                : (column.total ? el('strong', {}, formatCell(report.totals[column.key], column.type)) : ''),
+            }))
+            : null,
           renderCell: (row, column) => {
             if (column.key === 'scope' && row.scope) return t(`divisions.${row.scope}`);
             const source = report.columns.find((entry) => entry.key === column.key);
@@ -152,7 +167,7 @@ export async function render(ctx) {
           },
         })
         : emptyState({ title: t('common.noData'), hint: t('reports.emptyHint') }));
-      if (report.totals && Object.keys(report.totals).length) {
+      if (!totalsAsRow && report.totals && Object.keys(report.totals).length) {
         const totalsRow = el('div', { class: 'totals-summary' });
         for (const column of report.columns.filter((entry) => entry.total)) {
           totalsRow.appendChild(el('div', { class: 'summary-row' },
@@ -184,8 +199,10 @@ export async function render(ctx) {
     const title = t(`reports.titles.${id === 'incomeStatement' ? 'incomeStatement' : id}`);
     const columns = report.columns.map((column) => ({
       key: column.key,
-      label: t(column.labelKey),
-      width: column.type === 'money' || column.type === 'number' || column.type === 'qty' ? 1.6 : 2.4,
+      // a printed header is one line inside a fixed column, so a wide report can carry a
+      // shorter label there without changing what the screen shows
+      label: t(column.printLabelKey || column.labelKey),
+      width: column.printWidth || (column.type === 'money' || column.type === 'number' || column.type === 'qty' ? 1.6 : 2.4),
       align: column.type === 'text' ? 'left' : 'right',
     }));
     const rows = report.rows.map((row) => {
@@ -197,6 +214,15 @@ export async function render(ctx) {
       }
       return cells;
     });
+    if (report.totalsRow && report.totals && Object.keys(report.totals).length) {
+      const totalsCells = {};
+      report.columns.forEach((column, index) => {
+        if (index === 0) totalsCells[column.key] = t('common.total');
+        else if (column.total) totalsCells[column.key] = formatCell(report.totals[column.key], column.type);
+        else totalsCells[column.key] = '';
+      });
+      rows.push(totalsCells);
+    }
     const plan = buildLinesPlan({
       settings,
       title,

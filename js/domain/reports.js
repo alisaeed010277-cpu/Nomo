@@ -2,12 +2,12 @@
 // table renderer can draw it, print it and export it as CSV.
 
 import { DIVISION_IDS, DOCUMENT_TYPE_ROLE, divisionSuffix, itemDisplayName } from '../config/divisions.js';
-import { computeDocumentTotals, computeAging, buildStatement, computePartyBalances } from './ledger.js';
+import { computeDocumentTotals, computeAging, buildStatement, computePartyBalances, balanceEffect } from './ledger.js';
 import { inRange, computeProfit, incomeStatement } from './profit.js';
 import { divRoundHalfUp } from './money.js';
 import { costPerBaseUnit, expiryReport as buildExpiryReport } from './stock.js';
 import { todayFigures } from './treasury.js';
-import { chequeAlerts, isChequePayment } from './cheques.js';
+import { chequeAlerts, isChequePayment, chequeCountsForParty, normaliseChequeMode } from './cheques.js';
 
 function money(value) {
   return Math.trunc(value || 0);
@@ -183,6 +183,130 @@ export function agingReport({ parties, documents, payments, openingBalances, rol
   const totals = emptyTotals(columns);
   rows.forEach((row) => sumInto(totals, row));
   return { id: `aging-${role}`, columns, rows, totals };
+}
+
+/**
+ * ملخص العملاء / ملخص الموردين: one row per party for the chosen period.
+ *
+ * Opening balance is the balance brought forward at the period start (the opening row
+ * plus every movement before `from`), never the current balance, so for every row
+ *   opening + net sales - net collections = ending balance
+ * holds for any range. Net collections carry the money paid at invoice time, the
+ * discount given on a collection, and the money handed back on a return, because all
+ * three move the balance without being a collection record of their own. Cheques follow
+ * the same setting as the balance itself: a bounced or cancelled cheque never counts.
+ */
+export function partySummaryReport({ parties, documents, payments, openingBalances, range, division, role, options }) {
+  const supplier = role === 'supplier';
+  const mode = normaliseChequeMode(options && options.chequeBalanceAt);
+  const from = (range && range.from) || '';
+  const to = (range && range.to) || '';
+  const primary = supplier ? 'purchase' : 'sale';
+  const cashDirection = supplier ? 'out' : 'in';
+
+  const columns = supplier
+    ? [
+      { key: 'name', labelKey: 'reports.columns.party', type: 'text', printWidth: 2 },
+      { key: 'scope', labelKey: 'reports.columns.scope', type: 'text', printWidth: 1.1 },
+      { key: 'purchases', labelKey: 'reports.columns.summaryPurchases', printLabelKey: 'reports.columns.summaryPurchasesShort', type: 'money', total: true, printWidth: 1.35 },
+      { key: 'returns', labelKey: 'reports.columns.summaryPurchaseReturns', printLabelKey: 'reports.columns.summaryReturnsShort', type: 'money', total: true, printWidth: 1.35 },
+      { key: 'net', labelKey: 'reports.columns.summaryNet', printLabelKey: 'reports.columns.summaryNetShort', type: 'money', total: true, printWidth: 1.35 },
+      { key: 'paid', labelKey: 'reports.columns.summaryPaid', printLabelKey: 'reports.columns.summaryPaidShort', type: 'money', total: true, printWidth: 1.35 },
+      { key: 'ending', labelKey: 'reports.columns.summaryEnding', printLabelKey: 'reports.columns.summaryEndingShort', type: 'money', total: true, printWidth: 1.35 },
+    ]
+    : [
+      { key: 'name', labelKey: 'reports.columns.party', type: 'text', printWidth: 2 },
+      { key: 'scope', labelKey: 'reports.columns.scope', type: 'text', printWidth: 1.1 },
+      { key: 'opening', labelKey: 'reports.columns.summaryOpening', printLabelKey: 'reports.columns.summaryOpeningShort', type: 'money', total: true, printWidth: 1.35 },
+      { key: 'sales', labelKey: 'reports.columns.summarySales', printLabelKey: 'reports.columns.summarySalesShort', type: 'money', total: true, printWidth: 1.35 },
+      { key: 'returns', labelKey: 'reports.columns.summaryReturns', printLabelKey: 'reports.columns.summaryReturnsShort', type: 'money', total: true, printWidth: 1.35 },
+      { key: 'net', labelKey: 'reports.columns.summaryNetSales', printLabelKey: 'reports.columns.summaryNetShort', type: 'money', total: true, printWidth: 1.35 },
+      { key: 'collections', labelKey: 'reports.columns.summaryCollections', printLabelKey: 'reports.columns.summaryCollectionsShort', type: 'money', total: true, printWidth: 1.35 },
+      { key: 'ending', labelKey: 'reports.columns.summaryEnding', printLabelKey: 'reports.columns.summaryEndingShort', type: 'money', total: true, printWidth: 1.35 },
+    ];
+
+  const byParty = new Map();
+  const bucket = (partyId) => {
+    if (!byParty.has(partyId)) {
+      byParty.set(partyId, { before: 0, opening: 0, sales: 0, returns: 0, cashIn: 0, cashOut: 0, collections: 0, refunds: 0 });
+    }
+    return byParty.get(partyId);
+  };
+
+  const inScope = new Set();
+  for (const party of parties || []) {
+    if (supplier ? !party.isSupplier : !party.isCustomer) continue;
+    if (division && division !== 'consolidated' && party.division !== division) continue;
+    inScope.add(party.id);
+    bucket(party.id);
+  }
+  for (const opening of openingBalances || []) {
+    if (!inScope.has(opening.partyId)) continue;
+    if ((opening.role === 'supplier') !== supplier) continue;
+    bucket(opening.partyId).opening += Math.trunc(opening.amount || 0);
+  }
+
+  for (const document of documents || []) {
+    if (!inScope.has(document.partyId)) continue;
+    const effect = balanceEffect(document);
+    if (effect.side !== (supplier ? 'supplier' : 'customer')) continue;
+    const entry = bucket(document.partyId);
+    const date = String(document.date || '');
+    if (from && date < from) {
+      entry.before += effect.amount;
+      continue;
+    }
+    if (to && date > to) continue;
+    const total = computeDocumentTotals(document).total;
+    const cash = Math.trunc(document.paidNow || 0);
+    if (document.type === primary) {
+      entry.sales += total;
+      entry.cashIn += cash;
+    } else {
+      entry.returns += total;
+      entry.cashOut += cash;
+    }
+  }
+
+  for (const payment of payments || []) {
+    if (!inScope.has(payment.partyId)) continue;
+    if ((payment.role === 'supplier') !== supplier) continue;
+    if (!chequeCountsForParty(payment, mode)) continue;
+    const entry = bucket(payment.partyId);
+    const amount = Math.trunc(payment.amount || 0);
+    const discount = Math.trunc(payment.discount || 0);
+    const settles = payment.direction === cashDirection;
+    const effect = settles ? -(amount + discount) : amount;
+    const date = String(payment.date || '');
+    if (from && date < from) {
+      entry.before += effect;
+      continue;
+    }
+    if (to && date > to) continue;
+    if (settles) entry.collections += amount + discount;
+    else entry.refunds += amount;
+  }
+
+  const rows = [];
+  for (const party of parties || []) {
+    if (!inScope.has(party.id)) continue;
+    const entry = byParty.get(party.id);
+    const opening = entry.opening + entry.before;
+    const net = entry.sales - entry.returns;
+    const settled = entry.cashIn + entry.collections - entry.cashOut - entry.refunds;
+    const ending = opening + net - settled;
+    if (!opening && !entry.sales && !entry.returns && !settled && !ending) continue;
+    rows.push(supplier
+      ? { partyId: party.id, name: party.name, scope: party.division, purchases: entry.sales,
+        returns: entry.returns, net, paid: settled, ending }
+      : { partyId: party.id, name: party.name, scope: party.division, opening, sales: entry.sales,
+        returns: entry.returns, net, collections: settled, ending });
+  }
+  rows.sort((a, b) => (b.ending - a.ending) || a.name.localeCompare(b.name));
+
+  const totals = emptyTotals(columns);
+  rows.forEach((row) => sumInto(totals, row));
+  return { id: `party-summary-${supplier ? 'supplier' : 'customer'}`, columns, rows, totals, totalsRow: true };
 }
 
 export function supplierDuesReport({ parties, documents, payments, openingBalances, asOf, division, options }) {

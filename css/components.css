@@ -311,10 +311,15 @@
 
   .table,
   .table tbody,
+  .table tfoot,
   .table tr,
   .table td {
     display: block;
     width: 100%;
+  }
+
+  .table tfoot {
+    padding: 0 var(--space-2) var(--space-2);
   }
 
   .table tbody {
