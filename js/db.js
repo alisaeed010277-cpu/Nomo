@@ -397,9 +397,18 @@ export function createDbAccess(db) {
       },
     };
     const done = transactionDone(transaction);
-    const result = await fn(helper);
-    await done;
-    return result;
+    try {
+      const result = await fn(helper);
+      await done;
+      return result;
+    } catch (error) {
+      // IndexedDB aborts a transaction on an unhandled request error, but a JavaScript throw
+      // inside fn leaves it alive and every write made so far still commits. That would let a
+      // late failure keep the earlier half of a bulk write. Abort explicitly, then report.
+      try { transaction.abort(); } catch { /* already finished */ }
+      try { await done; } catch { /* the abort is what rejects it */ }
+      throw error;
+    }
   }
 
   async function readSnapshot(storeNames) {

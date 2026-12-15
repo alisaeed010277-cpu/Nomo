@@ -230,6 +230,24 @@ export function documentRemaining(document, payments, options = {}) {
  * would settle those invoices oldest-first, payment by payment. It changes nothing: the caller
  * shows it, the user applies it. No migration ever runs this on its own.
  */
+/**
+ * A voucher's allocations in one canonical form: one row per invoice, amounts summed, sorted by
+ * invoice. The same money always compares equal, whatever order or split it was written in, and
+ * a different invoice or a different amount never does.
+ */
+export function canonicalAllocations(rows) {
+  const byDocument = new Map();
+  for (const row of rows || []) {
+    if (!row || !row.documentId) continue;
+    const amount = Math.trunc(row.amount || 0);
+    if (amount <= 0) continue;
+    byDocument.set(row.documentId, (byDocument.get(row.documentId) || 0) + amount);
+  }
+  return [...byDocument.entries()]
+    .sort((left, right) => (left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0))
+    .map(([documentId, amount]) => ({ documentId, amount }));
+}
+
 export function planAllocationRepair({ partyId, role, documents, payments, openingBalances, asOf }, options = {}) {
   const mode = normaliseChequeMode(options.chequeBalanceAt);
   const aging = computeAging({ partyId, role, documents, payments, openingBalances, asOf }, options);
@@ -245,13 +263,19 @@ export function planAllocationRepair({ partyId, role, documents, payments, openi
     const reduces = role === 'customer' ? payment.direction === 'in' : payment.direction === 'out';
     if (!reduces) continue;
     if (!chequeCountsForParty(payment, mode)) continue;
-    const existing = (payment.allocations || [])
-      .filter((row) => row && row.documentId)
-      .map((row) => ({ documentId: row.documentId, amount: Math.trunc(row.amount || 0) }));
-    const pointed = existing.reduce((sum, row) => sum + Math.max(0, row.amount), 0);
+    const existing = canonicalAllocations(payment.allocations);
+    const pointed = existing.reduce((sum, row) => sum + row.amount, 0);
     const free = Math.max(0, Math.trunc(payment.amount || 0) - pointed);
     if (free <= 0) continue;
-    money.push({ paymentId: payment.id, number: payment.number || '', date: payment.date || '', free, existing });
+    money.push({
+      paymentId: payment.id,
+      // the revision the plan was built from: a preview is only good for the rows it read
+      rev: Math.trunc(payment.rev || 0),
+      number: payment.number || '',
+      date: payment.date || '',
+      free,
+      existing,
+    });
   }
   money.sort((a, b) => (a.date === b.date ? 0 : a.date < b.date ? -1 : 1));
   const rows = [];
@@ -282,6 +306,60 @@ export function planAllocationRepair({ partyId, role, documents, payments, openi
     openAfter: open.reduce((sum, item) => sum + Math.max(0, item.remaining), 0),
     unallocatedBefore: money.reduce((sum, payment) => sum + payment.free, 0),
     unallocatedAfter: left,
+  };
+}
+
+/**
+ * The same repair as planAllocationRepair, for every party and both roles at once — what the
+ * owner needs after an import whose vouchers carry no allocations. Pure: it reads and returns
+ * a plan, it never writes. The screen shows this plan and writes only when he presses.
+ */
+export function planBulkAllocationRepair({ parties, documents, payments, openingBalances, asOf, allow }, options = {}) {
+  const rows = [];
+  const byParty = [];
+  let openBefore = 0;
+  let openAfter = 0;
+  let unallocatedBefore = 0;
+  let unallocatedAfter = 0;
+  let totalToApply = 0;
+  const invoiceIds = new Set();
+  for (const party of parties || []) {
+    for (const role of ['customer', 'supplier']) {
+      // A user who may not collect for this division, or may not pay for it, must not have
+      // that side of the book moved — not in the preview and not in the write.
+      if (typeof allow === 'function' && !allow(party, role)) continue;
+      const plan = planAllocationRepair({ partyId: party.id, role, documents, payments, openingBalances, asOf }, options);
+      if (plan.rows.length === 0) continue;
+      rows.push(...plan.rows);
+      byParty.push({
+        partyId: party.id,
+        name: party.name,
+        role,
+        paymentCount: plan.rows.length,
+        applied: plan.totalToApply,
+        invoiceCount: plan.invoiceCount,
+      });
+      openBefore += plan.openBefore;
+      openAfter += plan.openAfter;
+      unallocatedBefore += plan.unallocatedBefore;
+      unallocatedAfter += plan.unallocatedAfter;
+      totalToApply += plan.totalToApply;
+      for (const row of plan.rows) {
+        for (const allocation of row.allocations) invoiceIds.add(allocation.documentId);
+      }
+    }
+  }
+  byParty.sort((left, right) => right.applied - left.applied);
+  return {
+    rows,
+    byParty,
+    totalToApply,
+    paymentCount: rows.length,
+    invoiceCount: invoiceIds.size,
+    openBefore,
+    openAfter,
+    unallocatedBefore,
+    unallocatedAfter,
   };
 }
 

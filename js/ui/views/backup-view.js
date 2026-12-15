@@ -6,14 +6,16 @@ import {
   listSnapshots, backupFileName, downloadText, storageStatus, totalRecords,
 } from '../../backup.js';
 import { t } from '../../i18n/ar.js';
-import { digits, dateTime, today } from '../format.js';
-import { el, frag, clear, pageHeader, card, button, field, textInput, emptyState, dataTable, chip } from '../components.js';
+import { digits, dateTime, today, money } from '../format.js';
+import { el, frag, clear, pageHeader, card, button, field, textInput, emptyState, dataTable, chip, sectionTitle } from '../components.js';
+import { renderBulkCard, currentBulkPlan } from './bulk-allocation.js';
 import { openSheet, confirmSheet, closeTopSheet } from '../sheet.js';
 import { toast } from '../toast.js';
 
 export async function render(ctx) {
   const { store, container } = ctx;
   const storage = await storageStatus();
+  const settings = await store.settings();
   const counts = await store.counts();
   const backupDb = await openBackupDatabase().catch(() => null);
   const snapshots = backupDb ? await listSnapshots(backupDb) : [];
@@ -77,6 +79,9 @@ export async function render(ctx) {
         );
       })()),
   }));
+
+  const allocationPlan = await currentBulkPlan(ctx);
+  container.appendChild(renderBulkCard(ctx, allocationPlan));
 
   container.appendChild(card({
     title: t('backup.snapshots'),
