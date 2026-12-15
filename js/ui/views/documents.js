@@ -624,7 +624,10 @@ export async function openEditor(ctx, { type, existing, division }) {
     try {
       const payload = {
         ...draft,
-        lines: draft.lines.filter((line) => line.itemId && line.qty3 > 0),
+        // A line with an item but no quantity stays in the payload: dropping it here is what
+        // made the form say «أضف سطراً واحداً على الأقل» over a line the user could see. It now
+        // reaches validation and the message names the line that is missing the quantity.
+        lines: draft.lines.filter((line) => line.itemId),
       };
       if (isEdit) {
         const result = await store.updateDocument(existing.id, payload, { validation: { allowMissingLot: true } });
@@ -662,7 +665,9 @@ export async function openEditor(ctx, { type, existing, division }) {
       if (error && error.details && error.details.errors) {
         const list = el('ul', { class: 'error-list' });
         for (const item of error.details.errors) {
-          list.appendChild(el('li', {}, t(item.code)));
+          // A line error carries its index, so the message can say which line to fix.
+          const line = Number.isInteger(item.index) ? digits(String(item.index + 1)) : null;
+          list.appendChild(el('li', {}, t(item.code, { line })));
         }
         body.insertBefore(list, body.firstChild.nextSibling);
       }

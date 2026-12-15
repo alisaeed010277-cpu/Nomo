@@ -1106,7 +1106,7 @@ export const messages = {
     linesRequired: 'أضف سطراً واحداً على الأقل',
     itemRequired: 'اختر الصنف',
     itemWrongDivision: 'الصنف من قسم آخر',
-    qtyRequired: 'الكمية يجب أن تكون أكبر من صفر',
+    qtyRequired: 'السطر {line}: الكمية يجب أن تكون أكبر من صفر',
     priceRequired: 'السعر غير صحيح',
     unitUnknown: 'الوحدة غير معروفة لهذا الصنف',
     lotRequired: 'رقم اللوط وتاريخ الانتهاء مطلوبان لمشتريات الأدوية',

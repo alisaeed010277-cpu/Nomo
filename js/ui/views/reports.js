@@ -394,6 +394,26 @@ export async function render(ctx) {
   renderBody();
 }
 
+/** A CSV text cell: quoted, so a comma or a quote in the value cannot break the row. */
+function csvText(value) {
+  return `"${String(value).replace(/"/g, '""')}"`;
+}
+
+/**
+ * A CSV value cell. A money column is written in pounds with two decimals and no thousands
+ * separator and no currency sign: `-199742.18`. That is the one shape Excel reads as a real
+ * number in every locale, so the client can still sum the column — a comma there would turn
+ * the cell into text. Every other type keeps its stored value, exactly as before.
+ */
+function csvCell(column, value) {
+  if (value === null || value === undefined) return '';
+  if (column && column.type === 'money') {
+    const pounds = Number(value) / 100;
+    return Number.isFinite(pounds) ? pounds.toFixed(2) : '';
+  }
+  return csvText(value);
+}
+
 function exportCsv(report, filename) {
   if (!report.columns || !report.rows) {
     toast(t('reports.noExport'), { tone: 'warning' });
@@ -402,11 +422,15 @@ function exportCsv(report, filename) {
   const header = report.columns.map((column) => t(column.labelKey));
   const lines = [header.join(',')];
   for (const row of report.rows) {
-    lines.push(report.columns.map((column) => {
-      const value = row[column.key];
-      if (value === null || value === undefined) return '';
-      const text = String(value).replace(/"/g, '""');
-      return `"${text}"`;
+    lines.push(report.columns.map((column) => csvCell(column, row[column.key])).join(','));
+  }
+  // The two summary reports carry a totals row on screen, in print and in Excel, so the CSV
+  // ends with the same row under the same label.
+  if (report.totalsRow && report.totals) {
+    lines.push(report.columns.map((column, index) => {
+      if (index === 0) return csvText(t('common.total'));
+      if (!column.total) return '';
+      return csvCell(column, report.totals[column.key]);
     }).join(','));
   }
   const csv = `\uFEFF${lines.join('\r\n')}`;

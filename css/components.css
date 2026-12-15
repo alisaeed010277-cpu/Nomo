@@ -327,6 +327,25 @@
   table-layout: fixed;
 }
 
+/* A laptop is where the owner reviews and prints from, so there the whole table fits the lane
+   and nothing scrolls sideways. The phone keeps the two-column lane and the sideways scroll:
+   the party column stays pinned and the numbers move under it. */
+@media (min-width: 1024px) {
+  .grid-split__lane table {
+    width: 100%;
+  }
+
+  .grid-split__lane th,
+  .grid-split__lane td {
+    padding: 9px 8px;
+    font-size: 13px;
+  }
+
+  .grid-split__lane th {
+    font-size: 12px;
+  }
+}
+
 /* Narrow enough that two whole columns fit beside the party column on a 360 phone,
    small enough that the widest money figure still fits inside its column. */
 .grid-split__lane th,
