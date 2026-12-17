@@ -85,6 +85,25 @@ python3 tests/m4.users.py       # المستخدمون على قاعدة بال�
 عند كل نشر جديد: غيّر `CACHE_NAME` في `sw.js` من `pt-cache-v1` إلى `pt-cache-v2` وهكذا.
 التطبيق يعرض شريط «يوجد إصدار جديد — تحديث الآن»، وعند التفعيل يحذف فقط الكاشات التي تبدأ بـ`pt-cache-`.
 
+## 5.1 قفل الترخيص (للمالك فقط)
+
+الحالة على السيرفر مش على الجهاز. مفيش صف = الترخيص شغّال عادي (وده الوضع الافتراضي، ومفيش أي أثر على الشاشة). صف بـ`locked = 1` = التطبيق للقراءة فقط: العرض والتقارير شغالين، والإضافة والتعديل والحذف مرفوضين.
+
+للقفل، نفّذ على قاعدة D1:
+
+```sql
+CREATE TABLE IF NOT EXISTS workspace_license (
+  workspace_id TEXT PRIMARY KEY, locked INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL
+);
+INSERT INTO workspace_license (workspace_id, locked, updated_at)
+VALUES ('<workspace-id>', 1, strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+ON CONFLICT(workspace_id) DO UPDATE SET locked = excluded.locked, updated_at = excluded.updated_at;
+```
+
+وللفتح من جديد: نفس الجملة بـ`locked = 0`، أو `DELETE FROM workspace_license WHERE workspace_id = '<workspace-id>';`.
+
+الجهاز بيعرف الحالة أول ما يفتح (من `/me`) ومع كل سحب، وبيخزّنها محليًا، فجهاز أوفلاين يفضل شغال لحد أول اتصال بالسيرفر. والسيرفر كذلك بيرفض أي رفع (`/sync/push`) وهو مقفول، فمفيش طريق يكتب من غير ما يعدّي على السيرفر.
+
 ## 6. بنية المشروع
 
 ```

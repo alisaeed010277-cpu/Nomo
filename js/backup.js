@@ -243,6 +243,14 @@ export async function latestUsableSnapshot(database) {
  * sync like any edit and never bypass the outbox.
  */
 export async function importBackup({ dbAccess, store, backupDatabase, parsed, userId, deviceId, clock, mergeOnly = false }) {
+  // An import writes the whole book, so it is refused while the licence is read-only.
+  if (store && typeof store.assertWritable === 'function') {
+    try {
+      await store.assertWritable();
+    } catch (error) {
+      return { ok: false, errors: ['validation.licenseReadOnly'], counts: {} };
+    }
+  }
   const validation = validateBackupFile(parsed);
   if (!validation.ok) return { ok: false, errors: validation.errors, counts: validation.counts };
   const currentCounts = await store.counts();

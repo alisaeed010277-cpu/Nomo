@@ -356,6 +356,9 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
       const response = await api.pull({ workspaceId: session.workspaceId, since, limit: SYNC_TIMINGS.pullLimit }, session.token);
       checkProtocol(response);
       checkWorkspace(response, session);
+      // The owner's licence travels with every pull, so a device learns about a change the
+      // next time it reaches the server, and keeps working until then.
+      if (typeof store.setLicenseLocked === 'function') await store.setLicenseLocked(response.license === 'locked');
       setServerTime(response.serverTime);
       const changes = Array.isArray(response.changes) ? response.changes : [];
       const nextSeq = Number.isFinite(response.nextSeq) ? Number(response.nextSeq) : since;
@@ -383,6 +386,11 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
       if (error.status === 401) {
         state.lastError = 'login-required';
         if (onNeedsLogin) onNeedsLogin();
+        return { retry: false };
+      }
+      if (error.status === 403 && error.code === 'license-locked') {
+        if (typeof store.setLicenseLocked === 'function') await store.setLicenseLocked(true);
+        state.lastError = 'license-locked';
         return { retry: false };
       }
       if (error.status === 403 && error.code === 'device-revoked') {
@@ -446,7 +454,11 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
         return { skipped: 'login' };
       }
       const first = pullBeforeFirstPush && !(await store.getMeta('hasSyncedBefore', false));
-      const pushed = first ? { sent: 0, skipped: 'first-pull' } : await pushAll(session);
+      // A locked licence stops writes at the door: nothing is even offered to the server.
+      const locked = typeof store.licenseLocked === 'function' ? await store.licenseLocked() : false;
+      const pushed = locked
+        ? { sent: 0, skipped: 'license-locked' }
+        : (first ? { sent: 0, skipped: 'first-pull' } : await pushAll(session));
       const pulled = await pullAll(session, { reset: first });
       if (first && onFirstPull) await onFirstPull();
       else if (pulled.applied && onRemoteData) onRemoteData(pulled);

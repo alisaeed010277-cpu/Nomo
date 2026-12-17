@@ -971,7 +971,9 @@ async function handlePull(env, request, actor, cors) {
     const safe = redact(actor.user, candidate);
     changes.push({ ...safe, serverVersion: { seq: Number(row.seq), rev: Number(row.rev), updatedAt: row.updated_at } });
   }
-  return jsonResponse({ changes, nextSeq, hasMore, workspaceId: actor.workspaceId }, 200, cors);
+  const payload = { changes, nextSeq, hasMore, workspaceId: actor.workspaceId };
+  if (await isLicenseLocked(env, actor.workspaceId)) payload.license = 'locked';
+  return jsonResponse(payload, 200, cors);
 }
 
 /* --------------------------------------------------------------- sync push */
@@ -1042,6 +1044,7 @@ async function handlePush(env, request, actor, cors) {
   if (body.workspaceId && body.workspaceId !== actor.workspaceId) {
     throw new ApiError(409, 'workspace-mismatch', { serverWorkspaceId: actor.workspaceId });
   }
+  if (await isLicenseLocked(env, actor.workspaceId)) throw new ApiError(403, 'license-locked');
   const batchId = typeof body.batchId === 'string' ? body.batchId.slice(0, 120) : '';
   if (!batchId) throw new ApiError(400, 'missing-batch-id');
   const changes = Array.isArray(body.changes) ? body.changes : null;
@@ -1751,6 +1754,31 @@ async function handlePairRedeem(env, request, cors) {
   throw new ApiError(409, 'pair-unavailable');
 }
 
+
+/* ------------------------------------------------------------------ licence */
+
+// The owner can switch a workspace to read-only from his own side. One row per workspace;
+// no row at all means a fully licensed app, which is the default and the ordinary case, so
+// an active licence adds nothing to the wire and nothing to the screen.
+const licenseSchemaReady = new WeakMap();
+
+function ensureLicenseSchema(env) {
+  const db = env.DB;
+  if (!licenseSchemaReady.has(db)) {
+    const ready = db.prepare(`CREATE TABLE IF NOT EXISTS workspace_license (
+      workspace_id TEXT PRIMARY KEY, locked INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL
+    )`).run().catch((error) => { licenseSchemaReady.delete(db); throw error; });
+    licenseSchemaReady.set(db, ready);
+  }
+  return licenseSchemaReady.get(db);
+}
+
+async function isLicenseLocked(env, workspaceId) {
+  await ensureLicenseSchema(env);
+  const row = await dbFirst(env, 'SELECT locked FROM workspace_license WHERE workspace_id = ?', workspaceId);
+  return Boolean(row && Number(row.locked) === 1);
+}
+
 /* ----------------------------------------------------- trusted-device renewal */
 
 // An actively used paired device never has to re-enter the PIN: the idle window slides
@@ -1933,13 +1961,15 @@ export default {
       }
       if (url.pathname === '/me' && request.method === 'GET') {
         const actor = await loadActor(env, request);
-        return jsonResponse({
+        const me = {
           user: actor.user,
           device: actor.device,
           workspaceId: actor.workspaceId,
           protocolVersion: SYNC_LIMITS.protocolVersion,
           minClientProtocol: SYNC_LIMITS.minClientProtocol,
-        }, 200, cors);
+        };
+        if (await isLicenseLocked(env, actor.workspaceId)) me.license = 'locked';
+        return jsonResponse(me, 200, cors);
       }
       if (url.pathname === '/sync/pull' && request.method === 'POST') {
         const actor = await loadActor(env, request);

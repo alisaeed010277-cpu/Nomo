@@ -385,7 +385,18 @@ async function ensureDemoSeed(db, store) {
   }
 }
 
+/**
+ * The owner's licence lock. Nothing shows while the licence is active: the banner appears
+ * only when the server has switched this workspace to read-only.
+ */
+function applyLicenseBanner(locked) {
+  if (locked) showBanner('license', t('backup.readOnlyBanner'), { tone: 'warning' });
+  else hideBanner('license');
+}
+
 async function afterBootTasks(db, store, backupDatabase) {
+  applyLicenseBanner(await store.licenseLocked());
+  document.addEventListener('pt:license', (event) => applyLicenseBanner(Boolean(event.detail && event.detail.locked)));
   if (state.mode === 'demo') {
     showBanner('demo', t('demo.banner'), { tone: 'info', actionLabel: t('demo.exit'), onAction: exitDemoMode });
   }

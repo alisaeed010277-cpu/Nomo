@@ -289,7 +289,33 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     return row;
   }
 
+
+  /**
+   * The licence lock. The state is the owner's, kept on the server and cached here; while it
+   * is on, nothing may be created, changed or deleted on this device. Reading is untouched.
+   */
+  let licenseLockedCache = null;
+  async function licenseLocked() {
+    if (licenseLockedCache === null) licenseLockedCache = Boolean(await getMeta('licenseLocked', false));
+    return licenseLockedCache;
+  }
+  async function setLicenseLocked(locked) {
+    const next = Boolean(locked);
+    const previous = await licenseLocked();
+    if (next === previous) return previous;
+    licenseLockedCache = next;
+    await setMeta('licenseLocked', next);
+    if (typeof document !== 'undefined') {
+      document.dispatchEvent(new CustomEvent('pt:license', { detail: { locked: next } }));
+    }
+    return previous;
+  }
+  async function assertWritable() {
+    if (await licenseLocked()) throw new StoreError('validation.licenseReadOnly');
+  }
+
   async function create(storeName, data) {
+    await assertWritable();
     const validator = STORE_VALIDATORS[storeName];
     if (validator) validator(data);
     const record = stampCreate(data);
@@ -310,6 +336,7 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
   }
 
   async function update(storeName, id, patch, options = {}) {
+    await assertWritable();
     const existing = await get(storeName, id);
     if (!existing) throw new StoreError('validation.recordNotFound');
     const merged = stampUpdate(existing, patch);
@@ -333,6 +360,7 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
   }
 
   async function remove(storeName, id, options = {}) {
+    await assertWritable();
     const existing = await get(storeName, id);
     if (!existing) throw new StoreError('validation.recordNotFound');
     if (options.confirmText !== undefined && String(options.confirmText).trim() !== String(options.expected || existing.name || existing.number || '').trim()) {
@@ -367,6 +395,7 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
   }
 
   async function createDocument(input) {
+    await assertWritable();
     const current = await settings();
     const context = {
       items: await list('items'),
@@ -402,6 +431,7 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
   }
 
   async function updateDocument(id, patch, options = {}) {
+    await assertWritable();
     const existing = await get('documents', id);
     if (!existing) throw new StoreError('validation.recordNotFound');
     const clean = { ...patch };
@@ -444,6 +474,7 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
   }
 
   async function deleteDocument(id, confirmNumber) {
+    await assertWritable();
     const existing = await get('documents', id);
     if (!existing) throw new StoreError('validation.recordNotFound');
     if (String(confirmNumber || '').trim() !== existing.number) throw new StoreError('validation.confirmMismatch');
@@ -496,10 +527,12 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
   }
 
   async function deletePayment(id, confirmAmount) {
+    await assertWritable();
     return tombstoneByAmount('payments', id, confirmAmount, (row) => `payment ${row.direction || ''} ${row.amount}`.trim());
   }
 
   async function deleteExpense(id, confirmAmount) {
+    await assertWritable();
     return tombstoneByAmount('expenses', id, confirmAmount, (row) => `expense ${row.category || ''} ${row.amount}`.trim());
   }
 
@@ -588,6 +621,7 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
   }
 
   async function saveSettings(part, patch) {
+    await assertWritable();
     // credit terms are whole days; a value that arrives as a fraction (0.35 for 35) is
     // rounded rather than stored as-is
     if (patch && (patch.creditDaysCustomer !== undefined || patch.creditDaysSupplier !== undefined)) {
@@ -826,6 +860,9 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     create,
     update,
     remove,
+    licenseLocked,
+    setLicenseLocked,
+    assertWritable,
     createDocument,
     updateDocument,
     deleteDocument,
