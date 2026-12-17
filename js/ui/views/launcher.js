@@ -89,12 +89,17 @@ export async function render(ctx) {
   // an untouched book looks exactly as it always has.
   const brandName = (settings && settings.public && settings.public.homeName) || t('app.name');
   const brandTagline = (settings && settings.public && settings.public.homeTagline) || t('app.tagline');
-  const brandLogo = (settings && settings.public && settings.public.logoDataUrl) || './assets/logo.png';
+  const clientLogo = (settings && settings.public && settings.public.logoDataUrl) || '';
+  const brandLogo = clientLogo || './assets/logo.png';
   wrapper.appendChild(el('div', { class: 'launcher__brand' },
-    el('div', { class: 'launcher__logo' },
+    // The app's own logo keeps its circle. A client's logo keeps its own shape instead: a wide
+    // wordmark cropped into a 1:1 circle shows three letters and looks broken.
+    el('div', { class: `launcher__logo${clientLogo ? ' launcher__logo--custom' : ''}` },
       el('img', { class: 'launcher__logo-img', src: brandLogo, alt: brandName })),
-    el('h1', { class: 'launcher__name' }, brandName),
-    el('p', { class: 'launcher__tagline' }, brandTagline)));
+    // dir=auto: a client whose name is written in Latin letters gets its own direction, so a
+    // trailing dot or a hyphen lands where he typed it instead of jumping to the other end.
+    el('h1', { class: 'launcher__name', dir: 'auto' }, brandName),
+    el('p', { class: 'launcher__tagline', dir: 'auto' }, brandTagline)));
 
   const grid = el('div', { class: 'launcher__grid' });
   const chequeOptions = settings ? { chequeBalanceAt: settings.private.chequeBalanceAt } : {};
