@@ -247,6 +247,10 @@ export const STORE_RULES = {
     fields: {
       businessName: 'string',
       activity: 'string',
+      // The home screen's own identity: the client's name and line instead of «نمو» and its
+      // tagline. Both are optional and empty means the app's own.
+      homeName: 'string',
+      homeTagline: 'string',
       logoDataUrl: 'text',
       phone: 'string',
       phones: 'json',

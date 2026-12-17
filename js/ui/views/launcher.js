@@ -78,13 +78,6 @@ export async function render(ctx) {
   }
   const wrapper = el('div', { class: 'launcher' });
 
-  wrapper.appendChild(el('div', { class: 'launcher__brand' },
-    el('div', { class: 'launcher__logo' },
-      el('img', { class: 'launcher__logo-img', src: './assets/logo.png', alt: t('app.name') })),
-    el('h1', { class: 'launcher__name' }, t('app.name')),
-    el('p', { class: 'launcher__tagline' }, t('app.tagline'))));
-
-  const grid = el('div', { class: 'launcher__grid' });
   let dataset = null;
   try {
     dataset = await ctx.store.loadDataset();
@@ -92,6 +85,18 @@ export async function render(ctx) {
     dataset = null;
   }
   const settings = ctx.settings || (dataset ? await ctx.store.settings() : null);
+  // The block is the client's own identity when he set one, and the app's own otherwise:
+  // an untouched book looks exactly as it always has.
+  const brandName = (settings && settings.public && settings.public.homeName) || t('app.name');
+  const brandTagline = (settings && settings.public && settings.public.homeTagline) || t('app.tagline');
+  const brandLogo = (settings && settings.public && settings.public.logoDataUrl) || './assets/logo.png';
+  wrapper.appendChild(el('div', { class: 'launcher__brand' },
+    el('div', { class: 'launcher__logo' },
+      el('img', { class: 'launcher__logo-img', src: brandLogo, alt: brandName })),
+    el('h1', { class: 'launcher__name' }, brandName),
+    el('p', { class: 'launcher__tagline' }, brandTagline)));
+
+  const grid = el('div', { class: 'launcher__grid' });
   const chequeOptions = settings ? { chequeBalanceAt: settings.private.chequeBalanceAt } : {};
   for (const division of launcherTiles()) {
     const isConsolidated = division === 'consolidated';

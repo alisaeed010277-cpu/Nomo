@@ -24,6 +24,9 @@ import { t } from './i18n/ar.js';
 const MODE_KEY = 'pt-mode';
 const THEME_KEY = 'pt-theme';
 
+/** The router's shared context; its settings are replaced when a pull carries new ones. */
+let routerBaseContext = null;
+
 const state = {
   mode: 'real',
   store: null,
@@ -115,9 +118,7 @@ export async function boot() {
   await ensureDemoSeed(db, store);
 
   buildShell();
-  state.router = createRouter({
-    container: document.getElementById('view'),
-    baseContext: {
+  const baseContext = {
       store,
       session: state.session,
       settings: state.settings,
@@ -141,7 +142,13 @@ export async function boot() {
         openSearch: openGlobalSearch,
         requestPersistenceOnce,
       },
-    },
+  };
+  // Kept so a settings row pulled from another device can replace the snapshot the open
+  // screens were drawn with, instead of leaving them on boot-time values.
+  routerBaseContext = baseContext;
+  state.router = createRouter({
+    container: document.getElementById('view'),
+    baseContext,
     onRouteChange: (route) => {
       document.body.dataset.division = route.division;
       highlightNav(route);
@@ -170,7 +177,7 @@ async function setupSync(db, store) {
       if (state.router && parseRoute(location.hash).view === 'sync' && !document.querySelector('.sheet, .sync-overlay')) state.router.refresh();
     }) : null,
     pullBeforeFirstPush: true,
-    onFirstPull: async () => { await seedWorkspaceDefaults(store); state.router.refresh(); },
+    onFirstPull: async () => { await seedWorkspaceDefaults(store); await applyPulledSettings(); state.router.refresh(); },
     onRemoteData: queueRemoteViewRefresh,
     // A dead session is the one thing that must reach the person: the PIN screen is the
     // only way back, so never leave a device sitting on a stopped pill.
@@ -215,20 +222,50 @@ async function setupSync(db, store) {
 const liveBusinessViews = new Set(['dashboard', 'sales', 'purchases', 'returns', 'compensations',
   'documents', 'customers', 'suppliers', 'parties', 'items', 'item', 'payments', 'accounts', 'cheques', 'expenses']);
 let pendingRemoteView;
-function queueRemoteViewRefresh() {
+let pendingSettingsRefresh = false;
+function queueRemoteViewRefresh(pulled) {
   pendingRemoteView = location.hash;
+  if (pulled && pulled.settingsChanged) pendingSettingsRefresh = true;
   requestAnimationFrame(flushRemoteViewRefresh);
 }
 
+/** Nothing is repainted over a sheet, a draft, a filter in use, or a hidden tab. */
+function quietToRepaint() {
+  return !(document.hidden || document.querySelector('.sheet, .sync-overlay')
+    || document.activeElement?.matches('input, select, textarea, [contenteditable]')
+    || [...document.querySelectorAll('#view .filters input, #view .filters select')].some((field) => field.value));
+}
+
+/**
+ * A settings row that arrived from another device (company name, logo, tagline, categories,
+ * theme) must reach the open screen: views read settings from the router context, so the
+ * context is replaced too. Returns whether anything actually differs from what is on screen.
+ */
+async function applyPulledSettings() {
+  if (!state.store) return false;
+  const before = JSON.stringify(state.settings);
+  const fresh = await reloadSettings();
+  if (routerBaseContext) routerBaseContext.settings = fresh;
+  return JSON.stringify(fresh) !== before;
+}
+
 async function flushRemoteViewRefresh() {
-  if (!pendingRemoteView || !state.router) return;
+  if (!state.router) return;
+  if (pendingSettingsRefresh && quietToRepaint()) {
+    pendingSettingsRefresh = false;
+    if (await applyPulledSettings()) {
+      const top = window.scrollY;
+      pendingRemoteView = null;
+      await state.router.refresh();
+      if (top) window.scrollTo(0, top);
+    }
+  }
+  if (!pendingRemoteView) return;
   if (pendingRemoteView !== location.hash || !liveBusinessViews.has(parseRoute(location.hash).view)) {
     pendingRemoteView = null;
     return;
   }
-  if (document.hidden || document.querySelector('.sheet, .sync-overlay')
-    || document.activeElement?.matches('input, select, textarea, [contenteditable]')
-    || [...document.querySelectorAll('#view .filters input, #view .filters select')].some((field) => field.value)) return;
+  if (!quietToRepaint()) return;
   const hash = pendingRemoteView;
   pendingRemoteView = null;
   const top = window.scrollY;
@@ -236,7 +273,7 @@ async function flushRemoteViewRefresh() {
   if (location.hash === hash && top) window.scrollTo(0, top);
 }
 for (const event of ['focusout', 'input', 'pt:sheet-closed', 'visibilitychange']) {
-  document.addEventListener(event, () => { if (pendingRemoteView) requestAnimationFrame(flushRemoteViewRefresh); });
+  document.addEventListener(event, () => { if (pendingRemoteView || pendingSettingsRefresh) requestAnimationFrame(flushRemoteViewRefresh); });
 }
 
 let loginOverlay = null;

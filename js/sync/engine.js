@@ -314,6 +314,7 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
       const pendingKeys = new Set(outbox.filter((row) => !row.rejected).map((row) => recordKey(row.store, row.recordId)));
       let applied = 0;
       let keptLocal = 0;
+      let settingsChanged = false;
       for (const change of changes) {
         const rule = storeRule(change.store);
         if (!rule || !change.body || change.body.id !== change.id) continue;
@@ -338,10 +339,13 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
         }
         await tx.put(change.store, body);
         await tx.put('recordSync', { id: `${change.store}:${change.id}`, store: change.store, recordId: change.id, seq: Number(change.seq) || 0 });
+        // The two settings rows decide what the open screen looks like, so the caller is told
+        // a pull carried one: a device that is already running must repaint, not wait for a reload.
+        if (change.store === 'settings') settingsChanged = true;
         applied += 1;
       }
       await tx.put('meta', { key: 'syncCursor', value: Number(nextSeq) || 0 });
-      return { applied, keptLocal };
+      return { applied, keptLocal, settingsChanged };
     });
   }
 
@@ -352,6 +356,7 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
     let applied = 0;
     let keptLocal = 0;
     let pages = 0;
+    let settingsChanged = false;
     for (let guard = 0; guard < SYNC_TIMINGS.maxPullPages; guard += 1) {
       const response = await api.pull({ workspaceId: session.workspaceId, since, limit: SYNC_TIMINGS.pullLimit }, session.token);
       checkProtocol(response);
@@ -365,6 +370,7 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
       const page = await applyPage(changes, nextSeq);
       applied += page.applied;
       keptLocal += page.keptLocal;
+      settingsChanged = settingsChanged || page.settingsChanged;
       since = nextSeq;
       pages += 1;
       state.applied = applied;
@@ -378,7 +384,7 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
     await store.refreshDerivedStores();
     await store.setMeta('hasSyncedBefore', true);
     state.initialDone = true;
-    return { applied, keptLocal, pages };
+    return { applied, keptLocal, pages, settingsChanged };
   }
 
   async function handleError(error) {

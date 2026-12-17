@@ -32,6 +32,10 @@ export const DEFAULT_STAMP = '1970-01-01T00:00:00.000Z';
 export const DEFAULT_SETTINGS = {
   public: {
     businessName: 'تجارة مستلزمات الدواجن',
+    // The home screen's own identity. Empty means the app's own name and tagline, which is
+    // exactly what a fresh book shows today.
+    homeName: '',
+    homeTagline: '',
     activity: 'الكتاكيت والعلف والأدوية',
     logoDataUrl: '',
     phone: '',

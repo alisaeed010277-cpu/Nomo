@@ -49,16 +49,21 @@ export async function render(ctx) {
   const logoPicker = el('label', { class: 'file-picker', for: 'logo-file-input' },
     el('span', { class: 'file-picker__button' }, t('settings.chooseLogo')),
     logoFileName);
-  logoInput.addEventListener('change', () => {
+  logoInput.addEventListener('change', async () => {
     const file = logoInput.files && logoInput.files[0];
     if (!file) return;
     logoFileName.textContent = file.name;
-    const reader = new FileReader();
-    reader.onload = () => {
-      settings.public.logoDataUrl = String(reader.result);
+    // The logo is shrunk before it is stored: the settings row syncs to every device, so an
+    // untouched 3 MB photo would travel forever. PNG keeps its transparency, everything else
+    // becomes JPEG, and the result is capped well under the sync budget.
+    try {
+      const prepared = await prepareLogo(file);
+      settings.public.logoDataUrl = prepared.dataUrl;
       renderLogo();
-    };
-    reader.readAsDataURL(file);
+    } catch (error) {
+      const key = error && typeof error.message === 'string' && error.message.startsWith('logo.') ? error.message : 'logo.read';
+      toast(t(key), { tone: 'danger' });
+    }
   });
 
   body.appendChild(card({
@@ -70,6 +75,26 @@ export async function render(ctx) {
       field({ label: t('settings.address'), control: addressInput }),
       field({ label: t('settings.logo'), control: frag(logoInput, logoPicker), hint: t('settings.logoHint') }),
       logoPreview,
+      el('div', { class: 'row-actions' },
+        button({
+          label: t('settings.removeLogo'),
+          tone: 'ghost',
+          onClick: () => {
+            settings.public.logoDataUrl = '';
+            logoFileName.textContent = t('settings.noFileChosen');
+            renderLogo();
+          },
+        })),
+      el('div', { class: 'grid-2' },
+        field({
+          label: t('settings.homeName'),
+          control: textInput({ value: settings.public.homeName || '', placeholder: t('app.name'), onInput: (value) => { settings.public.homeName = value; } }),
+        }),
+        field({
+          label: t('settings.homeTagline'),
+          control: textInput({ value: settings.public.homeTagline || '', placeholder: t('app.tagline'), onInput: (value) => { settings.public.homeTagline = value; } }),
+        })),
+      el('p', { class: 'muted' }, t('settings.homeHint')),
       el('div', { class: 'row-actions' },
         button({
           label: t('common.save'),
