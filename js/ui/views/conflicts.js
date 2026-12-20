@@ -17,7 +17,6 @@ import { getSession } from '../../auth/session.js';
 import { toast } from '../toast.js';
 import { dateTime } from '../format.js';
 import { listRejected, retryRejected, discardRejected, discardAllRejected } from '../../sync/outbox.js';
-import { syncedNow } from '../../sync/clock.js';
 import { navigate } from '../../router.js';
 
 export const MILESTONE = 2;
@@ -152,39 +151,33 @@ async function dismissConflict({ ctx, conflict }) {
   }
 }
 
-/** Puts a version back as a normal, queued edit. */
+/**
+ * Puts a version back as a normal, queued edit, through the store's commit layer —
+ * never a direct database write. Restoring a sale therefore passes the same stock
+ * check as creating or editing one: if the losing version sells more than is on hand
+ * (counting what the current version of the same invoice already holds), the restore
+ * is refused with the item, the available and the requested quantity, nothing is
+ * written, and the conflict is NOT dismissed — it stays listed so the owner can buy
+ * first and restore it later.
+ */
 async function restoreVersion({ ctx, store, conflict, which }) {
   const body = which === 'losing' ? conflict.losingBody : conflict.winningBody;
   if (!body) return;
-  const storeName = conflict.store;
-  const existing = await store.db.get(storeName, conflict.recordId);
-  const now = syncedNow();
-  const record = {
-    ...body,
-    id: conflict.recordId,
-    createdAt: (existing && existing.createdAt) || body.createdAt || now,
-    createdBy: (existing && existing.createdBy) || body.createdBy || store.userId,
-    updatedAt: now,
-    updatedBy: store.userId,
-    deviceId: store.deviceId,
-    deletedAt: null,
-    rev: ((existing && existing.rev) || 0) + 1,
-  };
-  await store.db.tx([storeName, 'outbox', 'auditLog'], 'readwrite', async (tx) => {
-    await tx.put(storeName, record);
-    // `restore` tells the Worker this is a deliberate resurrection: a plain edit cannot bring a
-    // deleted record back, only this path can.
-    await tx.put('outbox', { ...store.outboxRow(storeName, record, 'put'), restore: true });
-    await store.auditInside(tx, {
-      action: 'update',
-      entity: storeName,
-      entityId: record.id,
-      division: record.division || null,
-      summary: `restore ${storeName}: ${record.name || record.number || record.id}`,
-      before: existing || null,
-    });
-  });
-  store.invalidate();
+  try {
+    await store.restoreConflictVersion(conflict.store, conflict.recordId, body);
+  } catch (error) {
+    const errors = (error && error.details && error.details.errors) || [];
+    const shortage = errors.find((row) => row.code === 'validation.insufficientStock');
+    if (shortage) {
+      toast(t('conflicts.restoreRefusedStock', shortage.params || {}), { tone: 'error', duration: 8000 });
+    } else if (errors.length) {
+      const first = errors[0];
+      toast(t(first.code, { ...(first.params || {}), line: Number.isInteger(first.index) ? first.index + 1 : '' }), { tone: 'error', duration: 8000 });
+    } else {
+      toast(t((error && error.code) || 'conflicts.errorHint'), { tone: 'error' });
+    }
+    return;
+  }
   try {
     const session = getSession();
     await api.dismissConflict(conflict.id, session.token);

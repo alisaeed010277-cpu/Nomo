@@ -92,7 +92,7 @@ async function push(token, changes, batchId = `b-${Math.random().toString(16).sl
   return call(server.base, '/sync/push', {
     method: 'POST',
     token,
-    body: { batchId, workspaceId: owner.workspaceId, changes },
+    body: { protocolVersion: 4, batchId, workspaceId: owner.workspaceId, changes },
   });
 }
 
@@ -100,7 +100,7 @@ async function pull(token, since = 0, limit = 500) {
   return call(server.base, '/sync/pull', {
     method: 'POST',
     token,
-    body: { workspaceId: owner.workspaceId, since, limit },
+    body: { protocolVersion: 4, workspaceId: owner.workspaceId, since, limit },
   });
 }
 
@@ -385,6 +385,70 @@ test('two documents cannot share a number', async () => {
   assert.equal(otherDivision.body.results[0].status, 'applied');
 });
 
+test('the server refuses a sale beyond the stock on hand (3.3.6)', async () => {
+  const item = {
+    id: 'item-stock', division: 'feed', name: 'علف', nameNormalized: 'علف', baseUnit: 'شيكارة',
+    altUnits: [{ name: 'طن', factor: 20.5 }], defaultSalePrice: 1050, defaultCost: 975,
+    minStock: 0, tracksStock: true, active: true, attrs: { bagsPerTon: 20.5, packWeightKg: 48.78 },
+    createdAt: CREATED_AT, updatedAt: stamp(), createdBy: 'user_owner', updatedBy: 'user_owner',
+    deviceId: 'device-a', deletedAt: null, rev: 1,
+  };
+  const stockLine = (qty3, unit) => [{ itemId: 'item-stock', index: 0, qty3, unit, unitPrice: 1050, discountType: 'amount', discountValue: 0, lotNo: '', expiry: '' }];
+  // Item, its purchase (2 tons = 41 sacks at the fractional factor) and the sale of
+  // exactly those 41 sacks land in one batch: the purchase in the same batch counts.
+  const batch = await push(owner.token, [
+    { store: 'items', id: 'item-stock', baseSeq: 0, deleted: false, body: item },
+    { store: 'documents', id: 'doc-buy', baseSeq: 0, deleted: false, body: documentBody('doc-buy', 'FD-P-A-9001', { type: 'purchase', lines: stockLine(2000, 'طن') }) },
+    { store: 'documents', id: 'doc-sell', baseSeq: 0, deleted: false, body: documentBody('doc-sell', 'FD-S-A-9001', { lines: stockLine(41000, 'شيكارة') }) },
+  ]);
+  assert.deepEqual(batch.body.results.map((row) => row.status), ['applied', 'applied', 'applied']);
+  const saleSeq = batch.body.results[2].seq;
+
+  // Nothing left: one more sack is refused and never reaches the book.
+  const over = await push(owner.token, [
+    { store: 'documents', id: 'doc-over', baseSeq: 0, deleted: false, body: documentBody('doc-over', 'FD-S-A-9002', { lines: stockLine(1000, 'شيكارة') }) },
+  ]);
+  assert.equal(over.body.results[0].status, 'rejected');
+  assert.equal(over.body.results[0].reason, 'insufficient-stock');
+  const pulled = await pull(owner.token, 0, 500);
+  assert.equal(pulled.body.changes.some((change) => change.id === 'doc-over'), false);
+
+  // Editing the sold invoice up is refused; re-saving it as-is is fine.
+  const grown = await push(owner.token, [
+    { store: 'documents', id: 'doc-sell', baseSeq: saleSeq, deleted: false, body: documentBody('doc-sell', 'FD-S-A-9001', { lines: stockLine(42000, 'شيكارة'), rev: 2, updatedAt: new Date(Date.now() + 5000).toISOString() }) },
+  ]);
+  assert.equal(grown.body.results[0].status, 'rejected');
+  assert.equal(grown.body.results[0].reason, 'insufficient-stock');
+  const same = await push(owner.token, [
+    { store: 'documents', id: 'doc-sell', baseSeq: saleSeq, deleted: false, body: documentBody('doc-sell', 'FD-S-A-9001', { lines: stockLine(41000, 'شيكارة'), notes: 'ملاحظة', rev: 2, updatedAt: new Date(Date.now() + 6000).toISOString() }) },
+  ]);
+  assert.equal(same.body.results[0].status, 'applied');
+
+  // A crafted sale with a negative line (15 − 6 nets to 9) is refused outright:
+  // line quantities are always positive, the sign comes from the document type.
+  const crafted = await push(owner.token, [
+    {
+      store: 'documents', id: 'doc-negative', baseSeq: 0, deleted: false,
+      body: documentBody('doc-negative', 'FD-S-A-9003', {
+        lines: [
+          { itemId: 'item-stock', index: 0, qty3: 15000, unit: 'شيكارة', unitPrice: 1050, discountType: 'amount', discountValue: 0, lotNo: '', expiry: '' },
+          { itemId: 'item-stock', index: 1, qty3: -6000, unit: 'شيكارة', unitPrice: 1050, discountType: 'amount', discountValue: 0, lotNo: '', expiry: '' },
+        ],
+      }),
+    },
+  ]);
+  assert.equal(crafted.body.results[0].status, 'rejected');
+  assert.equal(crafted.body.results[0].reason, 'invalid-field:lines');
+  const afterCrafted = await pull(owner.token, 0, 500);
+  assert.equal(afterCrafted.body.changes.some((change) => change.id === 'doc-negative'), false);
+
+  // A legitimate return — a positive quantity coming back — is not affected.
+  const returned = await push(owner.token, [
+    { store: 'documents', id: 'doc-return', baseSeq: 0, deleted: false, body: documentBody('doc-return', 'FD-SR-A-9001', { type: 'saleReturn', lines: stockLine(1000, 'شيكارة') }) },
+  ]);
+  assert.equal(returned.body.results[0].status, 'applied');
+});
+
 test('payload limits: 200 changes and 1 MB per push', async () => {
   const tooMany = [];
   for (let index = 0; index < 201; index += 1) {
@@ -397,7 +461,7 @@ test('payload limits: 200 changes and 1 MB per push', async () => {
   const huge = await call(server.base, '/sync/push', {
     method: 'POST',
     token: owner.token,
-    body: { batchId: 'huge', workspaceId: owner.workspaceId, changes: [{ store: 'parties', id: 'big', baseSeq: 0, deleted: false, body: partyBody('big', { notes: 'x'.repeat(1100000) }) }] },
+    body: { protocolVersion: 4, batchId: 'huge', workspaceId: owner.workspaceId, changes: [{ store: 'parties', id: 'big', baseSeq: 0, deleted: false, body: partyBody('big', { notes: 'x'.repeat(1100000) }) }] },
   });
   assert.equal(huge.status, 413);
   assert.equal(huge.body.error, 'payload-too-large');
@@ -649,7 +713,7 @@ test('a disabled user is refused everywhere, with no new login', async () => {
   const after = await call(server.base, '/me', { token: memberToken });
   assert.equal(after.status, 401);
   const pull = await call(server.base, '/sync/pull', {
-    method: 'POST', token: memberToken, body: { protocolVersion: 3, sinceSeq: 0 },
+    method: 'POST', token: memberToken, body: { protocolVersion: 4, sinceSeq: 0 },
   });
   assert.equal(pull.status, 401);
 });

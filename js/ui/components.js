@@ -1,7 +1,7 @@
 // Small DOM building blocks shared by every view. No framework, no remote assets.
 
 import { t } from '../i18n/ar.js';
-import { parseScaled, toWesternDigits, divRoundHalfUp } from '../domain/money.js';
+import { parseScaled, toWesternDigits, divRoundHalfUp, displayFromScaled, displayWhileTyping } from '../domain/money.js';
 import { digits as formatDigits, dateTextFromIso, parseDateText, groupDateDigits } from './format.js';
 import { openSheet, closeTopSheet, closeSheetSilently } from './sheet.js';
 
@@ -120,22 +120,6 @@ function digitsOnly(text, max) {
   return max ? western.slice(0, max) : western;
 }
 
-function groupInteger(text) {
-  return String(text).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
-}
-
-function displayFromScaled(value, scale) {
-  // Blank by default: a new numeric field must never start at 0.
-  if (value === null || value === undefined || value === '') return '';
-  const negative = value < 0;
-  const abs = Math.abs(Math.trunc(value));
-  const factor = scale === 3 ? 1000 : 100;
-  const whole = Math.floor(abs / factor);
-  const fraction = String(abs % factor).padStart(scale, '0').replace(/0+$/, '');
-  const body = fraction ? `${groupInteger(whole)}.${fraction}` : groupInteger(whole);
-  return negative ? `-${body}` : body;
-}
-
 /**
  * Numeric input: blank by default, decimal keypad, thousands separators while typing,
  * select all on focus. onChange receives an integer in the given scale (piasters or qty3).
@@ -160,9 +144,11 @@ export function numberInput({ value, onChange, scale = 2, placeholder, id, onEnt
   input.addEventListener('input', () => {
     const raw = input.value;
     const caret = input.selectionStart || raw.length;
-    const digitsBefore = toWesternDigits(raw.slice(0, caret)).replace(/[^0-9.]/g, '').length;
-    const parsed = emit(raw);
-    const next = displayFromScaled(parsed, scale);
+    const digitsBefore = toWesternDigits(raw.slice(0, caret)).replace(/\u066B/g, '.').replace(/[^0-9.]/g, '').length;
+    const next = displayWhileTyping(raw, scale);
+    // Parse what is shown, not the raw keystrokes: the fraction is already capped at
+    // `scale` digits there, so the value never rounds away from the visible text.
+    emit(next);
     if (next !== raw) {
       input.value = next;
       let seen = 0;

@@ -224,7 +224,7 @@ async function serverSnapshot(token) {
   const rows = [];
   let since = 0;
   for (let guard = 0; guard < 200; guard += 1) {
-    const page = await call(server.base, '/sync/pull', { method: 'POST', token, body: { since, limit: 200 } });
+    const page = await call(server.base, '/sync/pull', { method: 'POST', token, body: { protocolVersion: 4, since, limit: 200 } });
     assert.equal(page.status, 200, `pull failed: ${JSON.stringify(page.body)}`);
     for (const change of page.body.changes) {
       if (change.store === 'settings') continue;

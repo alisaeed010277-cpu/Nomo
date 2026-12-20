@@ -5,7 +5,7 @@ import { SYNCED_STORES, SCHEMA_VERSION } from './db.js';
 import { normalizeArabic } from './domain/search.js';
 import { computeDocumentTotals } from './domain/ledger.js';
 import { computePartyBalances, computeAccountBalances } from './domain/ledger.js';
-import { replayStock } from './domain/stock.js';
+import { replayStock, stockShortages, STOCK_OUT_TO_CUSTOMER } from './domain/stock.js';
 import { DOCUMENT_TYPE_CODE, DIVISION_IDS, DIVISIONS, SHARED } from './config/divisions.js';
 import { makeAuditRow } from './audit.js';
 import { unitsForItem } from './domain/qty.js';
@@ -53,7 +53,11 @@ export const DEFAULT_SETTINGS = {
   },
   private: {
     theme: 'auto',
-    negativeStockAllowed: true,
+    // Selling without stock is closed (owner's decision, 2026-12-20): the store refuses
+    // any sale beyond the available quantity. The field stays in the synced shape so
+    // older devices' settings rows still validate, but it is always false now and
+    // nothing reads it to allow a sale.
+    negativeStockAllowed: false,
     chicksDefaultTracksStock: true,
     nearExpiryThresholds: [30, 60, 90],
     // M3 credit terms (brief 3.2): customers 35 days, suppliers 30, both editable.
@@ -103,6 +107,29 @@ const STORE_VALIDATORS = {
     if (!data.name || !String(data.name).trim()) throw new StoreError('validation.itemNameRequired');
     if (!DIVISION_IDS.includes(data.division)) throw new StoreError('validation.divisionRequired');
     if (!data.baseUnit) throw new StoreError('validation.baseUnitRequired');
+    // Prices are integer piasters, so a fractional price (10.50) is stored exactly;
+    // anything that is not a non-negative integer here is a bug upstream, not a price.
+    for (const key of ['defaultSalePrice', 'defaultCost']) {
+      const value = data[key];
+      if (value !== undefined && value !== null && (!Number.isInteger(value) || value < 0)) {
+        throw new StoreError('validation.itemPriceInvalid');
+      }
+    }
+    // «عدد الشكاير في الطن» and «وزن الشيكارة» accept whole and fractional values
+    // (20 and 20.5 alike); zero or absent means "not set", negative is refused.
+    const attrs = data.attrs || {};
+    for (const key of ['bagsPerTon', 'packWeightKg', 'packSize']) {
+      const value = attrs[key];
+      if (value !== undefined && value !== null && value !== ''
+        && (typeof value !== 'number' || !Number.isFinite(value) || value < 0)) {
+        throw new StoreError('validation.itemAttrInvalid');
+      }
+    }
+    for (const unit of data.altUnits || []) {
+      if (!unit || typeof unit.factor !== 'number' || !Number.isFinite(unit.factor) || unit.factor <= 0) {
+        throw new StoreError('validation.itemAttrInvalid');
+      }
+    }
   },
   accounts(data) {
     if (!data.name || !String(data.name).trim()) throw new StoreError('validation.accountNameRequired');
@@ -149,7 +176,9 @@ export function validateDocument(input, context = {}) {
   const items = context.items || [];
   const parties = context.parties || [];
   const options = context.options || {};
-  const push = (list, code, field, index) => list.push({ code, field, index: index === undefined ? null : index });
+  const push = (list, code, field, index, params) => list.push({
+    code, field, index: index === undefined ? null : index, ...(params ? { params } : {}),
+  });
   if (!DIVISION_IDS.includes(input.division)) push(errors, 'validation.divisionRequired', 'division');
   if (!DOCUMENT_TYPE_CODE[input.type]) push(errors, 'validation.typeRequired', 'type');
   if (!input.date) push(errors, 'validation.dateRequired', 'date');
@@ -190,6 +219,23 @@ export function validateDocument(input, context = {}) {
     push(errors, 'validation.methodRequired', 'paidMethod');
   }
   if (input.paidNow && (!Number.isInteger(input.paidNow) || input.paidNow < 0)) push(errors, 'validation.amountRequired', 'paidNow');
+  // No sale without stock. The caller passes the live documents (and, on an edit, the
+  // document being edited) so the check sees the real on-hand quantity; without them
+  // there is nothing to check against and the store's commit-time re-check decides.
+  if (Array.isArray(context.documents) && errors.length === 0) {
+    for (const shortage of stockShortages({
+      documents: context.documents,
+      items,
+      candidate: input,
+      original: context.original || null,
+    })) {
+      push(errors, 'validation.insufficientStock', 'lines', null, {
+        item: shortage.itemName,
+        available: shortage.availableText,
+        requested: shortage.requestedText,
+      });
+    }
+  }
   return { ok: errors.length === 0, errors, warnings };
 }
 
@@ -318,12 +364,74 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     if (await licenseLocked()) throw new StoreError('validation.licenseReadOnly');
   }
 
+  /**
+   * Commit-time stock re-check, run INSIDE the write transaction so two tabs (or a
+   * tab and a sync pull) cannot both pass a stale pre-check and oversell together.
+   * Throwing here aborts the transaction: no document, no number consumed, no outbox
+   * row, no audit row — the refused sale leaves no trace in stock, treasury or the
+   * customer's balance.
+   */
+  async function assertStockInsideTx(tx, candidate, original) {
+    if (!candidate) return;
+    // Every document line quantity is positive; the sign comes from the document type
+    // (a return is a positive quantity coming back). A non-positive line can only arrive
+    // through a crafted body — a restored conflict version or a hand-made sync push —
+    // where it would mask an oversell in the aggregation (sell 15, line −6, net 9), or
+    // invent stock (a purchase return of −100). Refuse it at commit, for every type,
+    // exactly as validateDocument already refuses it in the editor.
+    const badLines = (Array.isArray(candidate.lines) ? candidate.lines : [])
+      .map((line, index) => ({ line, index }))
+      .filter(({ line }) => !line || !Number.isInteger(line.qty3) || line.qty3 <= 0);
+    if (badLines.length) {
+      throw new StoreError('validation.documentInvalid', {
+        ok: false,
+        warnings: [],
+        errors: badLines.map(({ index }) => ({
+          code: 'validation.qtyRequired',
+          field: 'lines',
+          index,
+        })),
+      });
+    }
+    if (!STOCK_OUT_TO_CUSTOMER.includes(candidate.type)) return;
+    const [documents, items] = await Promise.all([
+      tx.getAll('documents'),
+      tx.getAll('items'),
+    ]);
+    const shortages = stockShortages({
+      documents: documents.filter((row) => !row.deletedAt),
+      items: items.filter((row) => !row.deletedAt),
+      candidate,
+      original: original || null,
+    });
+    if (shortages.length) {
+      throw new StoreError('validation.documentInvalid', {
+        ok: false,
+        warnings: [],
+        errors: shortages.map((shortage) => ({
+          code: 'validation.insufficientStock',
+          field: 'lines',
+          index: null,
+          params: {
+            item: shortage.itemName,
+            available: shortage.availableText,
+            requested: shortage.requestedText,
+          },
+        })),
+      });
+    }
+  }
+
   async function create(storeName, data) {
     await assertWritable();
     const validator = STORE_VALIDATORS[storeName];
     if (validator) validator(data);
     const record = stampCreate(data);
-    await db.tx([storeName, 'outbox', 'auditLog'], 'readwrite', async (tx) => {
+    const txStores = storeName === 'documents'
+      ? [storeName, 'outbox', 'auditLog', 'items']
+      : [storeName, 'outbox', 'auditLog'];
+    await db.tx(txStores, 'readwrite', async (tx) => {
+      if (storeName === 'documents') await assertStockInsideTx(tx, record, null);
       await tx.put(storeName, record);
       await tx.put('outbox', outboxRow(storeName, record, 'put'));
       await auditInside(tx, {
@@ -346,7 +454,11 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     const merged = stampUpdate(existing, patch);
     const validator = STORE_VALIDATORS[storeName];
     if (validator) validator(merged);
-    await db.tx([storeName, 'outbox', 'auditLog'], 'readwrite', async (tx) => {
+    const txStores = storeName === 'documents'
+      ? [storeName, 'outbox', 'auditLog', 'items']
+      : [storeName, 'outbox', 'auditLog'];
+    await db.tx(txStores, 'readwrite', async (tx) => {
+      if (storeName === 'documents') await assertStockInsideTx(tx, merged, existing);
       await tx.put(storeName, merged);
       await tx.put('outbox', outboxRow(storeName, merged, 'put'));
       await auditInside(tx, {
@@ -404,13 +516,15 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     const context = {
       items: await list('items'),
       parties: await list('parties'),
+      documents: await list('documents'),
       options: { medsExpiryRequired: current.private.medsExpiryRequired !== false, ...(input.__options || {}) },
     };
     const payload = { ...input };
     delete payload.__options;
     const validation = validateDocument(payload, context);
     if (!validation.ok) throw new StoreError('validation.documentInvalid', validation);
-    const record = await db.tx(['documents', 'outbox', 'auditLog', 'meta'], 'readwrite', async (tx) => {
+    const record = await db.tx(['documents', 'outbox', 'auditLog', 'meta', 'items'], 'readwrite', async (tx) => {
+      await assertStockInsideTx(tx, payload, null);
       const number = await nextNumberInTx(tx, payload.division, payload.type);
       const created = stampCreate({
         ...payload,
@@ -451,6 +565,8 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     const validation = validateDocument(merged, {
       items: await list('items'),
       parties: await list('parties'),
+      documents: await list('documents'),
+      original: existing,
       options: {
         allowMissingLot: true,
         medsExpiryRequired: current.private.medsExpiryRequired !== false,
@@ -458,7 +574,8 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
       },
     });
     if (!validation.ok) throw new StoreError('validation.documentInvalid', validation);
-    const record = await db.tx(['documents', 'outbox', 'auditLog'], 'readwrite', async (tx) => {
+    const record = await db.tx(['documents', 'outbox', 'auditLog', 'items'], 'readwrite', async (tx) => {
+      await assertStockInsideTx(tx, merged, existing);
       const updated = stampUpdate(existing, clean);
       await tx.put('documents', updated);
       await tx.put('outbox', outboxRow('documents', updated, 'put'));
@@ -498,6 +615,59 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     invalidate();
     notifySaved();
     return tombstone;
+  }
+
+  /**
+   * Puts a losing conflict version back as a normal, queued edit — through the same
+   * commit layer as every other write. A restored sale (or compensation) passes the
+   * same in-transaction stock check as a new or edited invoice: lines aggregated,
+   * tons converted, and the quantity the current version of this same document already
+   * has out counts as available to it, so a legitimate restore is not refused for stock
+   * its own current version is holding. A refused restore aborts the transaction —
+   * no document, outbox or audit row changes — and the caller leaves the conflict
+   * listed, so the version can be restored later once stock covers it. A tombstoned
+   * current version holds no stock, so resurrecting a sale over it gets no floor.
+   */
+  async function restoreConflictVersion(storeName, recordId, body) {
+    await assertWritable();
+    if (!body || typeof body !== 'object') throw new StoreError('validation.recordNotFound');
+    const txStores = storeName === 'documents'
+      ? [storeName, 'outbox', 'auditLog', 'items']
+      : [storeName, 'outbox', 'auditLog'];
+    const record = await db.tx(txStores, 'readwrite', async (tx) => {
+      const existing = await tx.get(storeName, recordId);
+      const timestamp = now();
+      const restored = {
+        ...body,
+        id: recordId,
+        createdAt: (existing && existing.createdAt) || body.createdAt || timestamp,
+        createdBy: (existing && existing.createdBy) || body.createdBy || userId,
+        updatedAt: timestamp,
+        updatedBy: userId,
+        deviceId,
+        deletedAt: null,
+        rev: ((existing && existing.rev) || 0) + 1,
+      };
+      if (storeName === 'documents') {
+        await assertStockInsideTx(tx, restored, existing && !existing.deletedAt ? existing : null);
+      }
+      await tx.put(storeName, restored);
+      // `restore` tells the Worker this is a deliberate resurrection: a plain edit cannot
+      // bring a deleted record back, only this path can.
+      await tx.put('outbox', { ...outboxRow(storeName, restored, 'put'), restore: true });
+      await auditInside(tx, {
+        action: 'update',
+        entity: storeName,
+        entityId: restored.id,
+        division: restored.division || null,
+        summary: `restore ${storeName}: ${restored.name || restored.number || restored.id}`,
+        before: existing || null,
+      });
+      return restored;
+    });
+    invalidate();
+    notifySaved();
+    return record;
   }
 
   /**
@@ -609,6 +779,9 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
       private: {
         ...DEFAULT_SETTINGS.private,
         ...(privateRow || {}),
+        // Closed for good: a settings row written before the rule (or by an older
+        // device) may still say true; it must never reopen selling without stock.
+        negativeStockAllowed: false,
         categories: {
           shared: (privateRow && privateRow.categories && privateRow.categories.shared) || DEFAULT_SETTINGS.private.categories.shared,
           direct: {
@@ -626,6 +799,9 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
 
   async function saveSettings(part, patch) {
     await assertWritable();
+    if (patch && patch.negativeStockAllowed !== undefined) {
+      patch = { ...patch, negativeStockAllowed: false };
+    }
     // credit terms are whole days; a value that arrives as a fraction (0.35 for 35) is
     // rounded rather than stored as-is
     if (patch && (patch.creditDaysCustomer !== undefined || patch.creditDaysSupplier !== undefined)) {
@@ -870,6 +1046,7 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     createDocument,
     updateDocument,
     deleteDocument,
+    restoreConflictVersion,
     deletePayment,
     deleteExpense,
     loadDataset,

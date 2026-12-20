@@ -19,14 +19,24 @@ export function unitFactor(item, unitName) {
   return found && Number(found.factor) > 0 ? Number(found.factor) : 1;
 }
 
+/**
+ * A unit factor as integer thousandths. The factor itself may be fractional —
+ * «عدد الشكاير في الطن» can be 20.5 — so it is never truncated to an integer:
+ * the old Math.trunc(factor) silently converted tons at 20 sacks instead of 20.5.
+ * Factors are entered with at most three decimals, so thousandths are exact.
+ */
+function factorMilli(item, unitName) {
+  return Math.round(unitFactor(item, unitName) * 1000);
+}
+
 /** Line quantity converted to base units, in thousandths. */
 export function toBaseQty3(item, qty3, unitName) {
-  return Math.trunc(qty3) * Math.trunc(unitFactor(item, unitName));
+  return divRoundHalfUp(Math.trunc(qty3) * factorMilli(item, unitName), 1000);
 }
 
 /** Base quantity back to a display unit. */
 export function fromBaseQty3(item, baseQty3, unitName) {
-  return divRoundHalfUp(Math.trunc(baseQty3), Math.trunc(unitFactor(item, unitName)));
+  return divRoundHalfUp(Math.trunc(baseQty3) * 1000, factorMilli(item, unitName));
 }
 
 /** qty3 -> plain string with up to three decimals, trailing zeros trimmed. */

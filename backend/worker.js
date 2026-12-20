@@ -25,7 +25,7 @@
  * Every response carries serverTime so a device can measure its clock offset.
  */
 
-const WORKER_VERSION = '3.3.0';
+const WORKER_VERSION = '3.3.6';
 
 // ===== RULES-DATA BEGIN =====
 export const SYNC_LIMITS = {
@@ -33,10 +33,12 @@ export const SYNC_LIMITS = {
   // returns minClientProtocol from /health and /me. A client below the minimum pauses
   // sync (reads and local work continue) and shows 'يلزم تحديث التطبيق'.
   // Bump minClientProtocol whenever a synced record changes shape in a way an old
-  // client could damage by writing. It ships as 2 so the deployed M2 apps keep
-  // syncing; raise it to 3 once every device runs M3.
-  minClientProtocol: 2,
-  protocolVersion: 3,
+  // client could damage by writing. Protocol 4 (3.3.6): an item's alt-unit factor may
+  // be fractional (20.5 sacks per ton) and the server refuses sales beyond the stock
+  // on hand; an older client truncates the factor and would oversell, so it must
+  // update before it syncs again.
+  minClientProtocol: 4,
+  protocolVersion: 4,
   maxChangesPerPush: 200,
   maxPushBytes: 1048576,
   maxPullLimit: 500,
@@ -310,16 +312,21 @@ const TYPE_CHECKS = {
   intArray: (value) => Array.isArray(value) && value.length <= 20 && value.every((row) => Number.isInteger(row)),
   altUnits: (value) => Array.isArray(value) && value.length <= 20 && value.every((row) => isPlainObject(row)
     && typeof row.name === 'string' && row.name.length <= 60
-    && Number.isInteger(row.factor) && row.factor > 0),
+    && typeof row.factor === 'number' && Number.isFinite(row.factor) && row.factor > 0
+    && row.factor <= 1000000),
   attrs: (value) => isPlainObject(value) && Object.keys(value).length <= 40
     && Object.keys(value).every((key) => {
       const item = value[key];
       return typeof item === 'string' ? item.length <= 500 : typeof item === 'number' ? Number.isFinite(item) : typeof item === 'boolean';
     }),
+  // Line quantities are always positive; the sign comes from the document type
+  // (a return is a positive quantity coming back). A non-positive line in a crafted
+  // push would mask an oversell in the aggregation or invent stock, so it is refused
+  // as invalid-field:lines — the same rule the app's editor already enforces.
   lines: (value) => Array.isArray(value) && value.length <= SYNC_LIMITS.maxLinesPerDocument && value.every((row) => isPlainObject(row)
     && (row.itemId === null || TYPE_CHECKS.id(row.itemId))
     && Number.isInteger(row.index)
-    && Number.isInteger(row.qty3)
+    && Number.isInteger(row.qty3) && row.qty3 > 0
     && (row.unit === undefined || row.unit === null || (typeof row.unit === 'string' && row.unit.length <= 60))
     && Number.isInteger(row.unitPrice)
     && (row.discountType === undefined || row.discountType === 'amount' || row.discountType === 'percent')
@@ -1036,6 +1043,112 @@ async function findDocumentClashes(env, workspaceId, candidates) {
   return clashes;
 }
 
+/* ------------------------------------------------- no sale without stock */
+
+// The same rule the app enforces at commit time, enforced again here so two devices
+// that each sold the last sacks offline cannot both land: the second push is refused
+// ('insufficient-stock') and stays on its device as a rejected change to fix, exactly
+// like a duplicate document number. Quantities are base-unit thousandths; an item's
+// ton factor may be fractional (20.5 sacks per ton) and is never truncated.
+const STOCK_EFFECT = { purchase: 1, sale: -1, saleReturn: 1, purchaseReturn: -1, compensation: -1, purchaseCredit: 0 };
+const STOCK_OUT_TO_CUSTOMER = ['sale', 'compensation'];
+
+function baseQty3Of(item, line) {
+  let factor = 1;
+  if (line.unit && item && line.unit !== item.baseUnit) {
+    const units = Array.isArray(item.altUnits) ? item.altUnits : [];
+    const found = units.find((unit) => unit && unit.name === line.unit);
+    if (found && Number(found.factor) > 0) factor = Number(found.factor);
+    else if (line.unit === 'طن' && item.attrs && Number(item.attrs.bagsPerTon) > 0) factor = Number(item.attrs.bagsPerTon);
+  }
+  const factorMilli = Math.round(factor * 1000);
+  const qty3 = Math.trunc(line.qty3 || 0);
+  const sign = qty3 < 0 ? -1 : 1;
+  return sign * Math.floor((2 * Math.abs(qty3) * factorMilli + 1000) / 2000);
+}
+
+function aggregatedBaseQty3(document, itemMap) {
+  const totals = new Map();
+  for (const line of (document && document.lines) || []) {
+    const item = itemMap.get(line.itemId);
+    if (!item || !Number.isInteger(line.qty3)) continue;
+    totals.set(item.id, (totals.get(item.id) || 0) + baseQty3Of(item, line));
+  }
+  return totals;
+}
+
+async function refuseOversoldSales(env, workspaceId, writes, existing) {
+  const candidates = writes.filter((write) => write.store === 'documents'
+    && write.body && STOCK_OUT_TO_CUSTOMER.includes(write.body.type) && !write.body.deletedAt);
+  if (!candidates.length) return;
+  const rows = await dbAll(
+    env,
+    "SELECT store, id, body FROM records WHERE workspace_id = ? AND store IN ('items', 'documents')",
+    workspaceId,
+  );
+  const items = new Map();
+  const documents = new Map();
+  for (const row of rows) {
+    let body = null;
+    try { body = JSON.parse(row.body); } catch { body = null; }
+    if (!body || body.deletedAt) continue;
+    if (row.store === 'items') items.set(row.id, body);
+    else documents.set(row.id, body);
+  }
+  // The book as it will stand if this whole batch lands: a purchase pushed in the
+  // same batch as the sale it covers counts, wherever it sits in the batch.
+  for (const write of writes) {
+    if (write.store !== 'items' && write.store !== 'documents') continue;
+    const map = write.store === 'items' ? items : documents;
+    if (write.body.deletedAt) map.delete(write.body.id);
+    else map.set(write.body.id, write.body);
+  }
+  const onHandExcluding = (excludeId) => {
+    const onHand = new Map();
+    for (const document of documents.values()) {
+      if (document.id === excludeId || document.status === 'draft') continue;
+      const effect = STOCK_EFFECT[document.type] || 0;
+      if (effect === 0) continue;
+      for (const [itemId, qty3] of aggregatedBaseQty3(document, items)) {
+        onHand.set(itemId, (onHand.get(itemId) || 0) + effect * qty3);
+      }
+    }
+    return onHand;
+  };
+  // In batch order, so the first sale that fits lands and only the one that
+  // oversells is refused; a refused candidate is taken back out of the book
+  // (its previous version restored) before the next candidate is judged.
+  for (const write of candidates) {
+    const candidate = write.body;
+    const storedRow = existing.get(`documents\u0000${candidate.id}`) || null;
+    let original = null;
+    if (storedRow) {
+      try { original = JSON.parse(storedRow.body); } catch { original = null; }
+      if (original && (original.deletedAt || !STOCK_OUT_TO_CUSTOMER.includes(original.type))) original = null;
+    }
+    const requested = aggregatedBaseQty3(candidate, items);
+    const originalQty = original ? aggregatedBaseQty3(original, items) : new Map();
+    const onHand = onHandExcluding(candidate.id);
+    let oversold = false;
+    for (const [itemId, requestedQty3] of requested) {
+      const item = items.get(itemId);
+      if (!item || item.tracksStock === false) continue;
+      // Never less than what the edited invoice already had out, so a legitimate
+      // edit stays saveable in a book that went negative before this rule; any
+      // increase beyond the original must be covered by real stock.
+      const availableQty3 = Math.max(onHand.get(itemId) || 0, originalQty.get(itemId) || 0);
+      if (requestedQty3 > availableQty3) { oversold = true; break; }
+    }
+    if (!oversold) continue;
+    write.result.status = 'rejected';
+    write.result.reason = 'insufficient-stock';
+    write.result.seq = null;
+    writes.splice(writes.indexOf(write), 1);
+    if (original) documents.set(candidate.id, original);
+    else documents.delete(candidate.id);
+  }
+}
+
 async function handlePush(env, request, actor, cors) {
   const raw = await request.text();
   if (raw.length > SYNC_LIMITS.maxPushBytes) throw new ApiError(413, 'payload-too-large', { maxBytes: SYNC_LIMITS.maxPushBytes });
@@ -1118,6 +1231,8 @@ async function handlePush(env, request, actor, cors) {
       writes.splice(index, 1);
     }
   }
+
+  await refuseOversoldSales(env, actor.workspaceId, writes, existing);
 
   if (writes.length || conflicts.length) {
     const statements = [];

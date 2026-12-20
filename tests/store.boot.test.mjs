@@ -73,6 +73,14 @@ test('document numbers are gap-free per division and type', async () => {
     division: 'feed', name: 'علف بادي', baseUnit: 'كيلو', altUnits: [{ name: 'شيكارة', factor: 50 }],
     defaultSalePrice: 2200, defaultCost: 1900, minStock: 0, tracksStock: true, active: true, attrs: { packWeightKg: 50 },
   });
+  // Stock first: selling without stock is refused since 3.3.6, so the numbering
+  // check buys two kilos before it sells them one at a time.
+  const supplier = await store.create('parties', { division: 'feed', name: 'مورد', isCustomer: false, isSupplier: true });
+  await store.createDocument({
+    type: 'purchase', division: 'feed', partyId: supplier.id, date: '2026-11-30', dueDate: '',
+    lines: [{ itemId: item.id, qty3: 2000, unit: 'كيلو', unitPrice: 1900, discountType: 'amount', discountValue: 0 }],
+    invoiceDiscount: { type: 'amount', value: 0 }, paidNow: 0, paidAccountId: null, notes: '',
+  });
   const makeSale = () => store.createDocument({
     type: 'sale', division: 'feed', partyId: party.id, date: '2026-12-01', dueDate: '',
     lines: [{ itemId: item.id, qty3: 1000, unit: 'كيلو', unitPrice: 2200, discountType: 'amount', discountValue: 0 }],
@@ -81,14 +89,14 @@ test('document numbers are gap-free per division and type', async () => {
   const first = await makeSale();
   const second = await makeSale();
   const purchase = await store.createDocument({
-    type: 'purchase', division: 'feed', partyId: (await store.create('parties', { division: 'feed', name: 'مورد', isCustomer: false, isSupplier: true })).id,
+    type: 'purchase', division: 'feed', partyId: supplier.id,
     date: '2026-12-02', dueDate: '',
     lines: [{ itemId: item.id, qty3: 1000, unit: 'كيلو', unitPrice: 1900, discountType: 'amount', discountValue: 0 }],
     invoiceDiscount: { type: 'amount', value: 0 }, paidNow: 0, paidAccountId: null, notes: '',
   });
   assert.equal(first.record.number, 'FD-S-A-0001');
   assert.equal(second.record.number, 'FD-S-A-0002');
-  assert.equal(purchase.record.number, 'FD-P-A-0001');
+  assert.equal(purchase.record.number, 'FD-P-A-0002');
   assert.equal(first.record.status, 'posted');
 });
 
@@ -96,6 +104,12 @@ test('immutable document fields cannot be changed by an edit', async () => {
   const { store } = await bootStore('immutable');
   const party = await store.create('parties', { division: 'chicks', name: 'عميل', isCustomer: true, isSupplier: false });
   const item = await store.create('items', { division: 'chicks', name: 'كتكوت', baseUnit: 'كتكوت', altUnits: [], defaultSalePrice: 1800, defaultCost: 1500, tracksStock: true, attrs: {} });
+  const supplier = await store.create('parties', { division: 'chicks', name: 'مورد', isCustomer: false, isSupplier: true });
+  await store.createDocument({
+    type: 'purchase', division: 'chicks', partyId: supplier.id, date: '2026-11-30', dueDate: '',
+    lines: [{ itemId: item.id, qty3: 1000, unit: 'كتكوت', unitPrice: 1500, discountType: 'amount', discountValue: 0 }],
+    invoiceDiscount: { type: 'amount', value: 0 }, paidNow: 0, paidAccountId: null, notes: '',
+  });
   const created = await store.createDocument({
     type: 'sale', division: 'chicks', partyId: party.id, date: '2026-12-01', dueDate: '',
     lines: [{ itemId: item.id, qty3: 1000, unit: 'كتكوت', unitPrice: 1800, discountType: 'amount', discountValue: 0 }],

@@ -21,10 +21,12 @@ export const SYNC_LIMITS = {
   // returns minClientProtocol from /health and /me. A client below the minimum pauses
   // sync (reads and local work continue) and shows 'يلزم تحديث التطبيق'.
   // Bump minClientProtocol whenever a synced record changes shape in a way an old
-  // client could damage by writing. It ships as 2 so the deployed M2 apps keep
-  // syncing; raise it to 3 once every device runs M3.
-  minClientProtocol: 2,
-  protocolVersion: 3,
+  // client could damage by writing. Protocol 4 (3.3.6): an item's alt-unit factor may
+  // be fractional (20.5 sacks per ton) and the server refuses sales beyond the stock
+  // on hand; an older client truncates the factor and would oversell, so it must
+  // update before it syncs again.
+  minClientProtocol: 4,
+  protocolVersion: 4,
   maxChangesPerPush: 200,
   maxPushBytes: 1048576,
   maxPullLimit: 500,
@@ -298,16 +300,21 @@ const TYPE_CHECKS = {
   intArray: (value) => Array.isArray(value) && value.length <= 20 && value.every((row) => Number.isInteger(row)),
   altUnits: (value) => Array.isArray(value) && value.length <= 20 && value.every((row) => isPlainObject(row)
     && typeof row.name === 'string' && row.name.length <= 60
-    && Number.isInteger(row.factor) && row.factor > 0),
+    && typeof row.factor === 'number' && Number.isFinite(row.factor) && row.factor > 0
+    && row.factor <= 1000000),
   attrs: (value) => isPlainObject(value) && Object.keys(value).length <= 40
     && Object.keys(value).every((key) => {
       const item = value[key];
       return typeof item === 'string' ? item.length <= 500 : typeof item === 'number' ? Number.isFinite(item) : typeof item === 'boolean';
     }),
+  // Line quantities are always positive; the sign comes from the document type
+  // (a return is a positive quantity coming back). A non-positive line in a crafted
+  // push would mask an oversell in the aggregation or invent stock, so it is refused
+  // as invalid-field:lines — the same rule the app's editor already enforces.
   lines: (value) => Array.isArray(value) && value.length <= SYNC_LIMITS.maxLinesPerDocument && value.every((row) => isPlainObject(row)
     && (row.itemId === null || TYPE_CHECKS.id(row.itemId))
     && Number.isInteger(row.index)
-    && Number.isInteger(row.qty3)
+    && Number.isInteger(row.qty3) && row.qty3 > 0
     && (row.unit === undefined || row.unit === null || (typeof row.unit === 'string' && row.unit.length <= 60))
     && Number.isInteger(row.unitPrice)
     && (row.discountType === undefined || row.discountType === 'amount' || row.discountType === 'percent')

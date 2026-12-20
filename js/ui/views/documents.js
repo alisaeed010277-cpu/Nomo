@@ -667,7 +667,7 @@ export async function openEditor(ctx, { type, existing, division }) {
         for (const item of error.details.errors) {
           // A line error carries its index, so the message can say which line to fix.
           const line = Number.isInteger(item.index) ? digits(String(item.index + 1)) : null;
-          list.appendChild(el('li', {}, t(item.code, { line })));
+          list.appendChild(el('li', {}, t(item.code, { ...(item.params || {}), line })));
         }
         body.insertBefore(list, body.firstChild.nextSibling);
       }

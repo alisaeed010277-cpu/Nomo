@@ -204,16 +204,9 @@ export async function render(ctx) {
   const negativeNode = el('div');
   const renderBehaviour = () => {
     clear(negativeNode);
-    negativeNode.appendChild(el('label', { class: 'checkbox' },
-      el('input', {
-        type: 'checkbox',
-        checked: settings.private.negativeStockAllowed !== false,
-        onChange: async (event) => {
-          await store.saveSettings('private', { negativeStockAllowed: event.target.checked });
-          toast(t('common.saved'), { tone: 'success' });
-        },
-      }),
-      el('span', { class: 'checkbox__label' }, t('settings.negativeStock'))));
+    // Selling without stock is closed and has no switch any more: the store refuses
+    // a sale beyond the available quantity, whatever an older settings row says.
+    negativeNode.appendChild(el('p', { class: 'muted' }, t('settings.negativeStockClosed')));
     negativeNode.appendChild(el('label', { class: 'checkbox' },
       el('input', {
         type: 'checkbox',

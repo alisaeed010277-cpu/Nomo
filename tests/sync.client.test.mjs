@@ -190,7 +190,7 @@ test('three devices with random offline edits converge, whatever order they sync
   const serverRows = [];
   let since = 0;
   for (let guard = 0; guard < 50; guard += 1) {
-    const page = await call(server.base, '/sync/pull', { method: 'POST', token: deviceA.session.token, body: { workspaceId: deviceA.session.workspaceId, since, limit: 200 } });
+    const page = await call(server.base, '/sync/pull', { method: 'POST', token: deviceA.session.token, body: { protocolVersion: 4, workspaceId: deviceA.session.workspaceId, since, limit: 200 } });
     for (const change of page.body.changes) {
       if (change.store === 'settings') continue;
       serverRows.push(`${change.store}:${change.id}:${change.body.rev}:${change.body.updatedAt}:${change.body.deletedAt || ''}`);
@@ -258,7 +258,7 @@ test('the initial pull is resumable: a later run continues from the stored curso
   try {
     // one page only, then stop as if the app had been closed
     const session = deviceB.session;
-    const first = await call(server.base, '/sync/pull', { method: 'POST', token: session.token, body: { workspaceId: session.workspaceId, since: 0, limit: 2 } });
+    const first = await call(server.base, '/sync/pull', { method: 'POST', token: session.token, body: { protocolVersion: 4, workspaceId: session.workspaceId, since: 0, limit: 2 } });
     await deviceB.engine.applyPage(first.body.changes, first.body.nextSeq);
     const cursorAfterFirst = Number(await deviceB.store.getMeta('syncCursor', 0));
     assert.ok(cursorAfterFirst > 0);
@@ -296,7 +296,7 @@ test('a wiped device re-pulls instead of pushing its emptiness', async () => {
   }
   assert.equal(after.length, before.length, 'the whole workspace came back, not just part of it');
 
-  const serverPage = await call(server.base, '/sync/pull', { method: 'POST', token: device.session.token, body: { workspaceId: device.session.workspaceId, since: 0, limit: 500 } });
+  const serverPage = await call(server.base, '/sync/pull', { method: 'POST', token: device.session.token, body: { protocolVersion: 4, workspaceId: device.session.workspaceId, since: 0, limit: 500 } });
   const serverParties = serverPage.body.changes.filter((change) => change.store === 'parties');
   assert.ok(serverParties.length >= 2, 'the server kept its records');
   assert.ok(serverParties.every((change) => !change.body.deletedAt), 'nothing was deleted on the server');
@@ -340,7 +340,7 @@ test('a clock running ahead is clamped, and a corrected edit still wins', async 
   await device.store.update('parties', party.id, { phone: '0155', updatedAt: future });
   await device.engine.syncNow();
 
-  const pulled = await call(server.base, '/sync/pull', { method: 'POST', token: device.session.token, body: { workspaceId: device.session.workspaceId, since: 0, limit: 500 } });
+  const pulled = await call(server.base, '/sync/pull', { method: 'POST', token: device.session.token, body: { protocolVersion: 4, workspaceId: device.session.workspaceId, since: 0, limit: 500 } });
   const row = pulled.body.changes.find((change) => change.id === party.id);
   const skew = Date.parse(row.body.updatedAt) - Date.now();
   assert.ok(skew <= SYNC_TIMINGS.requestTimeoutMs + 6 * 60 * 1000, 'stored time is not the device clock');
@@ -371,7 +371,7 @@ test('a device never lets its default settings beat the server settings', async 
   const defaults = await deviceC.db.getAll('settings');
   assert.ok(defaults.every((row) => row.updatedAt === DEFAULT_STAMP && row.rev === 0), 'defaults carry the epoch stamp');
   await deviceC.engine.syncNow();
-  const serverSettings = await call(server.base, '/sync/pull', { method: 'POST', token: deviceA.session.token, body: { workspaceId: deviceA.session.workspaceId, since: 0, limit: 500 } });
+  const serverSettings = await call(server.base, '/sync/pull', { method: 'POST', token: deviceA.session.token, body: { protocolVersion: 4, workspaceId: deviceA.session.workspaceId, since: 0, limit: 500 } });
   const publicRow = serverSettings.body.changes.find((change) => change.store === 'settings' && change.id === 'public');
   assert.equal(publicRow.body.businessName, 'مزرعة النخبة', 'the server settings did not get overwritten by a default');
 });
@@ -547,7 +547,7 @@ test('a queue of large bodies is cut by bytes, so no push ever exceeds the serve
   assert.ok(result.sent >= 120, JSON.stringify(result));
   assert.equal(await pendingCount(device.db), 0, 'the whole queue drained');
 
-  const pulled = await call(server.base, '/sync/pull', { method: 'POST', body: { since: 0, limit: 500 }, token: device.session.token });
+  const pulled = await call(server.base, '/sync/pull', { method: 'POST', body: { protocolVersion: 4, since: 0, limit: 500 }, token: device.session.token });
   assert.equal(pulled.status, 200);
   const landed = pulled.body.changes.filter((change) => change.store === 'parties' && made.some((party) => party.id === change.id));
   assert.equal(landed.length, 120, 'every large party reached the server');
@@ -568,7 +568,7 @@ test('one record larger than the server limit is rejected on its own, and the qu
   assert.equal(rejected[0].reason, 'payload-too-large');
   assert.equal(await pendingCount(device.db), 0, 'nothing is left stuck behind the oversized record');
 
-  const pulled = await call(server.base, '/sync/pull', { method: 'POST', body: { since: 0, limit: 500 }, token: device.session.token });
+  const pulled = await call(server.base, '/sync/pull', { method: 'POST', body: { protocolVersion: 4, since: 0, limit: 500 }, token: device.session.token });
   assert.ok(pulled.body.changes.some((change) => change.id === small.id), 'the small record is on the server');
   assert.ok(!pulled.body.changes.some((change) => change.id === huge.id), 'the oversized record never landed');
 });

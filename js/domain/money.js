@@ -152,3 +152,53 @@ export function distributeProportionally(total, weights) {
   }
   return out;
 }
+
+function groupInteger(text) {
+  return String(text).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+}
+
+export function displayFromScaled(value, scale) {
+  // Blank by default: a new numeric field must never start at 0.
+  if (value === null || value === undefined || value === '') return '';
+  const negative = value < 0;
+  const abs = Math.abs(Math.trunc(value));
+  // scale 0 is a plain integer (day of month, credit days): factor 1, no fraction.
+  // The old `scale === 3 ? 1000 : 100` turned every scale-0 value into a hundredth,
+  // so typing 20 into «عدد الشكاير في الطن» redisplayed as 0.2 and could never be saved.
+  const factor = 10 ** scale;
+  const whole = Math.floor(abs / factor);
+  const fraction = scale === 0 ? '' : String(abs % factor).padStart(scale, '0').replace(/0+$/, '');
+  const body = fraction ? `${groupInteger(whole)}.${fraction}` : groupInteger(whole);
+  return negative ? `-${body}` : body;
+}
+
+/**
+ * What the field shows WHILE typing. Reformatting from the parsed value (the old way)
+ * erased a just-typed decimal point — «10.» parsed to 1000 piasters and redisplayed as
+ * «10», so the next digit landed on the integer side and no fractional price could ever
+ * be typed key by key. This keeps the typed fraction exactly as typed (trailing point
+ * and trailing zeros included), groups only the integer part, normalises Arabic-Indic
+ * digits and the Arabic decimal separator, and caps the fraction at `scale` digits so
+ * the shown text and the parsed value can never disagree.
+ */
+export function displayWhileTyping(raw, scale) {
+  let text = toWesternDigits(String(raw === null || raw === undefined ? '' : raw))
+    .replace(/\u066B/g, '.')
+    .replace(/[\u066C,\u00a0\s_]/g, '')
+    .replace(/[−–—]/g, '-');
+  const negative = text.startsWith('-');
+  text = text.replace(/-/g, '');
+  const dot = text.indexOf('.');
+  let whole = (dot === -1 ? text : text.slice(0, dot)).replace(/[^0-9]/g, '');
+  let fraction = dot === -1 ? '' : text.slice(dot + 1).replace(/[^0-9]/g, '');
+  if (scale === 0) fraction = '';
+  else fraction = fraction.slice(0, scale);
+  whole = whole.replace(/^0+(?=\d)/, '');
+  const grouped = whole === '' ? '' : groupInteger(whole);
+  let body;
+  if (scale > 0 && dot !== -1) body = `${grouped === '' ? '0' : grouped}.${fraction}`;
+  else body = grouped;
+  if (body === '') return negative ? '-' : '';
+  return negative ? `-${body}` : body;
+}
+

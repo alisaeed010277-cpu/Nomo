@@ -13,8 +13,9 @@
 // Cost stays a weighted average per item; expiry never changes the cost.
 
 import { costFor, divRoundHalfUp, lineTotal } from './money.js';
-import { toBaseQty3 } from './qty.js';
+import { toBaseQty3, formatQty } from './qty.js';
 import { computeDocumentTotals } from './ledger.js';
+import { itemDisplayName } from '../config/divisions.js';
 
 export const STOCK_EFFECT = {
   purchase: 1,
@@ -24,6 +25,76 @@ export const STOCK_EFFECT = {
   compensation: -1,
   purchaseCredit: 0,
 };
+
+/** Document types that take stock out to a customer: a sale, and a compensation. */
+export const STOCK_OUT_TO_CUSTOMER = ['sale', 'compensation'];
+
+/** Base-unit quantity of one document's lines, aggregated per item. */
+function aggregatedBaseQty3(document, itemMap) {
+  const totals = new Map();
+  for (const line of (document && document.lines) || []) {
+    const item = itemMap.get(line.itemId);
+    if (!item || !Number.isInteger(line.qty3)) continue;
+    totals.set(item.id, (totals.get(item.id) || 0) + toBaseQty3(item, line.qty3, line.unit));
+  }
+  return totals;
+}
+
+/**
+ * The no-sale-without-stock rule, as a pure check the store runs at commit time.
+ *
+ * Returns one shortage per tracked item the candidate would oversell:
+ * { itemId, itemName, unit, availableQty3, requestedQty3 } in base units, where
+ * availableQty3 is what this candidate may take: the on-hand quantity computed from
+ * every other live document, but never less than the quantity the document being
+ * edited already had out (originalQty3). That floor is what keeps a legitimate edit
+ * of an old invoice saveable in a book that already went negative before this rule
+ * existed, while any increase beyond the original still has to be covered by real
+ * stock. A brand-new sale has no original, so a zero or negative balance refuses it.
+ *
+ * Lines of the same item are aggregated before comparing, quantities are converted
+ * to the base unit (tons through the item's bags-per-ton), returns and purchases are
+ * never refused, and an item the owner explicitly marked «لا يتتبع المخزون»
+ * (tracksStock === false) is exempt: it has no stock to sell from by design.
+ */
+export function stockShortages({ documents, items, candidate, original }) {
+  if (!candidate || !STOCK_OUT_TO_CUSTOMER.includes(candidate.type)) return [];
+  const itemMap = new Map((items || []).map((item) => [item.id, item]));
+  const requested = aggregatedBaseQty3(candidate, itemMap);
+  if (requested.size === 0) return [];
+  const originalQty = original && STOCK_OUT_TO_CUSTOMER.includes(original.type)
+    ? aggregatedBaseQty3(original, itemMap)
+    : new Map();
+  const onHand = new Map();
+  for (const document of documents || []) {
+    if (!document || document.deletedAt || document.status === 'draft') continue;
+    if (original && document.id === original.id) continue;
+    if (!original && candidate.id && document.id === candidate.id) continue;
+    const effect = STOCK_EFFECT[document.type] || 0;
+    if (effect === 0) continue;
+    for (const [itemId, qty3] of aggregatedBaseQty3(document, itemMap)) {
+      onHand.set(itemId, (onHand.get(itemId) || 0) + effect * qty3);
+    }
+  }
+  const shortages = [];
+  for (const [itemId, requestedQty3] of requested) {
+    const item = itemMap.get(itemId);
+    if (!item || item.tracksStock === false) continue;
+    const availableQty3 = Math.max(onHand.get(itemId) || 0, originalQty.get(itemId) || 0);
+    if (requestedQty3 > availableQty3) {
+      shortages.push({
+        itemId,
+        itemName: itemDisplayName(item),
+        unit: item.baseUnit,
+        availableQty3,
+        requestedQty3,
+        availableText: formatQty(Math.max(availableQty3, 0), { unit: item.baseUnit }),
+        requestedText: formatQty(requestedQty3, { unit: item.baseUnit }),
+      });
+    }
+  }
+  return shortages;
+}
 
 export function sortDocuments(documents) {
   return (documents || []).slice().sort((a, b) => {

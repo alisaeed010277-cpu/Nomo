@@ -163,6 +163,8 @@ export async function openEditor(ctx, { division, item }) {
   const body = el('div', { class: 'stack' });
   const attrsNode = el('div', { class: 'stack' });
 
+  const attrControls = {};
+  const autoDerived = {};
   const renderAttrs = () => {
     clear(attrsNode);
     const config = DIVISIONS[draft.division];
@@ -170,15 +172,40 @@ export async function openEditor(ctx, { division, item }) {
     for (const attr of config.attrs) {
       let control;
       if (attr.type === 'number') {
+        // «عدد الشكاير في الطن», «وزن الشيكارة» and pack size accept whole and
+        // fractional values alike (20, 20.5, 48.625): the field works in thousandths
+        // and the stored attr is the plain number, exactly as old records hold it.
+        const stored = Number(draft.attrs[attr.key]);
         control = numberInput({
-          value: draft.attrs[attr.key] || 0,
-          scale: attr.scale === undefined ? 0 : attr.scale,
+          value: Number.isFinite(stored) && stored > 0 ? Math.round(stored * 1000) : null,
+          scale: 3,
           onChange: (value) => {
-            draft.attrs[attr.key] = value;
+            draft.attrs[attr.key] = value ? value / 1000 : 0;
+            // Keep the pair consistent without fighting the user: whichever of
+            // bags-per-ton / sack weight he has not typed himself is derived from
+            // the other (bags = 1000 / weight) and keeps following it while he
+            // types — deriving only into an empty field would lock in the first
+            // keystroke (weight «4» on the way to «48.78» would fix bags at 250).
+            // A value he typed himself is never overwritten; if both are typed
+            // and disagree, bags-per-ton governs ton conversion.
+            if (autoDerived[attr.key] !== undefined
+              && draft.attrs[attr.key] !== autoDerived[attr.key]) {
+              delete autoDerived[attr.key];
+            }
+            const pair = { bagsPerTon: 'packWeightKg', packWeightKg: 'bagsPerTon' };
+            const other = pair[attr.key];
+            if (other && draft.attrs[attr.key] > 0
+              && (!(Number(draft.attrs[other]) > 0) || autoDerived[other] !== undefined)) {
+              const derived = Math.round((1000 / draft.attrs[attr.key]) * 1000) / 1000;
+              draft.attrs[other] = derived;
+              autoDerived[other] = derived;
+              if (attrControls[other]) attrControls[other].setScaledValue(Math.round(derived * 1000));
+            }
             renderUnits();
             renderPreview();
           },
         });
+        attrControls[attr.key] = control;
       } else if (attr.type === 'select') {
         control = selectInput({
           options: [{ value: '', label: t('common.none') }, ...(attr.options || []).map((option) => ({ value: option, label: option }))],
