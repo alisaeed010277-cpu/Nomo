@@ -2,7 +2,7 @@
 
 import { SYNCED_STORES, SCHEMA_VERSION, createDbAccess, openDatabase } from '../../db.js';
 import {
-  buildBackupFile, validateBackupFile, importBackup, openBackupDatabase,
+  buildBackupFile, validateBackupFile, importBackup, openBackupDatabase, checksumOf,
   listSnapshots, backupFileName, downloadText, storageStatus, totalRecords,
 } from '../../backup.js';
 import { t } from '../../i18n/ar.js';
@@ -191,6 +191,9 @@ async function handleImportFile(ctx, file) {
   }
   countsTable.appendChild(tbody);
   body.appendChild(countsTable);
+  if (ctx.session && ctx.session.workspaceId) {
+    body.appendChild(el('p', { class: 'muted' }, t('backup.mergeNote')));
+  }
   let typed = '';
   body.appendChild(field({
     label: t('backup.typeToConfirm'),
@@ -221,6 +224,7 @@ async function handleImportFile(ctx, file) {
               parsed,
               userId: ctx.session.userId,
               deviceId: store.deviceId,
+              mergeOnly: Boolean(ctx.session && ctx.session.workspaceId),
             });
             if (!result.ok) {
               toast(t(result.errors[0] || 'backup.importFailed'), { tone: 'danger' });
@@ -252,9 +256,10 @@ async function restoreSnapshot(ctx, backupDb, snapshot) {
     dbAccess: store.db,
     store,
     backupDatabase: backupDb,
-    parsed: { format: 'pt-app-backup', formatVersion: 1, schemaVersion: snapshot.schemaVersion, data: snapshot.data, checksum: null },
+    parsed: { format: 'pt-app-backup', formatVersion: 1, schemaVersion: snapshot.schemaVersion, data: snapshot.data, checksum: checksumOf(snapshot.data) },
     userId: ctx.session.userId,
     deviceId: store.deviceId,
+    mergeOnly: Boolean(ctx.session && ctx.session.workspaceId),
   }).catch((error) => ({ ok: false, errors: [String(error.message)] }));
   if (full.ok) {
     toast(t('backup.restored'), { tone: 'success' });

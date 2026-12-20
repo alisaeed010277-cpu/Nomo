@@ -12,6 +12,7 @@ import {
 } from '../components.js';
 import { openSheet, closeTopSheet } from '../sheet.js';
 import { toast } from '../toast.js';
+import { confirmNegativeTreasury } from '../treasury-warning.js';
 
 const KIND_LABEL = { cash: 'accounts.cash', bank: 'accounts.bank', postal: 'accounts.postal' };
 
@@ -179,6 +180,7 @@ function openTransferSheet(ctx, { accounts }) {
         closeOnClick: false,
         onClick: async () => {
           try {
+            if (!(await confirmNegativeTreasury(store, [{ accountId: draft.fromAccountId, amount: draft.amount }]))) return;
             await store.create('transfers', draft);
             toast(t('accounts.transferred'), { tone: 'success' });
             closeTopSheet();

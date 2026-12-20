@@ -91,7 +91,7 @@ export function itemProfitabilityReport({ items, documents, docCosts, range, div
       const row = byItem.get(line.itemId);
       if (!row) continue;
       const costLine = costs ? costs.lines.find((entry) => entry.index === line.index) : null;
-      row.qty3 += line.qty3 * sign;
+      row.qty3 += (costLine ? costLine.baseQty3 : line.qty3) * sign;
       row.revenue += line.netAfterInvoiceDiscount * sign;
       row.cost += (costLine ? costLine.costPiasters : 0) * sign;
     }
@@ -357,6 +357,9 @@ export function treasuryMovementReport({ accounts, accountBalances, range, divis
     if (!entry) continue;
     opening += entry.opening;
     for (const movement of entry.movements) {
+      // The opening figure is carried forward: everything before the range
+      // belongs in it, or a February report opens at January's starting point.
+      if (range && range.from && movement.date < range.from) { opening += movement.amount; continue; }
       if (!inRange(movement.date, range)) continue;
       rows.push({
         date: movement.date,
@@ -608,7 +611,9 @@ export function todaySummaryReport({ documents, payments, accounts, accountBalan
   for (const document of docs) {
     const totals = computeDocumentTotals(document);
     if (document.type === 'sale') sales += totals.total;
+    if (document.type === 'saleReturn') sales -= totals.total;
     if (document.type === 'purchase') purchases += totals.total;
+    if (document.type === 'purchaseReturn') purchases -= totals.total;
   }
   const columns = [
     { key: 'label', labelKey: 'reports.columns.line', type: 'text' },

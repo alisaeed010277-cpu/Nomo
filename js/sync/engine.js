@@ -13,7 +13,7 @@
 import { SYNCED_STORES } from '../db.js';
 import * as api from './api.js';
 import { listPending, markSent, markRejected, pendingCount, batchIdFor } from './outbox.js';
-import { storeRule } from './rules.js';
+import { storeRule, normalizeLegacyBody } from './rules.js';
 import { setServerTime, syncedNow } from './clock.js';
 import { PROTOCOL_VERSION } from '../config/backend.js';
 
@@ -69,8 +69,11 @@ function isDefaultRecord(body) {
 function cleanBody(store, body) {
   const rule = storeRule(store);
   if (!body) return body;
-  if (!rule || !rule.neverSync || !rule.neverSync.length) return body;
-  const copy = { ...body };
+  // Heal pre-3.3.7 shapes before they reach the tightened server rules, so a
+  // legitimate old book seeds instead of stranding records as rejected.
+  const healed = normalizeLegacyBody(store, body);
+  if (!rule || !rule.neverSync || !rule.neverSync.length) return healed;
+  const copy = { ...healed };
   for (const key of rule.neverSync) delete copy[key];
   return copy;
 }
@@ -88,6 +91,7 @@ function changeFor(row, baseSeqs) {
     deleted: Boolean(row.body && row.body.deletedAt),
     body: cleanBody(row.store, row.body),
     ...(row.restore === true ? { restore: true } : {}),
+    ...(row.stockTimelineOverride === true ? { stockTimelineOverride: true } : {}),
   };
 }
 

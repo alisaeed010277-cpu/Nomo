@@ -12,6 +12,7 @@ import {
 } from '../components.js';
 import { openSheet, closeTopSheet, confirmSheet } from '../sheet.js';
 import { toast } from '../toast.js';
+import { confirmNegativeTreasury } from '../treasury-warning.js';
 
 const STATUS_TONE = { pending: 'neutral', cleared: 'positive', bounced: 'negative', cancelled: 'neutral' };
 
@@ -43,7 +44,7 @@ export async function render(ctx) {
       label: t('reports.excel'),
       tone: 'ghost',
       onClick: () => {
-        const all = cheques.slice().sort((a, b) => (a.date < b.date ? 1 : -1));
+        const all = filtered();
         exportExcel({
           settings,
           fileName: reportFileName('cheques', today(), today(), 'xlsx'),
@@ -72,7 +73,8 @@ export async function render(ctx) {
           }),
           totals: [
             t('common.total'), '', '', '',
-            all.reduce((sum, payment) => sum + (payment.amount || 0), 0), '', '',
+            all.filter((payment) => !['bounced', 'cancelled'].includes(payment.cheque.status))
+              .reduce((sum, payment) => sum + (payment.amount || 0), 0), '', '',
           ],
         });
       },
@@ -269,7 +271,9 @@ function openClearSheet(ctx, payment) {
   const body = el('div', { class: 'stack' });
   const draft = { date: today(), accountId: null };
   dataset.then((data) => {
-    const accounts = data.accounts.filter((account) => account.active !== false);
+    const accounts = data.accounts.filter((account) => account.active !== false
+      && account.kind !== 'cash'
+      && (account.division === 'shared' || account.division === payment.division));
     const picker = searchSelect({
       items: accounts.map((account) => ({ value: account.id, label: account.name, sub: t(`accounts.${account.kind}`) })),
       value: null,
@@ -294,6 +298,9 @@ function openClearSheet(ctx, payment) {
         primary: true,
         closeOnClick: false,
         onClick: async () => {
+          // Clearing an issued cheque is the moment money actually leaves the account.
+          if (payment.direction === 'out'
+            && !(await confirmNegativeTreasury(ctx.store, [{ accountId: draft.accountId, amount: payment.amount }]))) return;
           const done = await saveAction(ctx, payment, 'clear', { date: draft.date, accountId: draft.accountId }, t('cheque.clearTitle'));
           if (done) closeTopSheet();
         },

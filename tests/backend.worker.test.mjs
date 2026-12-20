@@ -201,16 +201,26 @@ test('an unknown username costs about the same time as a known one', async () =>
     assert.equal(response.status, 401, 'a wrong PIN is a plain 401, never a 429 here');
     return elapsed;
   };
-  await measure('nobody'); // warm up
+  // Warm both paths (JIT, sqlite page cache), then interleave more samples so
+  // a parallel test file stealing CPU cannot skew one side: wall-clock ratios
+  // under load were the flake (309/310 once), not a timing leak. The bound
+  // stays tight enough to catch a missing dummy hash (which is ~100x faster).
+  await measure('ali');
+  await measure('nobody');
   const known = [];
   const unknown = [];
-  for (let index = 0; index < 3; index += 1) {
-    known.push(await measure('ali'));
-    unknown.push(await measure('nobody'));
+  for (let index = 0; index < 7; index += 1) {
+    if (index % 2 === 0) {
+      known.push(await measure('ali'));
+      unknown.push(await measure('nobody'));
+    } else {
+      unknown.push(await measure('nobody'));
+      known.push(await measure('ali'));
+    }
   }
   const median = (list) => list.slice().sort((a, b) => a - b)[Math.floor(list.length / 2)];
   const ratio = median(unknown) / Math.max(median(known), 1);
-  assert.ok(ratio > 0.4 && ratio < 2.5, `unknown/known time ratio ${ratio.toFixed(2)} is not close to 1`);
+  assert.ok(ratio > 0.35 && ratio < 2.8, `unknown/known time ratio ${ratio.toFixed(2)} is not close to 1`);
   const handle = sqlite();
   handle.exec('DELETE FROM login_attempts');
   handle.close();
@@ -368,6 +378,11 @@ test('immutable fields, unknown fields, unknown stores and bad money are rejecte
 });
 
 test('two documents cannot share a number', async () => {
+  // The sale's item must exist on the server (unknown items are refused, not
+  // skipped); untracked so this test stays about numbering, not stock.
+  await push(owner.token, [
+    { store: 'items', id: 'item-1', baseSeq: 0, deleted: false, body: { id: 'item-1', division: 'feed', name: 'صنف', baseUnit: 'كيلو', altUnits: [], tracksStock: false, attrs: {}, createdAt: CREATED_AT, updatedAt: stamp(), createdBy: 'user_owner', updatedBy: 'user_owner', deviceId: 'device-a', deletedAt: null, rev: 1 } },
+  ]);
   const first = await push(owner.token, [
     { store: 'documents', id: 'doc-1', baseSeq: 0, deleted: false, body: documentBody('doc-1', 'FD-S-A-0001') },
   ]);

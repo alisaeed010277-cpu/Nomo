@@ -658,7 +658,7 @@ export async function needsQuickUnlock(db) {
 /** The local lock screen. Unlocking is local only: it never needs the network. */
 export function openLockScreen({ db, onUnlock }) {
   const overlay = createOverlay({ title: t('sync.lockTitle'), subtitle: t('sync.lockHint') });
-  const state = { pin: '' };
+  const state = { pin: '', attempts: 0, lockedUntil: 0 };
   const errorNode = el('div', {});
   const input = passwordInput({ value: '', onInput: (value) => { state.pin = value; } });
   overlay.body.appendChild(field({ label: t('sync.lockPin'), control: input }));
@@ -667,8 +667,15 @@ export function openLockScreen({ db, onUnlock }) {
     label: t('sync.unlock'),
     tone: 'primary',
     onClick: async () => {
+      if (Date.now() < state.lockedUntil) return;
       const ok = await verifyQuickUnlock(db, state.pin);
       if (!ok) {
+        state.attempts += 1;
+        // Slow brute force down: a growing pause after every few wrong PINs.
+        if (state.attempts % 3 === 0) {
+          state.lockedUntil = Date.now() + Math.min(60000, 5000 * (state.attempts / 3));
+        }
+        clear(errorNode);
         errorNode.appendChild(inlineError(t('sync.wrongPin')));
         return;
       }

@@ -147,6 +147,10 @@ export async function renderList(ctx) {
 export async function openEditor(ctx, { division, item }) {
   const { store } = ctx;
   const dataset = await store.loadDataset();
+  const settings = await store.settings();
+  const defaultTracks = (id) => (id === 'chicks'
+    ? settings.private.chicksDefaultTracksStock !== false
+    : DIVISIONS[id].defaultTracksStock);
   const isEdit = Boolean(item);
   const draft = {
     division: item ? item.division : division,
@@ -156,7 +160,7 @@ export async function openEditor(ctx, { division, item }) {
     defaultSalePrice: item ? item.defaultSalePrice : null,
     defaultCost: item ? item.defaultCost : null,
     minStock: item ? item.minStock : null,
-    tracksStock: item ? item.tracksStock !== false : true,
+    tracksStock: item ? item.tracksStock !== false : defaultTracks(division),
     active: item ? item.active !== false : true,
     attrs: { ...(item ? item.attrs || {} : {}) },
   };
@@ -252,7 +256,7 @@ export async function openEditor(ctx, { division, item }) {
         if (isEdit) return;
         draft.division = id;
         draft.baseUnit = DIVISIONS[id].baseUnitAr;
-        draft.tracksStock = DIVISIONS[id].defaultTracksStock;
+        draft.tracksStock = defaultTracks(id);
         draft.attrs = {};
         renderPreview();
         divisionPicker.querySelectorAll('button').forEach((node, index) => {
@@ -381,7 +385,12 @@ export async function renderDetail(ctx) {
             tone: 'danger',
           });
           if (!confirmed) return;
-          await store.remove('items', item.id);
+          try {
+            await store.remove('items', item.id);
+          } catch (error) {
+            toast(t(error && error.code ? error.code : 'common.error'), { tone: 'danger' });
+            return;
+          }
           toast(t('items.deleted'), { tone: 'success' });
           navigate('items');
         },

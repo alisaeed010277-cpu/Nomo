@@ -273,17 +273,22 @@ export async function render(ctx) {
           })),
           rows: report.rows.map((row) => report.columns.map((column) => {
             const value = row[column.key];
-            if (column.type === 'money' || column.type === 'number') {
-              return { value: Number(value || 0), type: 'number' };
-            }
+            // Money is stored in piasters, quantities in thousandths and percent
+            // in basis points: Excel gets pounds / units / percent, not raw store.
+            if (column.type === 'money') return { value: Number(value || 0) / 100, type: 'number' };
+            if (column.type === 'number') return { value: Number(value || 0), type: 'number' };
             if (column.type === 'qty') return { value: Number(value || 0) / 1000, type: 'number' };
-            return { value: value === null || value === undefined ? '' : String(value), type: 'text' };
+            if (column.type === 'percent') return { value: Number(value || 0) / 100, type: 'number' };
+            return { value: exportText(column, value, row), type: 'text' };
           })),
           totals: report.totals && Object.keys(report.totals).length
             ? report.columns.map((column, index) => {
               if (index === 0) return t('common.total');
               if (!column.total) return '';
               const value = report.totals[column.key];
+              if (column.type === 'money') return { value: Number(value || 0) / 100, type: 'number' };
+              if (column.type === 'qty') return { value: Number(value || 0) / 1000, type: 'number' };
+              if (column.type === 'percent') return { value: Number(value || 0) / 100, type: 'number' };
               return { value: Number(value || 0), type: 'number' };
             })
             : null,
@@ -396,7 +401,20 @@ export async function render(ctx) {
 
 /** A CSV text cell: quoted, so a comma or a quote in the value cannot break the row. */
 function csvText(value) {
-  return `"${String(value).replace(/"/g, '""')}"`;
+  // A leading = + - @ would be read by Excel as a formula even inside quotes.
+  const text = /^[=+\-@]/.test(String(value)) ? `'${value}` : String(value);
+  return `"${text.replace(/"/g, '""')}"`;
+}
+
+/** Keyed values (scope/status/group/label) export as their Arabic label. */
+export function exportText(column, value, row) {
+  if (value === null || value === undefined) return '';
+  if (column && column.key === 'scope' && value) return t(`divisions.${value}`);
+  if (column && ['status', 'group', 'label'].includes(column.key) && String(value).includes('.')) {
+    return t(String(value));
+  }
+  if (column && column.key === 'user' && value === 'local-owner') return t('users.owner');
+  return String(value);
 }
 
 /**
@@ -405,13 +423,16 @@ function csvText(value) {
  * number in every locale, so the client can still sum the column — a comma there would turn
  * the cell into text. Every other type keeps its stored value, exactly as before.
  */
-function csvCell(column, value) {
+export function csvCell(column, value, row) {
   if (value === null || value === undefined) return '';
   if (column && column.type === 'money') {
     const pounds = Number(value) / 100;
     return Number.isFinite(pounds) ? pounds.toFixed(2) : '';
   }
-  return csvText(value);
+  if (column && column.type === 'qty') return String(Number(value) / 1000);
+  if (column && column.type === 'percent') return (Number(value) / 100).toFixed(2);
+  if (column && column.type === 'number') return String(Number(value));
+  return csvText(exportText(column, value, row));
 }
 
 function exportCsv(report, filename) {
@@ -422,7 +443,7 @@ function exportCsv(report, filename) {
   const header = report.columns.map((column) => t(column.labelKey));
   const lines = [header.join(',')];
   for (const row of report.rows) {
-    lines.push(report.columns.map((column) => csvCell(column, row[column.key])).join(','));
+    lines.push(report.columns.map((column) => csvCell(column, row[column.key], row)).join(','));
   }
   // The two summary reports carry a totals row on screen, in print and in Excel, so the CSV
   // ends with the same row under the same label.

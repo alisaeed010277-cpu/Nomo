@@ -8,7 +8,7 @@ import { loadApiBase } from './config/backend.js';
 import { createSyncEngine } from './sync/engine.js';
 import { syncedNow } from './sync/clock.js';
 import { needsQuickUnlock, openLockScreen, openDeviceLogin, openSetupFlow, showBlockedScreen } from './ui/views/login.js';
-import { can, canAny, visibleDivisions } from './auth/permissions.js';
+import { can, canAny, visibleDivisions, setPermissions, permissionsForSession } from './auth/permissions.js';
 import { createRouter, navigate, parseRoute, routeFor } from './router.js';
 import { digits, today, date, dateTime } from './ui/format.js';
 import { el, clear, button, iconButton } from './ui/components.js';
@@ -92,6 +92,7 @@ export async function boot() {
   // needs the user id and the device code the server assigned for document numbering.
   await loadApiBase(db);
   state.session = await loadSession(db);
+  setPermissions(permissionsForSession(state.session));
   const store = createAppStore({
     db,
     deviceId,
@@ -191,6 +192,11 @@ async function setupSync(db, store) {
   const session = getSession();
   if (state.mode === 'demo' || !session || !session.workspaceId) {
     state.statusStore.set(localStatus(await store.pendingChangeCount()));
+    // The PIN lock protects this device whether or not it is linked: the local
+    // book is exactly the one a stranger holding the laptop would open.
+    if (state.mode === 'real' && await needsQuickUnlock(db)) {
+      openLockScreen({ db, onUnlock: () => {} });
+    }
     return;
   }
   watchSessionChanges(async (event) => {
@@ -363,13 +369,13 @@ async function recoverIfEmpty(db, store, backupDatabase) {
   if (!backupDatabase) return;
   const snapshot = await latestUsableSnapshot(backupDatabase).catch(() => null);
   if (!snapshot || !snapshot.data) return;
-  const { importBackup } = await import('./backup.js');
+  const { importBackup, checksumOf } = await import('./backup.js');
   try {
     const result = await importBackup({
       dbAccess: db,
       store,
       backupDatabase: null,
-      parsed: { format: 'pt-app-backup', formatVersion: 1, schemaVersion: snapshot.schemaVersion, data: snapshot.data, checksum: null },
+      parsed: { format: 'pt-app-backup', formatVersion: 1, schemaVersion: snapshot.schemaVersion, data: snapshot.data, checksum: checksumOf(snapshot.data) },
       userId: state.session.userId,
       deviceId: store.deviceId,
     });
@@ -563,7 +569,7 @@ function renderHeader(route) {
     el('span', { class: `app-brand__mark app-brand__mark--${divisionId}`, 'aria-hidden': 'true' },
       el('img', { class: 'app-brand__icon', src: `./assets/tiles/${divisionId}.webp`, alt: '' })),
     el('div', { class: 'app-brand__text' },
-      el('strong', { class: 'app-brand__name' }, t(`divisions.${divisionId}`)),
+      el('strong', { class: 'app-brand__name' }, (state.settings && state.settings.private.divisionNames && state.settings.private.divisionNames[divisionId]) || t(`divisions.${divisionId}`)),
       el('span', { class: 'app-brand__sub' }, t('app.name')))));
   actions.appendChild(iconButton(t('common.search'), '⌕', () => openGlobalSearch()));
   actions.appendChild(iconButton(t('nav.collapse'), '☰', () => toggleNav(), 'nav-toggle'));
@@ -620,6 +626,11 @@ function navItems() {
     { view: 'dashboard', label: t('nav.dashboard'), glyph: '▦' },
     { view: 'sales', label: t('nav.sales'), glyph: '↗' },
     { view: 'purchases', label: t('nav.purchases'), glyph: '↘' },
+    { view: 'returns', label: t('nav.returns'), glyph: '↩' },
+    // Compensations stay hidden until their accounting policy is decided
+    // (three reports currently disagree on their profit). Existing records
+    // still calculate and appear in reports exactly as before 3.3.7; only the
+    // menu entry is withheld. Returns above stay visible.
     { view: 'payments', label: t('nav.payments'), glyph: '⇄' },
     { view: 'customers', label: t('nav.customers'), glyph: '☺' },
     { view: 'suppliers', label: t('nav.suppliers'), glyph: '⚑' },

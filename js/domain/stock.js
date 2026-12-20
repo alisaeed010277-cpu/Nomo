@@ -43,57 +43,158 @@ function aggregatedBaseQty3(document, itemMap) {
 /**
  * The no-sale-without-stock rule, as a pure check the store runs at commit time.
  *
- * Returns one shortage per tracked item the candidate would oversell:
- * { itemId, itemName, unit, availableQty3, requestedQty3 } in base units, where
- * availableQty3 is what this candidate may take: the on-hand quantity computed from
- * every other live document, but never less than the quantity the document being
- * edited already had out (originalQty3). That floor is what keeps a legitimate edit
- * of an old invoice saveable in a book that already went negative before this rule
- * existed, while any increase beyond the original still has to be covered by real
- * stock. A brand-new sale has no original, so a zero or negative balance refuses it.
+ * Chronological, not just a final balance: a sale dated before the purchase that
+ * covers it is refused (its cost would replay as zero and the purchase value
+ * would vanish), and a back-dated sale that would starve a later sale is refused
+ * for the excess. A purchase return is capped the same way — returning more to a
+ * supplier than is on hand invents negative stock. Lines of the same item are
+ * aggregated, quantities convert to the base unit, and an item marked
+ * «لا يتتبع المخزون» (tracksStock === false) is exempt by design.
  *
- * Lines of the same item are aggregated before comparing, quantities are converted
- * to the base unit (tons through the item's bags-per-ton), returns and purchases are
- * never refused, and an item the owner explicitly marked «لا يتتبع المخزون»
- * (tracksStock === false) is exempt: it has no stock to sell from by design.
+ * Editing keeps its floor: re-saving an invoice at or below the quantity it
+ * already had out, without moving it earlier, stays saveable in a book that
+ * went negative before this rule existed.
  */
+export const STOCK_OUT_TYPES = ['sale', 'compensation', 'purchaseReturn'];
+
 export function stockShortages({ documents, items, candidate, original }) {
-  if (!candidate || !STOCK_OUT_TO_CUSTOMER.includes(candidate.type)) return [];
+  if (!candidate || !STOCK_OUT_TYPES.includes(candidate.type)) return [];
   const itemMap = new Map((items || []).map((item) => [item.id, item]));
   const requested = aggregatedBaseQty3(candidate, itemMap);
   if (requested.size === 0) return [];
-  const originalQty = original && STOCK_OUT_TO_CUSTOMER.includes(original.type)
+  const originalQty = original && STOCK_OUT_TYPES.includes(original.type)
     ? aggregatedBaseQty3(original, itemMap)
     : new Map();
-  const onHand = new Map();
-  for (const document of documents || []) {
-    if (!document || document.deletedAt || document.status === 'draft') continue;
-    if (original && document.id === original.id) continue;
-    if (!original && candidate.id && document.id === candidate.id) continue;
-    const effect = STOCK_EFFECT[document.type] || 0;
-    if (effect === 0) continue;
-    for (const [itemId, qty3] of aggregatedBaseQty3(document, itemMap)) {
-      onHand.set(itemId, (onHand.get(itemId) || 0) + effect * qty3);
-    }
-  }
+  const candidateDate = String(candidate.date || '');
+  const others = (documents || []).filter((document) => document
+    && !document.deletedAt && document.status !== 'draft'
+    && !(original && document.id === original.id)
+    && !(!original && candidate.id && document.id === candidate.id));
   const shortages = [];
   for (const [itemId, requestedQty3] of requested) {
     const item = itemMap.get(itemId);
     if (!item || item.tracksStock === false) continue;
-    const availableQty3 = Math.max(onHand.get(itemId) || 0, originalQty.get(itemId) || 0);
-    if (requestedQty3 > availableQty3) {
+    if (original && requestedQty3 <= (originalQty.get(itemId) || 0)
+      && candidateDate >= String(original.date || '')) continue;
+    // Timeline of this item without the candidate, in replay order.
+    const events = [];
+    for (const document of others) {
+      const effect = STOCK_EFFECT[document.type] || 0;
+      if (effect === 0) continue;
+      const qty3 = aggregatedBaseQty3(document, itemMap).get(itemId) || 0;
+      if (qty3) events.push({ date: String(document.date || ''), createdAt: String(document.createdAt || ''), id: String(document.id), delta: effect * qty3 });
+    }
+    events.sort((a, b) => (a.date !== b.date ? (a.date < b.date ? -1 : 1)
+      : a.createdAt !== b.createdAt ? (a.createdAt < b.createdAt ? -1 : 1)
+        : (a.id < b.id ? -1 : 1)));
+    // The candidate lands at the end of its own day unless it is an edit keeping
+    // its original timestamp, matching replay order (date, createdAt, id).
+    const candidateCreatedAt = String(candidate.createdAt || (original && original.createdAt) || '9999');
+    let baseline = 0;
+    let worstWorsening = 0;
+    let inserted = false;
+    const checkPoint = (base, withCandidate) => {
+      const worsening = Math.max(0, -withCandidate) - Math.max(0, -base);
+      if (worsening > worstWorsening) worstWorsening = worsening;
+    };
+    for (const event of events) {
+      if (!inserted && (event.date > candidateDate
+        || (event.date === candidateDate && event.createdAt > candidateCreatedAt))) {
+        checkPoint(baseline, baseline - requestedQty3);
+        inserted = true;
+      }
+      baseline += event.delta;
+      if (inserted) checkPoint(baseline, baseline - requestedQty3);
+    }
+    if (!inserted) checkPoint(baseline, baseline - requestedQty3);
+    if (worstWorsening > 0) {
+      const availableQty3 = Math.max(0, requestedQty3 - worstWorsening);
       shortages.push({
         itemId,
         itemName: itemDisplayName(item),
         unit: item.baseUnit,
+        type: candidate.type,
         availableQty3,
         requestedQty3,
-        availableText: formatQty(Math.max(availableQty3, 0), { unit: item.baseUnit }),
+        availableText: formatQty(availableQty3, { unit: item.baseUnit }),
         requestedText: formatQty(requestedQty3, { unit: item.baseUnit }),
       });
     }
   }
   return shortages;
+}
+
+/**
+ * Items whose on-hand quantity a document change would push below zero (or
+ * further below zero than it already is): editing or deleting a purchase or a
+ * sale return after the goods were sold, or returning more to a supplier than
+ * is on hand. The sale rule above hard-blocks overselling; these paths only
+ * warn, because correcting a genuinely wrong purchase must stay possible.
+ * `candidate: null` means deleting `original`.
+ */
+export function negativeStockAfter({ documents, items, candidate, original }) {
+  const itemMap = new Map((items || []).map((item) => [item.id, item]));
+  const live = (documents || []).filter((document) => document
+    && !document.deletedAt && document.status !== 'draft');
+  const beforeDocs = live;
+  const afterDocs = live.filter((document) => !(original && document.id === original.id)
+    && !(!original && candidate && document.id === candidate.id));
+  if (candidate && !candidate.deletedAt && candidate.status !== 'draft') afterDocs.push(candidate);
+  // Chronological, not just a final balance: moving a purchase to after the
+  // sale it covered (or deleting it while a later purchase covers the total)
+  // leaves the final quantity healthy while the sale replays uncovered and its
+  // cost collapses to zero. Compare the worst negative depth of each item's
+  // timeline before and after the change, in replay order.
+  const worstDepth = (docs) => {
+    const events = new Map();
+    for (const document of docs) {
+      const effect = STOCK_EFFECT[document.type] || 0;
+      if (effect === 0) continue;
+      for (const [itemId, qty3] of aggregatedBaseQty3(document, itemMap)) {
+        if (!events.has(itemId)) events.set(itemId, []);
+        events.get(itemId).push({
+          date: String(document.date || ''),
+          createdAt: String(document.createdAt || ''),
+          id: String(document.id),
+          delta: effect * qty3,
+        });
+      }
+    }
+    const worst = new Map();
+    for (const [itemId, rows] of events) {
+      rows.sort((a, b) => (a.date !== b.date ? (a.date < b.date ? -1 : 1)
+        : a.createdAt !== b.createdAt ? (a.createdAt < b.createdAt ? -1 : 1)
+          : (a.id < b.id ? -1 : 1)));
+      let balance = 0;
+      let deepest = 0;
+      for (const row of rows) {
+        balance += row.delta;
+        if (balance < deepest) deepest = balance;
+      }
+      worst.set(itemId, { deepest, final: balance });
+    }
+    return worst;
+  };
+  const before = worstDepth(beforeDocs);
+  const after = worstDepth(afterDocs);
+  const rows = [];
+  for (const [itemId, afterState] of after) {
+    const item = itemMap.get(itemId);
+    if (!item || item.tracksStock === false) continue;
+    const beforeState = before.get(itemId) || { deepest: 0, final: 0 };
+    if (afterState.deepest < 0 && afterState.deepest < beforeState.deepest) {
+      rows.push({
+        itemId,
+        itemName: itemDisplayName(item),
+        unit: item.baseUnit,
+        beforeQty3: beforeState.final,
+        afterQty3: afterState.deepest,
+        finalQty3: afterState.final,
+        afterText: formatQty(afterState.deepest, { unit: item.baseUnit }),
+      });
+    }
+  }
+  return rows;
 }
 
 export function sortDocuments(documents) {
@@ -128,7 +229,7 @@ function recomputeCost(state) {
 /** Cost of one line at the moment it is processed. */
 function lineCost(item, state, line, document, baseQty3, context) {
   const effect = STOCK_EFFECT[document.type] || 0;
-  if (!item.tracksStock) {
+  if (item.tracksStock === false) {
     return { costMilli: Math.trunc(item.defaultCost || 0) * 1000, provisional: Math.trunc(item.defaultCost || 0) === 0 };
   }
   if (effect > 0 && document.type === 'saleReturn' && document.sourceDocumentId) {
@@ -153,6 +254,9 @@ function lineCost(item, state, line, document, baseQty3, context) {
     // Nothing on hand: the cost comes from the item default and is provisional until a
     // purchase is replayed before this sale.
     return { costMilli: state.costMilli, provisional: true };
+  }
+  if (effect > 0 && document.type === 'saleReturn' && state.qty3 <= 0 && state.costMilli === 0) {
+    return { costMilli: 0, provisional: true };
   }
   return { costMilli: state.costMilli, provisional: state.provisional };
 }
@@ -240,7 +344,7 @@ export function replayStock({ documents, items }) {
       const baseQty3 = toBaseQty3(item, line.qty3, line.unit);
       const itemState = state.get(item.id) || initialState(item);
       state.set(item.id, itemState);
-      if (!item.tracksStock) {
+      if (item.tracksStock === false) {
         const costMilli = Math.trunc(item.defaultCost || 0) * 1000;
         const costPiasters = costFor(baseQty3, costMilli);
         docRecord.lines.push({ itemId: item.id, index: line.index, baseQty3, costMilli, costPiasters, provisionalCost: Math.trunc(item.defaultCost || 0) === 0, noStock: true });
@@ -252,12 +356,25 @@ export function replayStock({ documents, items }) {
       const expiryState = expiryStateFor(item.id);
       let expiryAllocation = null;
       if (effect > 0) {
-        // Receipt: value comes from what was paid for the line (after line and invoice discounts).
-        const linkedReturn = document.type === 'saleReturn' && document.sourceDocumentId;
-        costPiasters = linkedReturn
+        // Receipt valuation depends on the document kind:
+        // - a purchase enters at what was paid for the line (after discounts);
+        // - a sale return re-enters at COST, never at its sale price: the linked
+        //   return takes the original sale line's cost, an unlinked return takes
+        //   the item's current weighted-average cost (or its default cost when
+        //   nothing is on hand). Valuing an unlinked return at the sale price
+        //   inflated both inventory value and profit by the return's margin.
+        costPiasters = document.type === 'saleReturn'
           ? costFor(baseQty3, costInfo.costMilli)
           : line.netAfterInvoiceDiscount;
         const receiptMilli = baseQty3 > 0 ? divRoundHalfUp(costPiasters * 1000000, baseQty3) : costInfo.costMilli;
+        // A sale return that arrives before any purchase (or before its source
+        // sale) with no known cost enters at zero. That must be flagged
+        // provisional — like a sale with nothing on hand — never silent: the
+        // average is polluted until a purchase dated before the return is
+        // replayed ahead of it and revalues it at real cost.
+        const provisionalReceipt = document.type === 'saleReturn'
+          && (costInfo.provisional === true || costInfo.costMilli === 0);
+        if (provisionalReceipt) itemState.provisional = true;
         itemState.qty3 += baseQty3;
         itemState.valuePiasters += costPiasters;
         recomputeCost(itemState);
@@ -270,8 +387,22 @@ export function replayStock({ documents, items }) {
             ? source.lines.find((row) => row.itemId === line.itemId && (line.sourceLineIndex === undefined || row.index === line.sourceLineIndex))
             : null;
           if (sourceLine && Array.isArray(sourceLine.expiryAllocation)) {
-            expiryAllocation = sourceLine.expiryAllocation.map((row) => ({ ...row }));
-            for (const row of sourceLine.expiryAllocation) addToBucket(expiryState, row.expiry, row.qty3);
+            // Only the returned quantity goes back, taken from the source
+            // allocation rows in order — never the whole original sale.
+            expiryAllocation = [];
+            let left = baseQty3;
+            for (const row of sourceLine.expiryAllocation) {
+              if (left <= 0) break;
+              const take = Math.min(left, row.qty3);
+              if (take <= 0) continue;
+              expiryAllocation.push({ expiry: row.expiry, qty3: take });
+              addToBucket(expiryState, row.expiry, take);
+              left -= take;
+            }
+            if (left > 0) {
+              expiryAllocation.push({ expiry: expiryKey(line.expiry) || null, qty3: left });
+              addToBucket(expiryState, line.expiry, left);
+            }
           } else {
             addToBucket(expiryState, line.expiry, baseQty3);
           }
@@ -292,27 +423,39 @@ export function replayStock({ documents, items }) {
           qtyAfter3: itemState.qty3,
           costMilliAfter: itemState.costMilli,
           expiry: expiryKey(line.expiry),
-          provisional: false,
+          provisional: provisionalReceipt,
         };
         movements.push(movement);
         docRecord.lines.push({
           itemId: item.id, index: line.index, baseQty3, costMilli: receiptMilli, costPiasters,
-          provisionalCost: false, expiryAllocation: expiryAllocation || [{ expiry: expiryKey(line.expiry) || null, qty3: baseQty3 }],
+          provisionalCost: provisionalReceipt, expiryAllocation: expiryAllocation || [{ expiry: expiryKey(line.expiry) || null, qty3: baseQty3 }],
         });
         docRecord.totalCost += costPiasters;
         itemState.lastMovementDate = document.date;
         continue;
       }
       if (effect < 0) {
+        if (costInfo.provisional === true) itemState.provisional = true;
         costPiasters = costFor(baseQty3, costInfo.costMilli);
         itemState.qty3 -= baseQty3;
         itemState.valuePiasters -= costPiasters;
         recomputeCost(itemState);
         if (document.type === 'purchaseReturn') {
+          // Take from the typed expiry bucket first, then FEFO for any rest, so a
+          // mistyped expiry cannot leave a negative bucket beside a positive one.
           const key = expiryKey(line.expiry);
-          if (key) expiryState.dated.set(key, (expiryState.dated.get(key) || 0) - baseQty3);
-          else expiryState.undated -= baseQty3;
-          expiryAllocation = [{ expiry: key || null, qty3: baseQty3 }];
+          expiryAllocation = [];
+          let left = baseQty3;
+          if (key) {
+            const available = Math.max(0, expiryState.dated.get(key) || 0);
+            const take = Math.min(left, available);
+            if (take > 0) {
+              expiryState.dated.set(key, available - take);
+              expiryAllocation.push({ expiry: key, qty3: take });
+              left -= take;
+            }
+          }
+          if (left > 0) expiryAllocation.push(...consumeFefo(expiryState, left));
         } else {
           expiryAllocation = consumeFefo(expiryState, baseQty3);
         }
@@ -453,4 +596,44 @@ export function lineCostValue(item, line, docCost) {
     if (found) return found.costPiasters;
   }
   return lineTotal(line.qty3, 0);
+}
+
+/**
+ * Sale-return lines that exceed what this customer was ever sold (net of earlier
+ * returns): a ghost return invents stock and pollutes average cost. Warn-only in
+ * the editor, because opening stock sold before the program existed is real.
+ */
+export function saleReturnExcess({ documents, items, candidate, original }) {
+  if (!candidate || candidate.type !== 'saleReturn') return [];
+  const itemMap = new Map((items || []).map((item) => [item.id, item]));
+  const requested = aggregatedBaseQty3(candidate, itemMap);
+  const netSold = new Map();
+  for (const document of documents || []) {
+    if (!document || document.deletedAt || document.status === 'draft') continue;
+    if (document.partyId !== candidate.partyId) continue;
+    if (original && document.id === original.id) continue;
+    const sign = document.type === 'sale' ? 1 : document.type === 'saleReturn' ? -1 : 0;
+    if (!sign) continue;
+    for (const [itemId, qty3] of aggregatedBaseQty3(document, itemMap)) {
+      netSold.set(itemId, (netSold.get(itemId) || 0) + sign * qty3);
+    }
+  }
+  const excess = [];
+  for (const [itemId, requestedQty3] of requested) {
+    const item = itemMap.get(itemId);
+    if (!item || item.tracksStock === false) continue;
+    const soldQty3 = Math.max(0, netSold.get(itemId) || 0);
+    if (requestedQty3 > soldQty3) {
+      excess.push({
+        itemId,
+        itemName: itemDisplayName(item),
+        unit: item.baseUnit,
+        soldQty3,
+        requestedQty3,
+        soldText: formatQty(soldQty3, { unit: item.baseUnit }),
+        requestedText: formatQty(requestedQty3, { unit: item.baseUnit }),
+      });
+    }
+  }
+  return excess;
 }

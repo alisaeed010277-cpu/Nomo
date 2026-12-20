@@ -6,7 +6,9 @@ import { checkIntegrity, datasetChecksum } from '../js/domain/integrity.js';
 import { replayStock } from '../js/domain/stock.js';
 import { computePartyBalances, computeAccountBalances } from '../js/domain/ledger.js';
 
-const item = { id: 'i1', division: 'feed', name: 'علف', baseUnit: 'شيكارة', cost: 8000, active: true };
+// tracksStock false: this fixture sells with no purchase; a tracked item sold
+// without stock is exactly what the negative-stock finding exists to report.
+const item = { id: 'i1', division: 'feed', name: 'علف', baseUnit: 'شيكارة', cost: 8000, active: true, tracksStock: false };
 const party = { id: 'p1', division: 'feed', name: 'حسن', isCustomer: true, isSupplier: false };
 const account = { id: 'a1', division: 'shared', name: 'خزنة', kind: 'cash', active: true };
 

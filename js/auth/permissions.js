@@ -96,3 +96,28 @@ export function canSeeShared() {
 export function canSeeConsolidated() {
   return can('viewConsolidated');
 }
+
+/**
+ * The real model: every linked user has full working access; only the owner
+ * administers users, settings and data export (the server enforces the same).
+ * An unlinked device is its owner's, so it keeps full access.
+ */
+export function permissionsForSession(session) {
+  if (!session || !session.workspaceId || !session.role || session.role === 'owner') {
+    return M1_SESSION_PERMISSIONS;
+  }
+  const divisions = {};
+  for (const id of DIVISION_IDS) {
+    divisions[id] = Object.fromEntries(DIVISION_FLAGS.map((flag) => [flag, true]));
+  }
+  return {
+    role: session.role,
+    all: false,
+    divisions,
+    global: {
+      viewConsolidated: true, viewShared: true, manageShared: true,
+      viewTreasury: true, transfers: true,
+      manageUsers: false, manageSettings: false, exportData: false,
+    },
+  };
+}

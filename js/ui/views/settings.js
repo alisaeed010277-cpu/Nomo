@@ -4,6 +4,7 @@ import { DIVISION_IDS, DIVISIONS } from '../../config/divisions.js';
 import { SCHEMA_VERSION, SYNCED_STORES } from '../../db.js';
 import { storageStatus, requestPersistentStorage } from '../../backup.js';
 import { isBackendConfigured, apiBase } from '../../config/backend.js';
+import { APP_VERSION } from '../../config/version.js';
 import { t } from '../../i18n/ar.js';
 import { digits, money, today } from '../format.js';
 import { toWesternDigits } from '../../domain/money.js';
@@ -399,13 +400,14 @@ export async function render(ctx) {
         },
       }),
       el('span', { class: 'checkbox__label' }, t('settings.medsExpiry'))));
+    const thresholdsInput = textInput({
+      value: (settings.private.nearExpiryThresholds || []).join(', '),
+      onInput: () => {},
+      onEnter: () => {},
+    });
     m3Node.appendChild(field({
       label: t('settings.expiryThresholds'),
-      control: textInput({
-        value: (settings.private.nearExpiryThresholds || []).join(', '),
-        onInput: () => {},
-        onEnter: () => {},
-      }),
+      control: thresholdsInput,
       hint: t('settings.expiryThresholdsHint'),
     }));
     const saveThresholds = button({
@@ -413,7 +415,7 @@ export async function render(ctx) {
       tone: 'ghost',
       size: 'sm',
       onClick: async () => {
-        const input = m3Node.querySelector('input.input');
+        const input = thresholdsInput;
         const values = String(input && input.value ? input.value : '')
           .split(/[,\s\u060C]+/)
           .map((value) => Number(toWesternDigits(value).trim()))
@@ -468,6 +470,7 @@ export async function render(ctx) {
     children: frag(
       el('div', { class: 'info-grid' },
         el('div', { class: 'info-cell' }, el('span', { class: 'info-cell__label' }, t('settings.records')), el('strong', {}, digits(totalRecords))),
+        el('div', { class: 'info-cell' }, el('span', { class: 'info-cell__label' }, t('settings.appVersion')), el('strong', {}, digits(APP_VERSION))),
         el('div', { class: 'info-cell' }, el('span', { class: 'info-cell__label' }, t('settings.schemaVersion')), el('strong', {}, digits(meta.schemaVersion))),
         el('div', { class: 'info-cell' }, el('span', { class: 'info-cell__label' }, t('settings.lastBackup')), el('strong', {}, meta.lastBackupAt ? digits(String(meta.lastBackupAt).slice(0, 10)) : '—')),
         el('div', { class: 'info-cell' }, el('span', { class: 'info-cell__label' }, t('settings.sync')), el('strong', {}, isBackendConfigured() ? apiBase() : t('settings.syncLocalOnly')))),
@@ -513,7 +516,8 @@ export async function render(ctx) {
     title: t('settings.about'),
     children: frag(
       el('p', {}, t('app.name')),
-      el('p', { class: 'muted' }, t('settings.aboutVersion', { version: digits(SCHEMA_VERSION) })),
+      el('p', { class: 'muted' }, t('settings.aboutVersion', { version: digits(APP_VERSION) })),
+      el('p', { class: 'muted' }, t('settings.aboutDataVersion', { version: digits(SCHEMA_VERSION) })),
       el('p', { class: 'muted' }, t('settings.aboutOffline'))),
   }));
 

@@ -55,6 +55,10 @@ export function computeDivisionRevenue({ division, documents, docCosts, expenses
       cogs += cost;
     } else if (document.type === 'purchase') {
       purchases += totals.total;
+    } else if (document.type === 'purchaseReturn') {
+      // Net purchases: the dashboard card sits beside net sales, so a purchase
+      // return must come off it instead of leaving the gross figure standing.
+      purchases -= totals.total;
     }
   }
   let directExpenses = 0;
@@ -93,7 +97,7 @@ export function netSalesByMonth(documents, range) {
     if (!out[month]) out[month] = { chicks: 0, feed: 0, meds: 0 };
     if (document.type === 'sale') {
       const totals = computeDocumentTotals(document);
-      out[month][document.division] += totals.total - totals.discountTotal;
+      out[month][document.division] += totals.total;
     } else if (document.type === 'saleReturn' || document.type === 'compensation') {
       const totals = computeDocumentTotals(document);
       out[month][document.division] -= totals.total;

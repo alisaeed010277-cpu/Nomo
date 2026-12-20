@@ -5,7 +5,7 @@ import { SYNCED_STORES, SCHEMA_VERSION } from './db.js';
 import { normalizeArabic } from './domain/search.js';
 import { computeDocumentTotals } from './domain/ledger.js';
 import { computePartyBalances, computeAccountBalances } from './domain/ledger.js';
-import { replayStock, stockShortages, STOCK_OUT_TO_CUSTOMER } from './domain/stock.js';
+import { replayStock, stockShortages, negativeStockAfter, STOCK_OUT_TYPES } from './domain/stock.js';
 import { DOCUMENT_TYPE_CODE, DIVISION_IDS, DIVISIONS, SHARED } from './config/divisions.js';
 import { makeAuditRow } from './audit.js';
 import { unitsForItem } from './domain/qty.js';
@@ -28,6 +28,16 @@ export function newId() {
 }
 
 export const DEFAULT_STAMP = '1970-01-01T00:00:00.000Z';
+
+/** A real calendar date in YYYY-MM-DD form (2026-13-45 is not one). */
+export function isValidDateText(value) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(value || ''));
+  if (!match) return false;
+  const date = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3])));
+  return date.getUTCFullYear() === Number(match[1])
+    && date.getUTCMonth() === Number(match[2]) - 1
+    && date.getUTCDate() === Number(match[3]);
+}
 
 export const DEFAULT_SETTINGS = {
   public: {
@@ -138,10 +148,12 @@ const STORE_VALIDATORS = {
   expenses(data) {
     if (!Number.isInteger(data.amount) || data.amount <= 0) throw new StoreError('validation.amountRequired');
     if (!data.date) throw new StoreError('validation.dateRequired');
+    if (!isValidDateText(data.date)) throw new StoreError('validation.dateInvalid');
     if (!data.accountId) throw new StoreError('validation.accountRequired');
   },
   transfers(data) {
     if (!Number.isInteger(data.amount) || data.amount <= 0) throw new StoreError('validation.amountRequired');
+    if (data.date && !isValidDateText(data.date)) throw new StoreError('validation.dateInvalid');
     if (!data.fromAccountId || !data.toAccountId) throw new StoreError('validation.accountRequired');
     if (data.fromAccountId === data.toAccountId) throw new StoreError('validation.transferSameAccount');
   },
@@ -149,6 +161,8 @@ const STORE_VALIDATORS = {
     if (!Number.isInteger(data.amount) || data.amount <= 0) throw new StoreError('validation.amountRequired');
     if (!data.partyId) throw new StoreError('validation.partyRequired');
     if (!['in', 'out'].includes(data.direction)) throw new StoreError('validation.directionRequired');
+    if (data.date && !isValidDateText(data.date)) throw new StoreError('validation.dateInvalid');
+    if (data.cheque && data.cheque.dueDate && !isValidDateText(data.cheque.dueDate)) throw new StoreError('validation.dateInvalid');
     const method = data.method || 'cash';
     if (!PAYMENT_METHODS.includes(method)) throw new StoreError('validation.methodRequired');
     if (method === 'cheque') {
@@ -158,6 +172,14 @@ const STORE_VALIDATORS = {
       if (!CHEQUE_STATUSES.includes(data.cheque.status || 'pending')) throw new StoreError('validation.chequeStatusRequired');
     } else if (!data.accountId) {
       throw new StoreError('validation.accountRequired');
+    }
+  },
+  recurringExpenseTemplates(data) {
+    if (!Number.isInteger(data.amount) || data.amount <= 0) throw new StoreError('validation.amountRequired');
+    if (!data.accountId) throw new StoreError('validation.accountRequired');
+    if (!data.category) throw new StoreError('validation.categoryRequired');
+    if (!Number.isInteger(data.dayOfMonth) || data.dayOfMonth < 1 || data.dayOfMonth > 28) {
+      throw new StoreError('validation.dayOfMonthInvalid');
     }
   },
   openingBalances(data) {
@@ -182,6 +204,8 @@ export function validateDocument(input, context = {}) {
   if (!DIVISION_IDS.includes(input.division)) push(errors, 'validation.divisionRequired', 'division');
   if (!DOCUMENT_TYPE_CODE[input.type]) push(errors, 'validation.typeRequired', 'type');
   if (!input.date) push(errors, 'validation.dateRequired', 'date');
+  else if (!isValidDateText(input.date)) push(errors, 'validation.dateInvalid', 'date');
+  if (input.dueDate && !isValidDateText(input.dueDate)) push(errors, 'validation.dateInvalid', 'dueDate');
   const party = parties.find((row) => row.id === input.partyId);
   if (!party) push(errors, 'validation.partyRequired', 'partyId');
   else if (party.division !== input.division) push(errors, 'validation.partyWrongDivision', 'partyId');
@@ -219,6 +243,17 @@ export function validateDocument(input, context = {}) {
     push(errors, 'validation.methodRequired', 'paidMethod');
   }
   if (input.paidNow && (!Number.isInteger(input.paidNow) || input.paidNow < 0)) push(errors, 'validation.amountRequired', 'paidNow');
+  // A compensation / purchase credit moves no cash: a paidNow on it used to vanish
+  // from the treasury and the balance while the statement counted it.
+  if (input.paidNow && (input.type === 'compensation' || input.type === 'purchaseCredit')) {
+    push(errors, 'validation.paidNowNotAllowed', 'paidNow');
+  }
+  if (input.paidNow && Number.isInteger(input.paidNow) && lines.length) {
+    const totals = computeDocumentTotals(input);
+    // Warning only: paying more than the invoice can be a genuine advance, and
+    // aging now carries the excess as party credit instead of losing it.
+    if (input.paidNow > totals.total) push(warnings, 'validation.paidNowExceedsTotal', 'paidNow');
+  }
   // No sale without stock. The caller passes the live documents (and, on an edit, the
   // document being edited) so the check sees the real on-hand quantity; without them
   // there is nothing to check against and the store's commit-time re-check decides.
@@ -229,7 +264,7 @@ export function validateDocument(input, context = {}) {
       candidate: input,
       original: context.original || null,
     })) {
-      push(errors, 'validation.insufficientStock', 'lines', null, {
+      push(errors, shortage.type === 'purchaseReturn' ? 'validation.insufficientStockReturn' : 'validation.insufficientStock', 'lines', null, {
         item: shortage.itemName,
         available: shortage.availableText,
         requested: shortage.requestedText,
@@ -289,8 +324,12 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     return merged;
   }
 
-  function outboxRow(storeName, record, op) {
+  function outboxRow(storeName, record, op, options = {}) {
     return {
+      // A receipt edit/delete the user explicitly confirmed after the timeline
+      // warning carries its override to the Worker, which otherwise refuses a
+      // change that starves an earlier sale. Never set for an oversell.
+      ...(options.stockTimelineOverride === true ? { stockTimelineOverride: true } : {}),
       // One row per record: a second write before the first is pushed replaces it, so the
       // queue can never send an older body after a newer one. The key is stable on purpose.
       id: `${storeName}\u0000${record.id}`,
@@ -393,7 +432,7 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
         })),
       });
     }
-    if (!STOCK_OUT_TO_CUSTOMER.includes(candidate.type)) return;
+    if (!STOCK_OUT_TYPES.includes(candidate.type)) return;
     const [documents, items] = await Promise.all([
       tx.getAll('documents'),
       tx.getAll('items'),
@@ -409,7 +448,7 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
         ok: false,
         warnings: [],
         errors: shortages.map((shortage) => ({
-          code: 'validation.insufficientStock',
+          code: shortage.type === 'purchaseReturn' ? 'validation.insufficientStockReturn' : 'validation.insufficientStock',
           field: 'lines',
           index: null,
           params: {
@@ -420,6 +459,41 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
         })),
       });
     }
+  }
+
+  /**
+   * Receipt-side timeline guard: editing or deleting a purchase / sale return
+   * so an earlier sale loses its cover (date moved past the sale, quantity cut,
+   * delete covered only by a later purchase) deepens the chronological
+   * negative. The editor warns and confirms explicitly; without that explicit
+   * override the commit layer refuses, so no other path can do it silently.
+   * A documented legitimate correction stays possible through the override.
+   */
+  async function assertTimelineInsideTx(tx, candidate, original, allowOverride) {
+    if (allowOverride) return false;
+    const [documents, items] = await Promise.all([
+      tx.getAll('documents'),
+      tx.getAll('items'),
+    ]);
+    const rows = negativeStockAfter({
+      documents: documents.filter((row) => !row.deletedAt),
+      items: items.filter((row) => !row.deletedAt),
+      candidate: candidate || null,
+      original: original || null,
+    });
+    if (rows.length) {
+      throw new StoreError('validation.negativeStockTimeline', {
+        ok: false,
+        warnings: [],
+        errors: rows.map((row) => ({
+          code: 'validation.negativeStockTimeline',
+          field: 'lines',
+          index: null,
+          params: { item: row.itemName, after: row.afterText },
+        })),
+      });
+    }
+    return false;
   }
 
   async function create(storeName, data) {
@@ -458,9 +532,14 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
       ? [storeName, 'outbox', 'auditLog', 'items']
       : [storeName, 'outbox', 'auditLog'];
     await db.tx(txStores, 'readwrite', async (tx) => {
-      if (storeName === 'documents') await assertStockInsideTx(tx, merged, existing);
+      if (storeName === 'documents') {
+        await assertStockInsideTx(tx, merged, existing);
+        await assertTimelineInsideTx(tx, merged, existing, options.allowNegativeStockTimeline === true);
+      }
       await tx.put(storeName, merged);
-      await tx.put('outbox', outboxRow(storeName, merged, 'put'));
+      await tx.put('outbox', outboxRow(storeName, merged, 'put', {
+        stockTimelineOverride: options.allowNegativeStockTimeline === true,
+      }));
       await auditInside(tx, {
         action: 'update',
         entity: storeName,
@@ -482,10 +561,28 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     if (options.confirmText !== undefined && String(options.confirmText).trim() !== String(options.expected || existing.name || existing.number || '').trim()) {
       throw new StoreError('validation.confirmMismatch');
     }
+    // A party or item with movements cannot be deleted: its documents would be
+    // left pointing at «غير معروف» while still moving balances and stock.
+    if (storeName === 'parties' || storeName === 'items') {
+      const documents = await list('documents');
+      const payments = storeName === 'parties' ? await list('payments') : [];
+      const used = storeName === 'parties'
+        ? documents.some((document) => document.partyId === id)
+          || payments.some((payment) => payment.partyId === id)
+        : documents.some((document) => (document.lines || []).some((line) => line.itemId === id));
+      if (used) throw new StoreError('validation.deleteHasMovements');
+    }
     const tombstone = stampUpdate(existing, { deletedAt: now() });
-    await db.tx([storeName, 'outbox', 'auditLog'], 'readwrite', async (tx) => {
+    const removeStores = storeName === 'documents'
+      ? [storeName, 'outbox', 'auditLog', 'items'] : [storeName, 'outbox', 'auditLog'];
+    await db.tx(removeStores, 'readwrite', async (tx) => {
+      if (storeName === 'documents') {
+        await assertTimelineInsideTx(tx, null, existing, options.allowNegativeStockTimeline === true);
+      }
       await tx.put(storeName, tombstone);
-      await tx.put('outbox', outboxRow(storeName, tombstone, 'delete'));
+      await tx.put('outbox', outboxRow(storeName, tombstone, 'delete', {
+        stockTimelineOverride: options.allowNegativeStockTimeline === true,
+      }));
       await auditInside(tx, {
         action: 'delete',
         entity: storeName,
@@ -576,9 +673,12 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     if (!validation.ok) throw new StoreError('validation.documentInvalid', validation);
     const record = await db.tx(['documents', 'outbox', 'auditLog', 'items'], 'readwrite', async (tx) => {
       await assertStockInsideTx(tx, merged, existing);
+      await assertTimelineInsideTx(tx, merged, existing, options.allowNegativeStockTimeline === true);
       const updated = stampUpdate(existing, clean);
       await tx.put('documents', updated);
-      await tx.put('outbox', outboxRow('documents', updated, 'put'));
+      await tx.put('outbox', outboxRow('documents', updated, 'put', {
+        stockTimelineOverride: options.allowNegativeStockTimeline === true,
+      }));
       await auditInside(tx, {
         action: 'update',
         entity: 'documents',
@@ -594,15 +694,18 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     return { record, warnings: validation.warnings };
   }
 
-  async function deleteDocument(id, confirmNumber) {
+  async function deleteDocument(id, confirmNumber, options = {}) {
     await assertWritable();
     const existing = await get('documents', id);
     if (!existing) throw new StoreError('validation.recordNotFound');
     if (String(confirmNumber || '').trim() !== existing.number) throw new StoreError('validation.confirmMismatch');
     const tombstone = stampUpdate(existing, { deletedAt: now() });
-    await db.tx(['documents', 'outbox', 'auditLog'], 'readwrite', async (tx) => {
+    await db.tx(['documents', 'outbox', 'auditLog', 'items'], 'readwrite', async (tx) => {
+      await assertTimelineInsideTx(tx, null, existing, options.allowNegativeStockTimeline === true);
       await tx.put('documents', tombstone);
-      await tx.put('outbox', outboxRow('documents', tombstone, 'delete'));
+      await tx.put('outbox', outboxRow('documents', tombstone, 'delete', {
+        stockTimelineOverride: options.allowNegativeStockTimeline === true,
+      }));
       await auditInside(tx, {
         action: 'delete',
         entity: 'documents',
@@ -682,6 +785,17 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     const typed = Number(String(confirmAmount == null ? '' : confirmAmount).replace(/[^0-9.]/g, ''));
     const expected = Math.trunc(existing.amount || 0) / 100;
     if (!Number.isFinite(typed) || Math.abs(typed - expected) > 0.004) throw new StoreError('validation.confirmMismatch');
+    // A party or item with movements cannot be deleted: its documents would be
+    // left pointing at «غير معروف» while still moving balances and stock.
+    if (storeName === 'parties' || storeName === 'items') {
+      const documents = await list('documents');
+      const payments = storeName === 'parties' ? await list('payments') : [];
+      const used = storeName === 'parties'
+        ? documents.some((document) => document.partyId === id)
+          || payments.some((payment) => payment.partyId === id)
+        : documents.some((document) => (document.lines || []).some((line) => line.itemId === id));
+      if (used) throw new StoreError('validation.deleteHasMovements');
+    }
     const tombstone = stampUpdate(existing, { deletedAt: now() });
     await db.tx([storeName, 'outbox', 'auditLog'], 'readwrite', async (tx) => {
       await tx.put(storeName, tombstone);

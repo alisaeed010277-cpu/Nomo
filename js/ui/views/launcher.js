@@ -103,6 +103,8 @@ export async function render(ctx) {
 
   const grid = el('div', { class: 'launcher__grid' });
   const chequeOptions = settings ? { chequeBalanceAt: settings.private.chequeBalanceAt } : {};
+  const divisionName = (id) => (settings && settings.private.divisionNames && settings.private.divisionNames[id])
+    || t(`divisions.${id}`);
   for (const division of launcherTiles()) {
     const isConsolidated = division === 'consolidated';
     let badge = 0;
@@ -125,8 +127,8 @@ export async function render(ctx) {
     el('span', { class: 'tile__art' },
       el('img', { class: 'tile__img', src: TILE_IMAGE[division], alt: '', loading: 'eager', decoding: 'async' })),
     el('span', { class: 'tile__text' },
-      el('span', { class: 'tile__title' }, t(`divisions.${division}`)),
-      el('span', { class: 'tile__subtitle' }, isConsolidated ? t('launcher.consolidatedSubtitle') : t('launcher.tileSubtitle', { division: t(`divisions.${division}`) })))));
+      el('span', { class: 'tile__title' }, divisionName(division)),
+      el('span', { class: 'tile__subtitle' }, isConsolidated ? t('launcher.consolidatedSubtitle') : t('launcher.tileSubtitle', { division: divisionName(division) })))));
   }
   wrapper.appendChild(grid);
   wrapper.appendChild(el('p', { class: 'launcher__hint' }, t('launcher.hint')));

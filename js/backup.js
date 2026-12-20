@@ -1,9 +1,9 @@
 // Backup, snapshots and restore. Source stores only: derived data is rebuilt after import.
 
-import { BACKUP_DB_NAME, SCHEMA_VERSION, SYNCED_STORES } from './db.js';
+import { BACKUP_DB_NAME, SCHEMA_VERSION, SYNCED_STORES, migrateSnapshot } from './db.js';
 import { makeAuditRow } from './audit.js';
 import { newId } from './store.js';
-import { storeRule } from './sync/rules.js';
+import { storeRule, validateBody, normalizeLegacyBody } from './sync/rules.js';
 
 export const BACKUP_FORMAT = 'pt-app-backup';
 export const BACKUP_FORMAT_VERSION = 1;
@@ -115,13 +115,79 @@ export function buildBackupFile({ data, createdAt, schemaVersion }) {
 
 export function validateBackupFile(parsed) {
   const errors = [];
-  if (!parsed || typeof parsed !== 'object') {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     return { ok: false, errors: ['backup.invalidFile'], counts: {} };
   }
   if (parsed.format !== BACKUP_FORMAT) errors.push('backup.wrongFormat');
-  if (!parsed.data || typeof parsed.data !== 'object') errors.push('backup.missingData');
-  if (parsed.schemaVersion && Number(parsed.schemaVersion) > SCHEMA_VERSION) errors.push('backup.newerSchema');
-  if (parsed.data && parsed.checksum && checksumOf(parsed.data) !== parsed.checksum) errors.push('backup.checksumMismatch');
+  // Version stamps must be real integers in range: 'x' or a missing schema
+  // used to slip past Number(...) comparisons and skip migration silently.
+  if (!Number.isInteger(parsed.formatVersion)
+    || parsed.formatVersion < 1 || parsed.formatVersion > BACKUP_FORMAT_VERSION) {
+    errors.push('backup.newerSchema');
+  }
+  if (!Number.isInteger(parsed.schemaVersion)
+    || parsed.schemaVersion < 1 || parsed.schemaVersion > SCHEMA_VERSION) {
+    errors.push('backup.newerSchema');
+  }
+  const dataOk = parsed.data && typeof parsed.data === 'object' && !Array.isArray(parsed.data);
+  if (!dataOk) errors.push('backup.missingData');
+  // The checksum is mandatory: without it any hand-made file would pass. It is
+  // an integrity check, not a signature — the row validation below is what
+  // stops a crafted file with a correctly computed checksum.
+  if (dataOk && (!parsed.checksum || checksumOf(parsed.data) !== parsed.checksum)) {
+    errors.push('backup.checksumMismatch');
+  }
+  if (dataOk) {
+    // Every synced store must be present as an array. A missing table used to
+    // pass and then be CLEARED by a replace import — a truncated file wiped
+    // whole tables. Old legitimate backups carry every store (buildBackupFile
+    // always writes them all), so requiring them breaks nothing real.
+    for (const storeName of SYNCED_STORES) {
+      if (!Array.isArray(parsed.data[storeName])) {
+        errors.push('backup.invalidFile');
+        break;
+      }
+    }
+    if (!errors.includes('backup.invalidFile')) {
+      // Row structure, validated with the same rules the server applies —
+      // after migrating an older snapshot and healing legacy shapes, so an
+      // old legitimate backup still restores while corrupt rows (negative
+      // paidNow, junk lines, duplicate ids) are refused before anything is
+      // cleared.
+      const migrated = Number.isInteger(parsed.schemaVersion) && parsed.schemaVersion < SCHEMA_VERSION
+        ? migrateSnapshot(parsed.data, parsed.schemaVersion)
+        : parsed.data;
+      outer: for (const storeName of SYNCED_STORES) {
+        const seen = new Set();
+        for (const row of migrated[storeName] || []) {
+          if (!row || typeof row !== 'object' || Array.isArray(row)
+            || typeof row.id !== 'string' || !row.id || seen.has(row.id)) {
+            errors.push('backup.invalidFile');
+            break outer;
+          }
+          seen.add(row.id);
+          if (storeName === 'settings' && !SETTINGS_SINGLETONS.includes(row.id)) {
+            errors.push('backup.invalidFile');
+            break outer;
+          }
+          const localOnly = (storeRule(storeName) || {}).neverSync || [];
+          const stripped = { ...row };
+          for (const key of localOnly) delete stripped[key];
+          const healed = normalizeLegacyBody(storeName, stripped);
+          if (!validateBody(storeName, healed).ok) {
+            errors.push('backup.invalidFile');
+            break outer;
+          }
+        }
+      }
+    }
+    if (parsed.counts !== undefined) {
+      const actual = countRecords(parsed.data);
+      const countsOk = parsed.counts && typeof parsed.counts === 'object'
+        && SYNCED_STORES.every((storeName) => Number(parsed.counts[storeName] || 0) === actual[storeName]);
+      if (!countsOk) errors.push('backup.invalidFile');
+    }
+  }
   const counts = countRecords(parsed.data || {});
   return { ok: errors.length === 0, errors, counts };
 }
@@ -264,9 +330,16 @@ export async function importBackup({ dbAccess, store, backupDatabase, parsed, us
     });
   }
   const now = clock ? clock() : new Date().toISOString();
+  // An older backup is migrated to the current schema before anything is written.
+  if (parsed.schemaVersion && Number(parsed.schemaVersion) < SCHEMA_VERSION) {
+    parsed = { ...parsed, data: migrateSnapshot(parsed.data, Number(parsed.schemaVersion)) };
+  }
   const counts = {};
   const changed = [];
+  const prepared = new Map();
   for (const storeName of SYNCED_STORES) {
+    // Rows land as written; legacy shapes heal at sync time (cleanBody and the
+    // Worker normalize identically), so a restore round-trips exactly.
     const incoming = sanitizeForBackup(parsed.data)[storeName] || [];
     const existing = new Map((current[storeName] || []).map((row) => [row.id, row]));
     const records = incoming.map((row) => {
@@ -288,9 +361,15 @@ export async function importBackup({ dbAccess, store, backupDatabase, parsed, us
       };
     });
     counts[storeName] = records.length;
+    prepared.set(storeName, records);
+    for (const record of records) changed.push({ store: storeName, record });
+  }
+  // Everything is validated and prepared before the first clear: a refused or
+  // malformed file can never leave a half-replaced book behind.
+  for (const storeName of SYNCED_STORES) {
+    const records = prepared.get(storeName) || [];
     if (!mergeOnly) await dbAccess.clear(storeName);
     if (records.length) await dbAccess.putMany(storeName, records);
-    for (const record of records) changed.push({ store: storeName, record });
   }
   // A linked device merges: it never deletes what it already has, and it never drops
   // queued changes. An unlinked device replaces, which is the only place a replace is
@@ -311,6 +390,21 @@ export async function importBackup({ dbAccess, store, backupDatabase, parsed, us
   });
   await dbAccess.put('auditLog', auditRow);
   await dbAccess.put('outbox', store.outboxRow('auditLog', auditRow, 'put'));
+  // Seed the document counters past every imported number, so a restored book
+  // never reissues a number it already contains.
+  const seqMax = new Map();
+  for (const document of parsed.data.documents || []) {
+    const match = /-([A-Z]{1,3})-([A-Z0-9]+)-(\d+)$/.exec(String(document.number || ''));
+    if (!match || !document.division || !document.type) continue;
+    const key = `seq:${document.division}:${document.type}`;
+    seqMax.set(key, Math.max(seqMax.get(key) || 0, Number(match[3])));
+  }
+  for (const [key, value] of seqMax) {
+    const existing = await dbAccess.get('meta', key).catch(() => null);
+    if (!existing || Number(existing.value || 0) < value) {
+      await dbAccess.put('meta', { key, value });
+    }
+  }
   store.invalidate();
   await store.refreshDerivedStores();
   return { ok: true, counts, mergeOnly };

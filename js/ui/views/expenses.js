@@ -13,6 +13,7 @@ import {
 } from '../components.js';
 import { openSheet, closeTopSheet, confirmSheet } from '../sheet.js';
 import { toast } from '../toast.js';
+import { confirmNegativeTreasury } from '../treasury-warning.js';
 
 export async function render(ctx) {
   const { store, route, container } = ctx;
@@ -210,6 +211,7 @@ export async function openExpenseSheet(ctx, { division, settings }) {
         closeOnClick: false,
         onClick: async () => {
           try {
+            if (!(await confirmNegativeTreasury(store, [{ accountId: draft.accountId, amount: draft.amount }]))) return;
             await store.create('expenses', draft);
             toast(t('expenses.created'), { tone: 'success' });
             afterSave(ctx, 'expenses');
@@ -223,28 +225,45 @@ export async function openExpenseSheet(ctx, { division, settings }) {
   });
 }
 
-function openTemplateSheet(ctx, { division, settings }) {
+async function openTemplateSheet(ctx, { division, settings }) {
   const { store } = ctx;
   const draft = { scope: division === 'consolidated' ? 'shared' : division, category: '', amount: 0, dayOfMonth: 1, accountId: null, active: true };
+  const dataset = await store.loadDataset();
   const body = el('div', { class: 'stack' });
+  const categoryNode = el('div');
+  function renderTemplateCategory() {
+    clear(categoryNode);
+    const categories = draft.scope === 'shared' ? settings.private.categories.shared : settings.private.categories.direct[draft.scope] || [];
+    if (!categories.includes(draft.category)) draft.category = categories[0] || '';
+    categoryNode.appendChild(field({
+      label: t('reports.columns.category'),
+      control: searchSelect({
+        items: categories.map((category) => ({ value: category, label: category })),
+        value: draft.category,
+        onSelect: (value) => { draft.category = value; },
+      }).node,
+    }));
+  }
   body.appendChild(field({ label: t('expenses.scope'), control: segmented({
     options: [{ value: 'shared', label: t('common.shared') }, ...DIVISION_IDS.map((id) => ({ value: id, label: t(`divisions.${id}`) }))],
     value: draft.scope,
-    onChange: (value) => { draft.scope = value; },
+    onChange: (value) => { draft.scope = value; renderTemplateCategory(); },
   }) }));
-  const categories = draft.scope === 'shared' ? settings.private.categories.shared : settings.private.categories.direct[draft.scope] || [];
-  draft.category = categories[0] || '';
-  body.appendChild(field({
-    label: t('reports.columns.category'),
-    control: searchSelect({
-      items: categories.map((category) => ({ value: category, label: category })),
-      value: draft.category,
-      onSelect: (value) => { draft.category = value; },
-    }).node,
-  }));
+  body.appendChild(categoryNode);
+  renderTemplateCategory();
   body.appendChild(el('div', { class: 'grid-2' },
     field({ label: t('common.amount'), control: numberInput({ value: draft.amount, scale: 2, onChange: (value) => { draft.amount = value || 0; } }) }),
-    field({ label: t('expenses.dayOfMonth'), control: numberInput({ value: draft.dayOfMonth, scale: 0, onChange: (value) => { draft.dayOfMonth = value || 1; } }) })));
+    field({ label: t('expenses.dayOfMonth'), control: numberInput({ value: draft.dayOfMonth, scale: 0, onChange: (value) => { draft.dayOfMonth = Math.min(28, Math.max(1, value || 1)); } }) })));
+  body.appendChild(field({
+    label: t('accounts.name'),
+    control: searchSelect({
+      items: dataset.accounts.filter((account) => account.active !== false)
+        .map((account) => ({ value: account.id, label: account.name, sub: account.kind === 'cash' ? t('accounts.cash') : t('accounts.bank') })),
+      value: null,
+      placeholder: t('documents.chooseAccount'),
+      onSelect: (value) => { draft.accountId = value; },
+    }).node,
+  }));
   openSheet({
     title: t('expenses.newTemplate'),
     content: body,
@@ -314,7 +333,11 @@ async function openPostMonthSheet(ctx, { templates, settings }) {
         primary: true,
         closeOnClick: false,
         onClick: async () => {
+          try {
           const chosen = selections.filter((selection) => selection.include && selection.amount > 0);
+          if (!(await confirmNegativeTreasury(store, chosen.map((selection) => ({
+            accountId: selection.template.accountId, amount: selection.amount,
+          }))))) return;
           for (const selection of chosen) {
             await store.create('expenses', {
               scope: selection.template.scope,
@@ -329,6 +352,10 @@ async function openPostMonthSheet(ctx, { templates, settings }) {
           toast(t('expenses.posted', { count: digits(chosen.length) }), { tone: 'success' });
           closeTopSheet();
           ctx.rerender();
+          } catch (error) {
+            const message = error && error.code ? t(error.code) : String(error && error.message ? error.message : error);
+            body.insertBefore(el('p', { class: 'inline-error' }, message), body.firstChild);
+          }
         },
       },
     ],

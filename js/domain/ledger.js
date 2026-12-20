@@ -368,12 +368,14 @@ export function computeAging({ partyId, role, documents, payments, openingBalanc
   const mode = normaliseChequeMode(options.chequeBalanceAt);
   const type = role === 'supplier' ? 'purchase' : 'sale';
   const items = [];
+  const asOfDate = String(asOf || new Date().toISOString().slice(0, 10));
   // a voucher that names an invoice settles it explicitly; only the rest of the voucher is
   // free credit to spread oldest-first
   const allocated = new Map();
   const allocatedOfPayment = new Map();
   for (const payment of payments || []) {
     if (payment.partyId !== partyId || payment.role !== role) continue;
+    if (String(payment.date || '') > asOfDate) continue;
     let pointed = 0;
     const counted = chequeCountsForParty(payment, mode);
     for (const allocation of payment.allocations || []) {
@@ -384,8 +386,11 @@ export function computeAging({ partyId, role, documents, payments, openingBalanc
     }
     allocatedOfPayment.set(payment.id, pointed);
   }
-  const opening = (openingBalances || []).find((row) => row.partyId === partyId && row.role === role);
-  if (opening && Math.trunc(opening.amount || 0) > 0) {
+  // Every opening row counts: a merge/restore can leave two rows for the same
+  // party and role, and the balance sums them all — aging must too.
+  const openings = (openingBalances || []).filter((row) => row.partyId === partyId && row.role === role);
+  for (const opening of openings) {
+    if (Math.trunc(opening.amount || 0) <= 0) continue;
     // An opening balance is due from the day it was struck: the day he wrote it down, or the
     // date on the row when one was recorded. Never 1970, which made a month of debt read as
     // twenty thousand days overdue.
@@ -401,10 +406,18 @@ export function computeAging({ partyId, role, documents, payments, openingBalanc
       remaining: Math.trunc(opening.amount),
     });
   }
+  let allocationExcess = 0;
   for (const document of documents || []) {
     if (document.partyId !== partyId || document.type !== type) continue;
+    if (String(document.date || '') > asOfDate) continue;
     const totals = computeDocumentTotals(document);
-    const paid = Math.trunc(document.paidNow || 0) + (allocated.get(document.id) || 0);
+    // An allocation can outlive the invoice it pointed at (the invoice was later
+    // edited down): cap it at what the invoice can still absorb and let the
+    // excess fall back to party credit instead of vanishing.
+    const absorbable = Math.max(0, totals.total - Math.trunc(document.paidNow || 0));
+    const applied = Math.min(allocated.get(document.id) || 0, absorbable);
+    allocationExcess += (allocated.get(document.id) || 0) - applied;
+    const paid = Math.trunc(document.paidNow || 0) + applied;
     items.push({
       kind: 'document',
       documentId: document.id,
@@ -417,9 +430,25 @@ export function computeAging({ partyId, role, documents, payments, openingBalanc
     });
   }
   items.sort(compareOpenItems);
-  let credit = 0;
+  // Allocations pointing at a document that is not in the book (deleted or
+  // never arrived) still settled money against the party balance; their whole
+  // amount is excess credit here, or aging overstates the debt by that much.
+  const seenDocumentIds = new Set(items.filter((item) => item.kind === 'document').map((item) => item.documentId));
+  for (const [documentId, amount] of allocated) {
+    if (!seenDocumentIds.has(documentId)) allocationExcess += amount;
+  }
+  let credit = allocationExcess;
+  // A negative opening balance is money held for the party: credit, not debt.
+  for (const opening of openings) {
+    if (Math.trunc(opening.amount || 0) < 0) credit += -Math.trunc(opening.amount);
+  }
+  // paidNow beyond an invoice total is party credit too, never lost.
+  for (const item of items) {
+    if (item.remaining < 0) credit += -item.remaining;
+  }
   for (const payment of payments || []) {
     if (payment.partyId !== partyId || payment.role !== role) continue;
+    if (String(payment.date || '') > asOfDate) continue;
     if (!chequeCountsForParty(payment, mode)) continue;
     const amount = Math.max(0, Math.trunc(payment.amount || 0) + Math.trunc(payment.discount || 0) - (allocatedOfPayment.get(payment.id) || 0));
     const isCredit = role === 'customer' ? payment.direction === 'in' : payment.direction === 'out';
@@ -428,6 +457,52 @@ export function computeAging({ partyId, role, documents, payments, openingBalanc
   // An invoice is settled by money pointed at it, not by leftover credit: the party's
   // unallocated credit stays a party-level number (creditRemaining) so that the invoice's
   // «المتبقي» is the same figure on every screen.
+  // Document credits are different from payment credit: a sale/purchase return (or a
+  // compensation / purchase credit) cancels debt itself, so aging nets it against the
+  // oldest open items FIFO. Without this the aging table kept showing the pre-return
+  // balance while the party balance had already moved. Any excess beyond the open
+  // items joins creditRemaining so aging.total - creditRemaining still equals the
+  // party balance. This only shapes the aging view; documentRemaining is untouched.
+  const creditTypes = role === 'supplier' ? ['purchaseReturn', 'purchaseCredit'] : ['saleReturn', 'compensation'];
+  let documentCredit = 0;
+  for (const document of documents || []) {
+    if (document.partyId !== partyId || !creditTypes.includes(document.type)) continue;
+    if (String(document.date || '') > asOfDate) continue;
+    const totals = computeDocumentTotals(document);
+    const refunded = document.type === 'saleReturn' || document.type === 'purchaseReturn'
+      ? Math.trunc(document.paidNow || 0)
+      : 0;
+    // Signed: refunding more than the return total (paidNow above it) is a
+    // debit back to the party, not zero — clamping it broke the equation.
+    documentCredit += totals.total - refunded;
+  }
+  let creditLeft = documentCredit;
+  for (const item of items) {
+    if (creditLeft <= 0) break;
+    if (item.remaining <= 0) continue;
+    const take = Math.min(creditLeft, item.remaining);
+    item.remaining -= take;
+    item.returnApplied = take;
+    creditLeft -= take;
+  }
+  credit += creditLeft;
+  if (credit < 0) {
+    // Money handed back by a separate refund voucher (or refunded above a
+    // return's total) re-opens debt the FIFO pass already netted away. Show
+    // it as an explicit adjustment item so buckets sum to the total and
+    // total - creditRemaining equals the party balance in every case.
+    items.push({
+      kind: 'adjustment',
+      documentId: null,
+      number: null,
+      date: asOfDate,
+      dueDate: asOfDate,
+      total: -credit,
+      paid: 0,
+      remaining: -credit,
+    });
+    credit = 0;
+  }
 
   const buckets = { notDue: 0, d1_7: 0, d8_30: 0, d31_60: 0, d61plus: 0 };
   let total = 0;
@@ -596,15 +671,16 @@ export function computeAccountBalances({ accounts, documents, payments, transfer
 export function buildStatement({ partyId, role, documents, payments, openingBalances }, options = {}) {
   const mode = normaliseChequeMode(options.chequeBalanceAt);
   const rows = [];
-  const opening = (openingBalances || []).find((row) => row.partyId === partyId && row.role === role);
-  if (opening && Math.trunc(opening.amount || 0) !== 0) {
+  for (const opening of (openingBalances || []).filter((row) => row.partyId === partyId && row.role === role)) {
+    if (Math.trunc(opening.amount || 0) === 0) continue;
     rows.push({
       date: String(opening.date || opening.createdAt || '').slice(0, 10),
       kind: 'opening',
       refId: opening.id,
       label: 'openingBalance',
-      debit: Math.trunc(opening.amount),
-      credit: 0,
+      // A supplier opening balance is money owed to him: a credit, like his purchases.
+      debit: role === 'supplier' ? 0 : Math.trunc(opening.amount),
+      credit: role === 'supplier' ? Math.trunc(opening.amount) : 0,
     });
   }
   const wanted = role === 'supplier'
@@ -657,7 +733,9 @@ export function buildStatement({ partyId, role, documents, payments, openingBala
   });
   let balance = 0;
   return rows.map((row) => {
-    balance += row.debit - row.credit;
+    // Customer balance is debit-led (he owes), supplier balance is credit-led
+    // (we owe him); both read positive when money is owed in that direction.
+    balance += role === 'supplier' ? row.credit - row.debit : row.debit - row.credit;
     return { ...row, balanceAfter: balance };
   });
 }

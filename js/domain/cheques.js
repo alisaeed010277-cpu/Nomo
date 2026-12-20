@@ -105,7 +105,9 @@ export function applyChequeAction(payment, { action, date, accountId } = {}) {
     }
     return {
       ok: true,
-      patch: { cheque: { ...cheque, status: action === 'bounce' ? 'bounced' : 'cancelled', statusDate: date || null, clearedAccountId: null } },
+      // wasCleared remembers money had actually landed, so the bounce day can
+      // show it leaving again in the day figures.
+      patch: { cheque: { ...cheque, status: action === 'bounce' ? 'bounced' : 'cancelled', statusDate: date || null, clearedAccountId: null, wasCleared: current === 'cleared' } },
     };
   }
   if (action === 'undo') {

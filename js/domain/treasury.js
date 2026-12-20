@@ -39,7 +39,6 @@ export function todayFigures({ documents, payments, asOf }) {
 
   for (const payment of payments || []) {
     const amount = Math.trunc(payment.amount || 0);
-    const discount = Math.trunc(payment.discount || 0);
     if (isChequePayment(payment)) {
       const cheque = payment.cheque;
       if (payment.date === asOf && cheque.status === 'pending') {
@@ -50,12 +49,18 @@ export function todayFigures({ documents, payments, asOf }) {
         if (payment.direction === 'in') chequesClearedIn += amount;
         else chequesClearedOut += amount;
       }
+      if (cheque.status === 'bounced' && cheque.wasCleared && cheque.statusDate === asOf) {
+        // Money that had landed leaves again on the bounce day.
+        if (payment.direction === 'in') chequesClearedIn -= amount;
+        else chequesClearedOut -= amount;
+      }
       continue;
     }
     if (payment.date !== asOf) continue;
     if (!isImmediateMethod(payment.method)) continue;
-    if (payment.direction === 'in') collected += amount + discount;
-    else paid += amount + discount;
+    // A settlement discount settles debt; it is not cash in or out of the treasury.
+    if (payment.direction === 'in') collected += amount;
+    else paid += amount;
   }
 
   for (const document of documents || []) {
@@ -83,8 +88,9 @@ export function accountTotals(accountBalances, accounts) {
   const rows = [];
   let total = 0;
   for (const account of accounts || []) {
-    if (account.active === false) continue;
     const entry = accountBalances.accounts.get(account.id);
+    // A disabled account that still holds money is still treasury money.
+    if (account.active === false && !(entry && entry.balance)) continue;
     const balance = entry ? entry.balance : Math.trunc(account.openingBalance || 0);
     rows.push({ accountId: account.id, name: account.name, kind: account.kind, division: account.division, balance });
     total += balance;
@@ -102,4 +108,9 @@ export function cashTotal(accountBalances, accounts) {
     total += entry ? entry.balance : Math.trunc(account.openingBalance || 0);
   }
   return total;
+}
+
+/** Balance after replacing a previous outflow (an edit) with a new one. */
+export function projectedBalance(balance, outflow, previousOutflow = 0) {
+  return Math.trunc(balance || 0) + Math.trunc(previousOutflow || 0) - Math.trunc(outflow || 0);
 }

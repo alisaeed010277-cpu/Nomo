@@ -25,7 +25,7 @@
  * Every response carries serverTime so a device can measure its clock offset.
  */
 
-const WORKER_VERSION = '3.3.6';
+const WORKER_VERSION = '3.3.7';
 
 // ===== RULES-DATA BEGIN =====
 export const SYNC_LIMITS = {
@@ -63,12 +63,12 @@ export const DOCUMENT_TYPE_VALUES = ['sale', 'purchase', 'saleReturn', 'purchase
 
 export const BASE_FIELDS = {
   id: 'id',
-  createdAt: 'date',
-  updatedAt: 'date',
-  createdBy: 'string',
-  updatedBy: 'string',
-  deviceId: 'string',
-  deletedAt: 'date|null',
+  createdAt: 'timestamp',
+  updatedAt: 'timestamp',
+  createdBy: 'string|null',
+  updatedBy: 'string|null',
+  deviceId: 'string|null',
+  deletedAt: 'timestamp|null',
   rev: 'int',
 };
 
@@ -91,7 +91,7 @@ export const STORE_RULES = {
       phone: 'string',
       address: 'string',
       notes: 'text',
-      creditLimit: 'money|null',
+      creditLimit: 'moneyNonNeg|null',
       creditDays: 'int|null',
       isCustomer: 'bool',
       isSupplier: 'bool',
@@ -117,8 +117,8 @@ export const STORE_RULES = {
       nameNormalized: 'string',
       baseUnit: 'string',
       altUnits: 'altUnits',
-      defaultSalePrice: 'money|null',
-      defaultCost: 'money|null',
+      defaultSalePrice: 'moneyNonNeg|null',
+      defaultCost: 'moneyNonNeg|null',
       minStock: 'int|null',
       tracksStock: 'bool',
       active: 'bool',
@@ -137,7 +137,7 @@ export const STORE_RULES = {
       partyId: 'id',
       lines: 'lines',
       invoiceDiscount: 'invoiceDiscount',
-      paidNow: 'money|null',
+      paidNow: 'moneyNonNeg|null',
       paidAccountId: 'id|null',
       paidMethod: 'string|null',
       notes: 'text',
@@ -156,8 +156,8 @@ export const STORE_RULES = {
       partyId: 'id',
       role: 'role',
       direction: 'direction',
-      amount: 'money',
-      discount: 'money|null',
+      amount: 'moneyPos',
+      discount: 'moneyNonNeg|null',
       // A cheque has no account until it is cleared, so accountId is optional for it.
       accountId: 'id|null',
       method: 'string',
@@ -185,7 +185,7 @@ export const STORE_RULES = {
     fields: {
       fromAccountId: 'id',
       toAccountId: 'id',
-      amount: 'money',
+      amount: 'moneyNonNeg',
       date: 'date',
       note: 'text',
     },
@@ -197,7 +197,7 @@ export const STORE_RULES = {
     fields: {
       scope: 'scopeValue',
       category: 'string',
-      amount: 'money',
+      amount: 'moneyNonNeg',
       date: 'date',
       accountId: 'id',
       note: 'text',
@@ -211,8 +211,8 @@ export const STORE_RULES = {
     fields: {
       scope: 'scopeValue',
       category: 'string',
-      amount: 'money',
-      dayOfMonth: 'int',
+      amount: 'moneyNonNeg',
+      dayOfMonth: 'dayOfMonth',
       accountId: 'id',
       active: 'bool',
     },
@@ -231,7 +231,7 @@ export const STORE_RULES = {
   auditLog: {
     scope: 'division',
     fields: {
-      at: 'date',
+      at: 'timestamp',
       userId: 'string',
       deviceId: 'string',
       action: 'string',
@@ -298,9 +298,18 @@ const TYPE_CHECKS = {
   id: (value) => typeof value === 'string' && value.length > 0 && value.length <= 120 && /^[A-Za-z0-9_:.@-]+$/.test(value),
   string: (value) => typeof value === 'string' && value.length <= SYNC_LIMITS.maxStringLength,
   text: (value) => typeof value === 'string' && value.length <= SYNC_LIMITS.maxTextLength,
-  date: (value) => typeof value === 'string' && value.length <= 40 && /^\d{4}-\d{2}-\d{2}/.test(value),
+  date: (value) => {
+    if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+    const parsed = new Date(`${value}T00:00:00Z`);
+    return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+  },
   int: (value) => Number.isInteger(value) && Math.abs(value) <= SYNC_LIMITS.maxMoney,
   money: (value) => Number.isInteger(value) && Math.abs(value) <= SYNC_LIMITS.maxMoney,
+  timestamp: (value) => typeof value === 'string' && value.length <= 40
+    && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(value) && !Number.isNaN(Date.parse(value)),
+  moneyPos: (value) => Number.isInteger(value) && value > 0 && value <= SYNC_LIMITS.maxMoney,
+  moneyNonNeg: (value) => Number.isInteger(value) && value >= 0 && value <= SYNC_LIMITS.maxMoney,
+  dayOfMonth: (value) => Number.isInteger(value) && value >= 1 && value <= 28,
   bool: (value) => typeof value === 'boolean',
   division: (value) => DIVISION_VALUES.indexOf(value) !== -1,
   role: (value) => value === 'customer' || value === 'supplier',
@@ -324,28 +333,29 @@ const TYPE_CHECKS = {
   // push would mask an oversell in the aggregation or invent stock, so it is refused
   // as invalid-field:lines — the same rule the app's editor already enforces.
   lines: (value) => Array.isArray(value) && value.length <= SYNC_LIMITS.maxLinesPerDocument && value.every((row) => isPlainObject(row)
-    && (row.itemId === null || TYPE_CHECKS.id(row.itemId))
+    && TYPE_CHECKS.id(row.itemId)
     && Number.isInteger(row.index)
     && Number.isInteger(row.qty3) && row.qty3 > 0
     && (row.unit === undefined || row.unit === null || (typeof row.unit === 'string' && row.unit.length <= 60))
-    && Number.isInteger(row.unitPrice)
+    && Number.isInteger(row.unitPrice) && row.unitPrice >= 0
     && (row.discountType === undefined || row.discountType === 'amount' || row.discountType === 'percent')
-    && (row.discountValue === undefined || row.discountValue === null || Number.isInteger(row.discountValue))
+    && (row.discountValue === undefined || row.discountValue === null || (Number.isInteger(row.discountValue) && row.discountValue >= 0))
     && (row.lotNo === undefined || row.lotNo === null || (typeof row.lotNo === 'string' && row.lotNo.length <= 120))
-    && (row.expiry === undefined || row.expiry === null || (typeof row.expiry === 'string' && row.expiry.length <= 40))
+    && (row.expiry === undefined || row.expiry === null || row.expiry === '' || TYPE_CHECKS.date(row.expiry))
     && (row.sourceLineIndex === undefined || row.sourceLineIndex === null || Number.isInteger(row.sourceLineIndex))),
   allocations: (value) => Array.isArray(value) && value.length <= 300 && value.every((row) => isPlainObject(row)
-    && TYPE_CHECKS.id(row.documentId) && Number.isInteger(row.amount)),
+    && TYPE_CHECKS.id(row.documentId) && Number.isInteger(row.amount) && row.amount > 0),
   cheque: (value) => isPlainObject(value)
     && (value.number === undefined || value.number === null || (typeof value.number === 'string' && value.number.length <= 60))
     && (value.bankName === undefined || value.bankName === null || (typeof value.bankName === 'string' && value.bankName.length <= 120))
-    && typeof value.dueDate === 'string' && value.dueDate.length <= 40
+    && TYPE_CHECKS.date(value.dueDate)
     && ['pending', 'cleared', 'bounced', 'cancelled'].indexOf(value.status) !== -1
-    && (value.statusDate === undefined || value.statusDate === null || (typeof value.statusDate === 'string' && value.statusDate.length <= 40))
+    && (value.statusDate === undefined || value.statusDate === null || TYPE_CHECKS.date(value.statusDate))
+    && (value.status !== 'cleared' || (TYPE_CHECKS.date(value.statusDate) && TYPE_CHECKS.id(value.clearedAccountId)))
     && (value.clearedAccountId === undefined || value.clearedAccountId === null || TYPE_CHECKS.id(value.clearedAccountId)),
   invoiceDiscount: (value) => isPlainObject(value)
     && (value.type === 'amount' || value.type === 'percent')
-    && (value.value === null || value.value === undefined || Number.isInteger(value.value)),
+    && (value.value === null || value.value === undefined || (Number.isInteger(value.value) && value.value >= 0)),
   basisPoints: (value) => value === null || (isPlainObject(value)
     && Object.keys(value).every((key) => ['chicks', 'feed', 'meds'].indexOf(key) !== -1)
     && Object.keys(value).every((key) => Number.isInteger(value[key]))),
@@ -369,6 +379,111 @@ function checkType(type, value) {
 
 export function storeRule(store) {
   return Object.prototype.hasOwnProperty.call(STORE_RULES, store) ? STORE_RULES[store] : null;
+}
+
+
+/**
+ * Historical bodies written by 3.3.5/3.3.6 (or restored from an old backup) can
+ * carry shapes the tightened 3.3.7 checks would otherwise strand forever at the
+ * first seed: date-only stamps, a null stock flag, a cheque cleared before the
+ * account/date were recorded, zero allocations, a month-end template day, or a
+ * negative optional default the old editor let through. Normalising those
+ * shapes — identically on the client before push and on the Worker before
+ * validation — lets a legitimate old book seed, while genuinely corrupt values
+ * (negative prices, junk dates, unknown fields, a negative voucher) still fail
+ * validateBody below. The normalised body is what gets stored and pulled back,
+ * so the legacy shape heals instead of being re-rejected on every sync.
+ */
+export function normalizeLegacyBody(store, body) {
+  if (!isPlainObject(body)) return body;
+  const out = { ...body };
+  const stamp = (value) => (typeof value === 'string' && TYPE_CHECKS.date(value)
+    ? `${value}T00:00:00.000Z` : value);
+  for (const key of ['createdAt', 'updatedAt', 'deletedAt', 'at']) {
+    if (key in out) out[key] = stamp(out[key]);
+  }
+  const nonNegOrNull = (key) => {
+    if (Number.isInteger(out[key]) && out[key] < 0) out[key] = null;
+  };
+  if (store === 'parties') {
+    nonNegOrNull('creditLimit');
+    if (Number.isInteger(out.creditDays) && out.creditDays < 0) out.creditDays = null;
+  }
+  if (store === 'items') {
+    // Absent/null historically meant "tracked" everywhere stock is replayed.
+    if (out.tracksStock === null) out.tracksStock = true;
+    if (out.active === null) out.active = true;
+    nonNegOrNull('defaultSalePrice');
+    nonNegOrNull('defaultCost');
+    if (Number.isInteger(out.minStock) && out.minStock < 0) out.minStock = null;
+  }
+  if (store === 'documents') {
+    if (Number.isInteger(out.paidNow) && out.paidNow < 0) out.paidNow = 0;
+    if (isPlainObject(out.invoiceDiscount)
+      && Number.isInteger(out.invoiceDiscount.value) && out.invoiceDiscount.value < 0) {
+      out.invoiceDiscount = { ...out.invoiceDiscount, value: 0 };
+    }
+    if (Array.isArray(out.lines)) {
+      out.lines = out.lines.map((line) => {
+        if (!isPlainObject(line)) return line;
+        const next = { ...line };
+        if (Number.isInteger(next.discountValue) && next.discountValue < 0) next.discountValue = 0;
+        // Medicines were stored month-only by some old rows; the editor stores
+        // the month's last day, so heal to exactly that.
+        if (typeof next.expiry === 'string' && /^\d{4}-\d{2}$/.test(next.expiry)) {
+          const [year, month] = next.expiry.split('-').map(Number);
+          if (month >= 1 && month <= 12) {
+            next.expiry = new Date(Date.UTC(year, month, 0)).toISOString().slice(0, 10);
+          }
+        }
+        return next;
+      });
+    }
+  }
+  if (store === 'payments') {
+    if (Number.isInteger(out.discount) && out.discount < 0) out.discount = 0;
+    if (Array.isArray(out.allocations)) {
+      // A zero allocation pointed at nothing; dropping it changes no balance.
+      out.allocations = out.allocations.filter((row) => !(isPlainObject(row) && row.amount === 0));
+    }
+    if (isPlainObject(out.cheque)) {
+      const cheque = { ...out.cheque };
+      if ((cheque.dueDate === '' || cheque.dueDate === null || cheque.dueDate === undefined)
+        && TYPE_CHECKS.date(out.date)) cheque.dueDate = out.date;
+      if (cheque.status === 'cleared') {
+        if (!TYPE_CHECKS.date(cheque.statusDate)) {
+          cheque.statusDate = TYPE_CHECKS.date(cheque.dueDate) ? cheque.dueDate : out.date;
+        }
+        if (!TYPE_CHECKS.id(cheque.clearedAccountId) && TYPE_CHECKS.id(out.accountId)) {
+          cheque.clearedAccountId = out.accountId;
+        }
+        if (!TYPE_CHECKS.id(cheque.clearedAccountId) || !TYPE_CHECKS.date(cheque.statusDate)) {
+          // Cleared with nowhere for the money to have landed cannot be honoured
+          // as cleared; back to pending keeps the book seedable and the cheque
+          // visible to clear properly, instead of stranding the whole voucher.
+          cheque.status = 'pending';
+          cheque.statusDate = null;
+          cheque.clearedAccountId = null;
+        }
+      }
+      out.cheque = cheque;
+    }
+  }
+  if (store === 'auditLog' && out.division !== null && out.division !== undefined
+    && !TYPE_CHECKS.division(out.division)) {
+    // The store stamps scope ('default' for allocation policies) as the audit
+    // division; that row would be rejected on every sync forever.
+    out.division = null;
+  }
+  if (store === 'recurringExpenseTemplates' && Number.isInteger(out.dayOfMonth)) {
+    out.dayOfMonth = Math.min(28, Math.max(1, out.dayOfMonth));
+  }
+  if (store === 'settings') {
+    for (const key of ['creditDaysCustomer', 'creditDaysSupplier']) {
+      if (Number.isInteger(out[key]) && out[key] < 0) out[key] = null;
+    }
+  }
+  return out;
 }
 
 /** Validates one record body against the store rule. Returns {ok, reason}. */
@@ -1051,7 +1166,7 @@ async function findDocumentClashes(env, workspaceId, candidates) {
 // like a duplicate document number. Quantities are base-unit thousandths; an item's
 // ton factor may be fractional (20.5 sacks per ton) and is never truncated.
 const STOCK_EFFECT = { purchase: 1, sale: -1, saleReturn: 1, purchaseReturn: -1, compensation: -1, purchaseCredit: 0 };
-const STOCK_OUT_TO_CUSTOMER = ['sale', 'compensation'];
+const STOCK_OUT_TO_CUSTOMER = ['sale', 'compensation', 'purchaseReturn'];
 
 function baseQty3Of(item, line) {
   let factor = 1;
@@ -1078,8 +1193,8 @@ function aggregatedBaseQty3(document, itemMap) {
 }
 
 async function refuseOversoldSales(env, workspaceId, writes, existing) {
-  const candidates = writes.filter((write) => write.store === 'documents'
-    && write.body && STOCK_OUT_TO_CUSTOMER.includes(write.body.type) && !write.body.deletedAt);
+  const candidates = writes.filter((write) => write.store === 'documents' && write.body
+    && (STOCK_EFFECT[write.body.type] || 0) !== 0);
   if (!candidates.length) return;
   const rows = await dbAll(
     env,
@@ -1091,57 +1206,99 @@ async function refuseOversoldSales(env, workspaceId, writes, existing) {
   for (const row of rows) {
     let body = null;
     try { body = JSON.parse(row.body); } catch { body = null; }
-    if (!body || body.deletedAt) continue;
+    if (!body) continue;
+    // A deleted item stays known for the stock check: an old book can hold a
+    // sale whose item was later deleted, and that history must still seed.
     if (row.store === 'items') items.set(row.id, body);
-    else documents.set(row.id, body);
+    else if (!body.deletedAt) documents.set(row.id, body);
   }
-  // The book as it will stand if this whole batch lands: a purchase pushed in the
-  // same batch as the sale it covers counts, wherever it sits in the batch.
+  // The book as it will stand if this whole batch lands: a purchase pushed in
+  // the same batch as the sale it covers counts, wherever it sits in the batch
+  // (seeding enqueues by store, not by date).
   for (const write of writes) {
     if (write.store !== 'items' && write.store !== 'documents') continue;
-    const map = write.store === 'items' ? items : documents;
-    if (write.body.deletedAt) map.delete(write.body.id);
-    else map.set(write.body.id, write.body);
+    if (write.store === 'items') items.set(write.body.id, write.body);
+    else if (write.body.deletedAt) documents.delete(write.body.id);
+    else documents.set(write.body.id, write.body);
   }
-  const onHandExcluding = (excludeId) => {
-    const onHand = new Map();
-    for (const document of documents.values()) {
-      if (document.id === excludeId || document.status === 'draft') continue;
+  // Worst chronological negative depth per item, in replay order
+  // (date, createdAt, id) — the same timeline the app enforces locally. A
+  // final-balance check alone lets a back-dated sale starve a later sale, and
+  // lets a purchase date edit/delete evaporate an earlier sale's cost.
+  const worstDepth = (docs, itemId) => {
+    const events = [];
+    for (const document of docs.values()) {
+      if (document.status === 'draft') continue;
       const effect = STOCK_EFFECT[document.type] || 0;
       if (effect === 0) continue;
-      for (const [itemId, qty3] of aggregatedBaseQty3(document, items)) {
-        onHand.set(itemId, (onHand.get(itemId) || 0) + effect * qty3);
+      const qty3 = aggregatedBaseQty3(document, items).get(itemId) || 0;
+      if (qty3) {
+        events.push({
+          date: String(document.date || ''),
+          createdAt: String(document.createdAt || ''),
+          id: String(document.id),
+          delta: effect * qty3,
+        });
       }
     }
-    return onHand;
+    events.sort((a, b) => (a.date !== b.date ? (a.date < b.date ? -1 : 1)
+      : a.createdAt !== b.createdAt ? (a.createdAt < b.createdAt ? -1 : 1)
+        : (a.id < b.id ? -1 : 1)));
+    let balance = 0;
+    let deepest = 0;
+    for (const event of events) {
+      balance += event.delta;
+      if (balance < deepest) deepest = balance;
+    }
+    return deepest;
   };
-  // In batch order, so the first sale that fits lands and only the one that
-  // oversells is refused; a refused candidate is taken back out of the book
-  // (its previous version restored) before the next candidate is judged.
   for (const write of candidates) {
     const candidate = write.body;
     const storedRow = existing.get(`documents\u0000${candidate.id}`) || null;
     let original = null;
     if (storedRow) {
       try { original = JSON.parse(storedRow.body); } catch { original = null; }
-      if (original && (original.deletedAt || !STOCK_OUT_TO_CUSTOMER.includes(original.type))) original = null;
+      if (original && original.deletedAt) original = null;
     }
-    const requested = aggregatedBaseQty3(candidate, items);
-    const originalQty = original ? aggregatedBaseQty3(original, items) : new Map();
-    const onHand = onHandExcluding(candidate.id);
-    let oversold = false;
-    for (const [itemId, requestedQty3] of requested) {
-      const item = items.get(itemId);
-      if (!item || item.tracksStock === false) continue;
-      // Never less than what the edited invoice already had out, so a legitimate
-      // edit stays saveable in a book that went negative before this rule; any
-      // increase beyond the original must be covered by real stock.
-      const availableQty3 = Math.max(onHand.get(itemId) || 0, originalQty.get(itemId) || 0);
-      if (requestedQty3 > availableQty3) { oversold = true; break; }
+    // An unknown item is never skipped silently: its stock cannot be checked,
+    // so the document cannot land until the item itself does.
+    const unknownItem = (candidate.lines || []).some((line) => line && line.itemId && !items.has(line.itemId));
+    let refused = unknownItem;
+    if (!refused) {
+      const before = new Map(documents);
+      if (original) before.set(candidate.id, original);
+      else before.delete(candidate.id);
+      const itemIds = new Set([
+        ...aggregatedBaseQty3(candidate, items).keys(),
+        ...(original ? aggregatedBaseQty3(original, items).keys() : []),
+      ]);
+      const originalQty = original ? aggregatedBaseQty3(original, items) : new Map();
+      const requested = aggregatedBaseQty3(candidate, items);
+      for (const itemId of itemIds) {
+        const item = items.get(itemId);
+        if (!item || item.tracksStock === false) continue;
+        // Editing a stock-out document at or below its original quantity,
+        // without moving it earlier, stays saveable in a legacy negative book.
+        if (STOCK_OUT_TO_CUSTOMER.includes(candidate.type) && original
+          && STOCK_OUT_TO_CUSTOMER.includes(original.type)
+          && String(candidate.date || '') >= String(original.date || '')
+          && (requested.get(itemId) || 0) <= (originalQty.get(itemId) || 0)) continue;
+        const worsening = worstDepth(documents, itemId) < worstDepth(before, itemId)
+          && worstDepth(documents, itemId) < 0;
+        if (!worsening) continue;
+        // A receipt edit/delete the user explicitly confirmed after the local
+        // timeline warning (or a deliberate conflict restore) may land; an
+        // oversell never carries an override.
+        const receiptSide = !STOCK_OUT_TO_CUSTOMER.includes(candidate.type)
+          || (original && !STOCK_OUT_TO_CUSTOMER.includes(original.type));
+        if (receiptSide && (write.stockTimelineOverride === true || write.restore === true)) continue;
+        refused = true;
+        break;
+      }
     }
-    if (!oversold) continue;
+    if (!refused) continue;
     write.result.status = 'rejected';
-    write.result.reason = 'insufficient-stock';
+    write.result.reason = unknownItem ? 'unknown-item' : 'insufficient-stock';
     write.result.seq = null;
     writes.splice(writes.indexOf(write), 1);
     if (original) documents.set(candidate.id, original);
@@ -1318,7 +1475,7 @@ function planChange({ change, actor, existing, now, seenNumbers }) {
   if (!change || typeof change !== 'object') return reject('invalid-change');
   if (typeof change.store !== 'string' || !storeRule(change.store)) return reject('unknown-store');
   if (typeof change.id !== 'string' || !change.id) return reject('missing-id');
-  const body = change.body;
+  const body = normalizeLegacyBody(change.store, change.body);
   if (!body || typeof body !== 'object' || Array.isArray(body)) return reject('invalid-body');
   if (body.id !== change.id) return reject('id-mismatch');
   const validation = validateBody(change.store, body);
@@ -1406,7 +1563,7 @@ function planChange({ change, actor, existing, now, seenNumbers }) {
       return reject('duplicate-document-number');
     }
     return {
-      write: { store: change.store, body: stamped, ...columns, result: { ...base, status: sequential ? 'applied' : 'conflict-won', seq: null, reason: null } },
+      write: { store: change.store, body: stamped, stockTimelineOverride: change.stockTimelineOverride === true, restore: wantsRestore, ...columns, result: { ...base, status: sequential ? 'applied' : 'conflict-won', seq: null, reason: null } },
       conflict,
       documentKey,
     };
@@ -1418,7 +1575,7 @@ function planChange({ change, actor, existing, now, seenNumbers }) {
     return reject('duplicate-document-number');
   }
   return {
-    write: { store: change.store, body: stamped, ...columns, result: { ...base, status: 'applied', seq: null, reason: null } },
+    write: { store: change.store, body: stamped, stockTimelineOverride: change.stockTimelineOverride === true, restore: wantsRestore, ...columns, result: { ...base, status: 'applied', seq: null, reason: null } },
     conflict: null,
     documentKey,
   };

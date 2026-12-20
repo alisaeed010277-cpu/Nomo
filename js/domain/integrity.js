@@ -79,13 +79,19 @@ export function checkIntegrity(dataset, options = {}) {
   push(findings, 'duplicateNumber', [...byNumber.entries()].filter(([, ids]) => ids.length > 1).map(([number]) => number));
 
   const over = [];
+  const allocatedByInvoice = new Map();
   for (const payment of payments) {
     for (const allocation of payment.allocations || []) {
       const invoice = documentById.get(allocation.documentId);
       if (!invoice) { over.push(`دفعة ${payment.number || ''} ← فاتورة مفقودة`); continue; }
-      const total = (invoice.lines || []).reduce((sum, line) => sum + Math.trunc(line.qty3 * line.unitPrice / 1000), 0) - Math.trunc((invoice.invoiceDiscount || {}).value || 0);
-      if (Number(allocation.amount) > total + Math.trunc(invoice.paidNow || 0)) over.push(`${invoice.number}: تخصيص ${allocation.amount} > ${total}`);
+      allocatedByInvoice.set(invoice.id, (allocatedByInvoice.get(invoice.id) || 0) + Number(allocation.amount || 0));
     }
+  }
+  for (const [invoiceId, allocated] of allocatedByInvoice) {
+    const invoice = documentById.get(invoiceId);
+    const total = (invoice.lines || []).reduce((sum, line) => sum + Math.trunc(line.qty3 * line.unitPrice / 1000), 0) - Math.trunc((invoice.invoiceDiscount || {}).value || 0);
+    const remaining = total - Math.trunc(invoice.paidNow || 0);
+    if (allocated > remaining) over.push(`${invoice.number}: تخصيص ${allocated} > المتبقي ${remaining}`);
   }
   push(findings, 'overAllocation', over);
 
@@ -110,7 +116,11 @@ export function checkIntegrity(dataset, options = {}) {
   push(findings, 'negativeStock', negative);
 
   const noCost = items
-    .filter((item) => item.active !== false && !item.cost && !(stock.docCosts && stock.docCosts.get(item.id)))
+    .filter((item) => {
+      if (item.active === false || item.tracksStock === false) return false;
+      const state = stock.itemState ? stock.itemState.get(item.id) : null;
+      return !item.defaultCost && !(state && state.costMilli > 0);
+    })
     .map((item) => item.name);
   push(findings, 'itemWithoutCost', noCost);
 

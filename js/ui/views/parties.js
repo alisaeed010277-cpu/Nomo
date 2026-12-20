@@ -324,7 +324,7 @@ function openDistribution(ctx, party, role, plan) {
   });
 }
 
-export async function renderDetail(ctx) {
+export async function renderDetail(ctx, roleOverride) {
   const { store, route, container, navigate } = ctx;
   const party = await store.get('parties', route.id);
   if (!party) {
@@ -336,7 +336,7 @@ export async function renderDetail(ctx) {
   const settings = await store.settings();
   const chequeOptions = { chequeBalanceAt: settings.private.chequeBalanceAt };
   const balances = derived.partyBalances.get(party.id) || { customer: 0, supplier: 0, lastActivity: null };
-  const role = party.isSupplier && !party.isCustomer ? 'supplier' : 'customer';
+  const role = roleOverride || (party.isSupplier && !party.isCustomer ? 'supplier' : 'customer');
   const balance = role === 'supplier' ? balances.supplier : balances.customer;
   const words = balanceWords(balance, role);
   const aging = computeAging({
@@ -347,11 +347,14 @@ export async function renderDetail(ctx) {
     openingBalances: dataset.openingBalances,
     asOf: today(),
   }, chequeOptions);
+  const roleTypes = role === 'supplier'
+    ? ['purchase', 'purchaseReturn', 'purchaseCredit']
+    : ['sale', 'saleReturn', 'compensation'];
   const documents = dataset.documents
-    .filter((document) => document.partyId === party.id)
+    .filter((document) => document.partyId === party.id && roleTypes.includes(document.type))
     .sort((a, b) => (a.date < b.date ? 1 : -1));
   const payments = dataset.payments
-    .filter((payment) => payment.partyId === party.id)
+    .filter((payment) => payment.partyId === party.id && payment.role === role)
     .sort((a, b) => (a.date < b.date ? 1 : -1));
 
   const repair = planAllocationRepair({
@@ -369,7 +372,12 @@ export async function renderDetail(ctx) {
     actions: frag(
       button({ label: t('common.edit'), tone: 'ghost', onClick: () => openEditor(ctx, { role, division: party.division, party }) }),
       button({ label: t('parties.openingBalance'), tone: 'ghost', onClick: () => openOpeningBalance(ctx, party, role) }),
-      button({ label: t('parties.statement'), tone: 'ghost', onClick: () => openStatement(ctx, party, role, documents, payments, dataset) }),
+      ...(party.isCustomer && party.isSupplier
+        ? [
+          button({ label: t('parties.statementCustomer'), tone: 'ghost', onClick: () => openStatement(ctx, party, 'customer', dataset.documents.filter((d) => d.partyId === party.id), dataset.payments.filter((p) => p.partyId === party.id), dataset) }),
+          button({ label: t('parties.statementSupplier'), tone: 'ghost', onClick: () => openStatement(ctx, party, 'supplier', dataset.documents.filter((d) => d.partyId === party.id), dataset.payments.filter((p) => p.partyId === party.id), dataset) }),
+        ]
+        : [button({ label: t('parties.statement'), tone: 'ghost', onClick: () => openStatement(ctx, party, role, documents, payments, dataset) })]),
       ...(repair.rows.length ? [button({ label: t('parties.distribute'), tone: 'ghost', onClick: () => openDistribution(ctx, party, role, repair) })] : []),
       button({
         label: t('common.delete'),
@@ -385,13 +393,28 @@ export async function renderDetail(ctx) {
             tone: 'danger',
           });
           if (!confirmed) return;
-          await store.remove('parties', party.id);
+          try {
+            await store.remove('parties', party.id);
+          } catch (error) {
+            toast(t(error && error.code ? error.code : 'common.error'), { tone: 'danger' });
+            return;
+          }
           toast(t('parties.deleted'), { tone: 'success' });
           navigate(role === 'supplier' ? 'suppliers' : 'customers');
         },
       })),
   }));
 
+  if (party.isCustomer && party.isSupplier) {
+    container.appendChild(segmented({
+      options: [
+        { value: 'customer', label: t('parties.statementCustomer') },
+        { value: 'supplier', label: t('parties.statementSupplier') },
+      ],
+      value: role,
+      onChange: (value) => { clear(container); renderDetail(ctx, value); },
+    }));
+  }
   container.appendChild(el('div', { class: 'kpi-grid' },
     el('div', { class: `kpi kpi--${words.tone}` },
       el('span', { class: 'kpi__label' }, t('parties.balance')),
@@ -521,7 +544,11 @@ export function statementMovements({ party, role, documents, payments, dataset, 
     });
   }
   const entries = [];
+  const wantedTypes = role === 'supplier'
+    ? ['purchase', 'purchaseReturn', 'purchaseCredit']
+    : ['sale', 'saleReturn', 'compensation'];
   for (const document of documents) {
+    if (!wantedTypes.includes(document.type)) continue;
     const totals = computeDocumentTotals(document);
     const isDebit = role === 'supplier'
       ? ['purchaseReturn', 'purchaseCredit'].includes(document.type)
@@ -536,7 +563,7 @@ export function statementMovements({ party, role, documents, payments, dataset, 
     // Money handed over with the invoice itself is a movement like any other. Without this
     // row the statement's closing balance drifts from the party balance by exactly the amount
     // paid at invoice time.
-    const paidNow = Math.trunc(document.paidNow || 0);
+    const paidNow = ['compensation', 'purchaseCredit'].includes(document.type) ? 0 : Math.trunc(document.paidNow || 0);
     if (paidNow) {
       const isInvoice = document.type === 'sale' || document.type === 'purchase';
       entries.push({
@@ -549,6 +576,7 @@ export function statementMovements({ party, role, documents, payments, dataset, 
     }
   }
   for (const payment of payments) {
+    if (payment.role && payment.role !== role) continue;
     const amount = Math.trunc(payment.amount || 0);
     const discount = Math.trunc(payment.discount || 0);
     const counted = chequeCountsForParty(payment, mode);

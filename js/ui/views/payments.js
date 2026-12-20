@@ -16,6 +16,7 @@ import { buildReceiptPlan } from '../../docs/documents.js';
 import { openDocumentPreview } from '../../docs/preview.js';
 import { documentFileName } from '../../docs/files.js';
 import { toast } from '../toast.js';
+import { confirmNegativeTreasury } from '../treasury-warning.js';
 
 export async function render(ctx) {
   const { store, route, container } = ctx;
@@ -295,10 +296,10 @@ export async function openPaymentSheet(ctx, { division, partyId, direction }) {
     if (!allocationSummary) return;
     clear(allocationSummary);
     const total = allocatedTotal();
-    const left = Math.max(0, Math.trunc(draft.amount || 0) - total);
+    const left = Math.max(0, Math.trunc(draft.amount || 0) + Math.trunc(draft.discount || 0) - total);
     allocationSummary.appendChild(el('p', { class: left > 0 ? 'muted' : 'muted' },
       t('payments.allocatedLine', { allocated: money(total), left: money(left) })));
-    if (total > Math.trunc(draft.amount || 0)) {
+    if (total > Math.trunc(draft.amount || 0) + Math.trunc(draft.discount || 0)) {
       allocationSummary.appendChild(el('p', { class: 'field__error' }, t('payments.allocateExceeds')));
     }
   }
@@ -320,7 +321,7 @@ export async function openPaymentSheet(ctx, { division, partyId, direction }) {
       allocationsNode.appendChild(el('p', { class: 'muted' }, t('payments.noOpenInvoices')));
       return;
     }
-    if (!allocationTouched) draft.allocations = autoAllocate(open, draft.amount);
+    if (!allocationTouched) draft.allocations = autoAllocate(open, Math.trunc(draft.amount || 0) + Math.trunc(draft.discount || 0));
     allocationsNode.appendChild(sectionTitle(t('payments.allocate')));
     allocationsNode.appendChild(el('p', { class: 'muted' }, t(allocationTouched ? 'payments.allocateHint' : 'payments.allocateAutoHint')));
     for (const invoice of open) {
@@ -362,7 +363,7 @@ export async function openPaymentSheet(ctx, { division, partyId, direction }) {
     }),
     field({
       label: t('payments.discount'),
-      control: numberInput({ value: draft.discount, scale: 2, onChange: (value) => { draft.discount = value || 0; } }),
+      control: numberInput({ value: draft.discount, scale: 2, onChange: (value) => { draft.discount = value || 0; if (!allocationTouched) renderAllocations(); else renderAllocationSummary(); } }),
       hint: t('payments.discountHint'),
     })));
   body.appendChild(field({ label: t('payments.method'), control: methodNode }));
@@ -405,10 +406,12 @@ export async function openPaymentSheet(ctx, { division, partyId, direction }) {
             if (isCheque && !draft.cheque.dueDate) throw new Error(t('validation.chequeDueDateRequired'));
             const allocations = draft.allocations.filter((row) => row.amount > 0);
             const allocatedSum = allocations.reduce((sum, row) => sum + Math.trunc(row.amount || 0), 0);
-            if (allocatedSum > Math.trunc(draft.amount || 0)) {
+            if (allocatedSum > Math.trunc(draft.amount || 0) + Math.trunc(draft.discount || 0)) {
               renderAllocationSummary();
               return;
             }
+            if (!isCheque && draft.direction === 'out'
+              && !(await confirmNegativeTreasury(store, [{ accountId: draft.accountId, amount: draft.amount }]))) return;
             await store.create('payments', {
               division: draft.division,
               partyId: draft.partyId,

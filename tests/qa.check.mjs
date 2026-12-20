@@ -115,6 +115,15 @@ for (const icon of manifest.icons) {
   if (!existsSync(join(ROOT, path))) problems.push(`MANIFEST missing icon: ${path}`);
 }
 
+// 6. The release number shown to the user must agree everywhere it is recorded:
+// js/config/version.js (displayed), package.json, and the Worker's /health.
+const appVersion = (readFileSync(join(ROOT, 'js/config/version.js'), 'utf8').match(/APP_VERSION = '([^']+)'/) || [])[1];
+const pkgVersion = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')).version;
+const workerVersion = (readFileSync(join(ROOT, 'backend/worker.js'), 'utf8').match(/WORKER_VERSION = '([^']+)'/) || [])[1];
+if (!appVersion || appVersion !== pkgVersion || appVersion !== workerVersion) {
+  problems.push(`VERSION mismatch: app=${appVersion} package=${pkgVersion} worker=${workerVersion}`);
+}
+
 if (problems.length) {
   console.error(problems.join('\n'));
   console.error(`\n${problems.length} problem(s)`);

@@ -10,7 +10,7 @@
  * - activate deletes only caches whose name starts with pt-cache- and is not current
  */
 
-const CACHE_NAME = 'pt-cache-v57g';
+const CACHE_NAME = 'pt-cache-v57i';
 const CACHE_PREFIX = 'pt-cache-';
 
 const APP_SHELL = [
@@ -41,6 +41,7 @@ const APP_SHELL = [
   './js/demo.js',
   './js/config/divisions.js',
   './js/config/backend.js',
+  './js/config/version.js',
   './js/i18n/ar.js',
   './js/domain/money.js',
   './js/domain/qty.js',
@@ -77,6 +78,7 @@ const APP_SHELL = [
   './js/ui/components.js',
   './js/ui/sheet.js',
   './js/ui/toast.js',
+  './js/ui/treasury-warning.js',
   './js/ui/charts.js',
   './js/ui/format.js',
   './js/ui/views/login.js',
@@ -131,7 +133,13 @@ self.addEventListener('message', (event) => {
 
 function isApiRequest(url) {
   if (url.origin !== self.location.origin) return true;
-  return /\/(sync|auth|admin|health|setup)(\/|$)/.test(url.pathname);
+  // API routes live at the root (/sync/push, /auth/login). A bare segment
+  // match also caught the app's own modules (/js/sync/engine.js,
+  // /js/auth/session.js), bypassing the cache and breaking offline boot once
+  // the HTTP cache expired.
+  const segments = url.pathname.split('/').filter(Boolean);
+  const apiIndex = segments.findIndex((segment) => ['sync', 'auth', 'admin', 'health', 'setup'].includes(segment));
+  return apiIndex !== -1 && segments[apiIndex - 1] !== 'js';
 }
 
 function isCacheable(response) {

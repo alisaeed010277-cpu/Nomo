@@ -4,7 +4,7 @@ import { DIVISIONS, PURCHASE_TYPES, DIVISION_IDS, itemDisplayName } from '../../
 import { computePartyBalances, computeDocumentTotals, allocationsByDocument, documentRemaining } from '../../domain/ledger.js';
 import { exportExcel } from '../../docs/exports.js';
 import { reportFileName } from '../../docs/files.js';
-import { nearestExpiry } from '../../domain/stock.js';
+import { nearestExpiry, negativeStockAfter, saleReturnExcess } from '../../domain/stock.js';
 import { unitsForItem } from '../../domain/qty.js';
 import { creditDaysFor, dueDateFor } from '../../domain/credit.js';
 import { can } from '../../auth/permissions.js';
@@ -20,6 +20,7 @@ import { buildInvoicePlan, documentTitle } from '../../docs/documents.js';
 import { openDocumentPreview } from '../../docs/preview.js';
 import { documentFileName } from '../../docs/files.js';
 import { toast } from '../toast.js';
+import { confirmNegativeTreasury } from '../treasury-warning.js';
 
 const TYPE_LABEL = {
   sale: 'documents.types.sale',
@@ -334,6 +335,32 @@ export async function openEditor(ctx, { type, existing, division }) {
   };
 
   const body = el('div', { class: 'stack' });
+  // Prices this editor filled in itself, per line object: changing the item refreshes an
+  // auto-filled price to the new item's default (cost on the purchase side, sale price
+  // otherwise) instead of leaving the previous item's price behind, while a price the
+  // user typed is never overwritten.
+  const autoPriced = new Map();
+  // A purchase return goes back at what was actually paid last for the item
+  // (same supplier first), not the item's nominal default cost and never its
+  // sale price.
+  const lastPurchasePrice = (item) => {
+    if (docType !== 'purchaseReturn' || !item) return null;
+    const purchases = dataset.documents
+      .filter((document) => document.type === 'purchase' && document.division === draft.division)
+      .sort((a, b) => (a.date !== b.date ? (a.date < b.date ? 1 : -1)
+        : String(a.createdAt || '') < String(b.createdAt || '') ? 1 : -1));
+    const ordered = [...purchases.filter((d) => d.partyId === draft.partyId),
+      ...purchases.filter((d) => d.partyId !== draft.partyId)];
+    for (const document of ordered) {
+      const line = (document.lines || []).find((row) => row.itemId === item.id && row.unitPrice > 0);
+      if (!line) continue;
+      if (!line.unit || line.unit === item.baseUnit) return line.unitPrice;
+      const alt = unitsForItem(item).find((unit) => unit.name === line.unit);
+      if (alt && alt.factor > 0) return Math.round(line.unitPrice / alt.factor);
+      return line.unitPrice;
+    }
+    return null;
+  };
   const totalsNode = el('div', { class: 'totals-bar' });
   const linesNode = el('div', { class: 'stack' });
 
@@ -415,7 +442,7 @@ export async function openEditor(ctx, { type, existing, division }) {
           value: row.id,
           label: itemDisplayName(row),
           sub: `${row.baseUnit}${row.tracksStock === false ? ` · ${t('items.noStock')}` : ''}`,
-          meta: money(row.defaultSalePrice || 0),
+          meta: money((isPurchaseSide ? (lastPurchasePrice(row) || row.defaultCost) : row.defaultSalePrice) || 0),
         })),
         value: line.itemId,
         placeholder: t('documents.chooseItem'),
@@ -425,8 +452,11 @@ export async function openEditor(ctx, { type, existing, division }) {
           const chosen = items.find((row) => row.id === value);
           if (chosen) {
             line.unit = chosen.baseUnit;
-            const price = isPurchaseSide ? chosen.defaultCost : chosen.defaultSalePrice;
-            if (!line.unitPrice && price) line.unitPrice = price;
+            const price = isPurchaseSide ? (lastPurchasePrice(chosen) || chosen.defaultCost) : chosen.defaultSalePrice;
+            if (price && (!line.unitPrice || autoPriced.get(line) === line.unitPrice)) {
+              line.unitPrice = price;
+              autoPriced.set(line, price);
+            }
           }
           renderLines();
           updateTotals();
@@ -447,7 +477,16 @@ export async function openEditor(ctx, { type, existing, division }) {
         placeholder: t('documents.unit'),
         title: t('documents.unit'),
         onSelect: (value) => {
+          // The price is per chosen unit: switching sack -> ton scales it by the
+          // factor ratio, or a ton would sell at one sack's price.
+          const from = units.find((unit) => unit.name === line.unit);
+          const to = units.find((unit) => unit.name === value);
+          if (from && to && from.factor > 0 && line.unitPrice) {
+            line.unitPrice = Math.round(line.unitPrice * to.factor / from.factor);
+            if (autoPriced.has(line)) autoPriced.set(line, line.unitPrice);
+          }
           line.unit = value;
+          renderLines();
           updateTotals();
         },
       });
@@ -489,11 +528,15 @@ export async function openEditor(ctx, { type, existing, division }) {
           hint: needsExpiry ? t('documents.required') : t('documents.expiryMonthHint'),
         });
         if (docType === 'sale' && item) {
+          // Sale expiry is FEFO by design: show the nearest batch, no editable
+          // field that would silently be ignored.
           const nearest = nearestExpiry(derived.stock.expiry, item.id);
+          const expired = nearest && nearest < new Date().toISOString().slice(0, 10);
           lineCard.appendChild(el('div', { class: 'line-card__grid' },
-            expiryField,
-            el('p', { class: 'muted line-card__hint' },
-              nearest ? t('documents.nearestExpiry', { expiry: monthText(nearest) }) : t('documents.noExpiryOnHand'))));
+            el('p', { class: expired ? 'inline-error' : 'muted line-card__hint' },
+              nearest
+                ? t(expired ? 'documents.expiredOnHand' : 'documents.nearestExpiry', { expiry: monthText(nearest) })
+                : t('documents.noExpiryOnHand'))));
         } else {
           lineCard.appendChild(el('div', { class: 'line-card__grid' }, expiryField));
         }
@@ -598,7 +641,9 @@ export async function openEditor(ctx, { type, existing, division }) {
     }));
   };
   renderMethod();
-  body.appendChild(el('div', { class: 'grid-2' },
+  const cashMoves = docType !== 'compensation' && docType !== 'purchaseCredit';
+  if (!cashMoves) { draft.paidNow = 0; draft.paidAccountId = null; }
+  if (cashMoves) body.appendChild(el('div', { class: 'grid-2' },
     field({
       label: isReturn ? t('documents.refundNow') : t('documents.paidNow'),
       control: numberInput({
@@ -611,7 +656,7 @@ export async function openEditor(ctx, { type, existing, division }) {
       }),
     }),
     field({ label: t('payments.method'), control: methodNode })));
-  body.appendChild(el('div', { class: 'grid-2' },
+  if (cashMoves) body.appendChild(el('div', { class: 'grid-2' },
     field({ label: t('documents.paidAccount'), control: accountPicker.node, hint: t('payments.accountHint') })));
   body.appendChild(field({
     label: t('common.notes'),
@@ -629,8 +674,53 @@ export async function openEditor(ctx, { type, existing, division }) {
         // reaches validation and the message names the line that is missing the quantity.
         lines: draft.lines.filter((line) => line.itemId),
       };
+      // Editing/creating a purchase, return or purchase return can push stock
+      // below zero (goods already sold): warn and confirm, never hard-block a
+      // legitimate correction. Overselling itself stays hard-blocked in the store.
+      let allowNegativeStockTimeline = false;
+      if (!['sale', 'compensation', 'purchaseReturn'].includes(docType)) {
+        const negative = negativeStockAfter({
+          documents: dataset.documents, items: dataset.items,
+          candidate: { ...payload, id: existing ? existing.id : 'candidate' },
+          original: existing || null,
+        });
+        if (negative.length) {
+          const confirmed = await confirmSheet({
+            title: t('documents.negativeStockTitle'),
+            message: t('documents.negativeStockWarning', { item: negative[0].itemName, after: negative[0].afterText }),
+            confirmLabel: t('documents.negativeStockConfirm'),
+            tone: 'danger',
+          });
+          if (!confirmed) return;
+          allowNegativeStockTimeline = true;
+        }
+      }
+      if (docType === 'saleReturn') {
+        const excess = saleReturnExcess({
+          documents: dataset.documents, items: dataset.items,
+          candidate: { ...payload, id: existing ? existing.id : 'candidate' },
+          original: existing || null,
+        });
+        if (excess.length) {
+          const confirmed = await confirmSheet({
+            title: t('documents.returnExcessTitle'),
+            message: t('documents.returnExcessWarning', { item: excess[0].itemName, requested: excess[0].requestedText, sold: excess[0].soldText }),
+            confirmLabel: t('documents.negativeStockConfirm'),
+            tone: 'danger',
+          });
+          if (!confirmed) return;
+        }
+      }
+      // Paying now on a purchase, or refunding on a sale return, takes money out of
+      // the treasury: warn (never block) if that drives the account negative.
+      const outflow = (docType === 'purchase' || docType === 'saleReturn') ? Math.trunc(draft.paidNow || 0) : 0;
+      const previousOutflow = isEdit && existing.paidAccountId === draft.paidAccountId
+        && (existing.type === 'purchase' || existing.type === 'saleReturn')
+        ? Math.trunc(existing.paidNow || 0)
+        : 0;
+      if (!(await confirmNegativeTreasury(store, [{ accountId: draft.paidAccountId, amount: outflow, previousAmount: previousOutflow }]))) return;
       if (isEdit) {
-        const result = await store.updateDocument(existing.id, payload, { validation: { allowMissingLot: true } });
+        const result = await store.updateDocument(existing.id, payload, { validation: { allowMissingLot: true }, allowNegativeStockTimeline });
         showWarnings(result.warnings);
         toast(t('documents.updated'), { tone: 'success' });
       } else {
@@ -785,9 +875,15 @@ export async function renderDetail(ctx) {
         label: t('common.delete'),
         tone: 'danger',
         onClick: async () => {
+          const negative = negativeStockAfter({
+            documents: dataset.documents, items: dataset.items, candidate: null, original: document,
+          });
+          const warning = negative.length
+            ? ` ${t('documents.negativeStockWarning', { item: negative[0].itemName, after: negative[0].afterText })}`
+            : '';
           const confirmed = await confirmSheet({
             title: t('documents.deleteTitle', { noun: noun(document.type) }),
-            message: t('documents.deleteMessage', { noun: noun(document.type), number: document.number }),
+            message: t('documents.deleteMessage', { noun: noun(document.type), number: document.number }) + warning,
             confirmLabel: t('common.delete'),
             requireText: true,
             expected: document.number,
@@ -795,7 +891,7 @@ export async function renderDetail(ctx) {
             tone: 'danger',
           });
           if (!confirmed) return;
-          await store.deleteDocument(document.id, document.number);
+          await store.deleteDocument(document.id, document.number, { allowNegativeStockTimeline: negative.length > 0 });
           toast(t('documents.deleted', { noun: noun(document.type) }), { tone: 'success' });
           navigate('sales');
         },
