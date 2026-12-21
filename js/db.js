@@ -257,7 +257,8 @@ export function openDatabase(options = {}) {
   const factory = options.factory || globalThis.indexedDB;
   if (!factory) return Promise.reject(new Error('IndexedDB is not available in this browser'));
   const name = options.name || DB_NAME;
-  const version = options.version || SCHEMA_VERSION;
+  // anyVersion: open whatever schema is on disk (reopen after another tab upgraded).
+  const version = options.anyVersion ? undefined : (options.version || SCHEMA_VERSION);
   return new Promise((resolve, reject) => {
     let request;
     try {
@@ -303,66 +304,159 @@ export function currentVersion(options = {}) {
   });
 }
 
-/** Promise wrapper around one database connection. */
-export function createDbAccess(db) {
-  function store(name, mode) {
-    const transaction = db.transaction(name, mode || 'readonly');
+/** True when the browser has closed (or is closing) this connection underneath us. */
+export function isConnectionClosingError(error) {
+  if (!error) return false;
+  const message = String(error.message || error);
+  return /database connection is closing/i.test(message)
+    || (error.name === 'InvalidStateError' && /clos/i.test(message));
+}
+
+/**
+ * Promise wrapper around one database connection.
+ *
+ * The connection is not immortal: Chrome force-closes IndexedDB connections
+ * (a service-worker update taking over, another tab upgrading the schema, the
+ * browser reclaiming the page), and the live 3.3.9 restore died exactly that
+ * way — every later transaction threw «The database connection is closing»
+ * until a manual reload, because the app held one raw connection forever with
+ * no onversionchange/onclose handling and no reopen path. So this wrapper owns
+ * the connection lifecycle: it marks itself dead on versionchange/close, and
+ * any operation that meets a closing connection reopens once and retries.
+ * Retrying is safe: a closing connection aborts its transaction, so nothing
+ * from the failed attempt committed.
+ */
+export function createDbAccess(db, options = {}) {
+  let current = db;
+  let dead = false;
+  let reopening = null;
+  const name = options.name || (db && db.name) || DB_NAME;
+  const factory = options.factory || globalThis.indexedDB;
+
+  function watch(connection) {
+    if (!connection) return;
+    connection.onversionchange = () => {
+      // Another tab/context is upgrading: step aside so it is not blocked,
+      // and reopen lazily on the next operation.
+      try { connection.close(); } catch { /* already closing */ }
+      if (current === connection) dead = true;
+    };
+    connection.onclose = () => {
+      if (current === connection) dead = true;
+    };
+  }
+  watch(current);
+
+  async function reopen() {
+    if (!reopening) {
+      reopening = (async () => {
+        let next;
+        try {
+          next = await openDatabase({ factory, name, version: options.version });
+        } catch (error) {
+          if (error && error.name === 'VersionError') {
+            // The on-disk schema is newer than this build (another tab already
+            // upgraded): open at whatever version exists instead of dying.
+            next = await openDatabase({ factory, name, version: undefined, anyVersion: true });
+          } else {
+            throw error;
+          }
+        }
+        current = next;
+        dead = false;
+        watch(current);
+        return current;
+      })().finally(() => { reopening = null; });
+    }
+    return reopening;
+  }
+
+  async function run(operation) {
+    if (dead) await reopen();
+    try {
+      return await operation(current);
+    } catch (error) {
+      if (!isConnectionClosingError(error)) throw error;
+      dead = true;
+      await reopen();
+      return operation(current);
+    }
+  }
+
+  function store(connection, name, mode) {
+    const transaction = connection.transaction(name, mode || 'readonly');
     return { transaction, objectStore: transaction.objectStore(name) };
   }
 
   async function getAll(name, mode) {
-    const { transaction, objectStore } = store(name, mode);
-    const rows = await requestPromise(objectStore.getAll());
-    await transactionDone(transaction);
-    return rows || [];
+    return run(async (connection) => {
+      const { transaction, objectStore } = store(connection, name, mode);
+      const rows = await requestPromise(objectStore.getAll());
+      await transactionDone(transaction);
+      return rows || [];
+    });
   }
 
   async function get(name, key) {
-    const { transaction, objectStore } = store(name);
-    const row = await requestPromise(objectStore.get(key));
-    await transactionDone(transaction);
-    return row || null;
+    return run(async (connection) => {
+      const { transaction, objectStore } = store(connection, name);
+      const row = await requestPromise(objectStore.get(key));
+      await transactionDone(transaction);
+      return row || null;
+    });
   }
 
   async function getAllByIndex(name, indexName, value) {
-    const { transaction, objectStore } = store(name);
-    const rows = await requestPromise(objectStore.index(indexName).getAll(value));
-    await transactionDone(transaction);
-    return rows || [];
+    return run(async (connection) => {
+      const { transaction, objectStore } = store(connection, name);
+      const rows = await requestPromise(objectStore.index(indexName).getAll(value));
+      await transactionDone(transaction);
+      return rows || [];
+    });
   }
 
   async function put(name, record) {
-    const { transaction, objectStore } = store(name, 'readwrite');
-    await requestPromise(objectStore.put(record));
-    await transactionDone(transaction);
-    return record;
+    return run(async (connection) => {
+      const { transaction, objectStore } = store(connection, name, 'readwrite');
+      await requestPromise(objectStore.put(record));
+      await transactionDone(transaction);
+      return record;
+    });
   }
 
   async function putMany(name, records) {
     if (!records.length) return 0;
-    const { transaction, objectStore } = store(name, 'readwrite');
-    for (const record of records) objectStore.put(record);
-    await transactionDone(transaction);
-    return records.length;
+    return run(async (connection) => {
+      const { transaction, objectStore } = store(connection, name, 'readwrite');
+      for (const record of records) objectStore.put(record);
+      await transactionDone(transaction);
+      return records.length;
+    });
   }
 
   async function remove(name, key) {
-    const { transaction, objectStore } = store(name, 'readwrite');
-    await requestPromise(objectStore.delete(key));
-    await transactionDone(transaction);
+    return run(async (connection) => {
+      const { transaction, objectStore } = store(connection, name, 'readwrite');
+      await requestPromise(objectStore.delete(key));
+      await transactionDone(transaction);
+    });
   }
 
   async function clear(name) {
-    const { transaction, objectStore } = store(name, 'readwrite');
-    await requestPromise(objectStore.clear());
-    await transactionDone(transaction);
+    return run(async (connection) => {
+      const { transaction, objectStore } = store(connection, name, 'readwrite');
+      await requestPromise(objectStore.clear());
+      await transactionDone(transaction);
+    });
   }
 
   async function count(name) {
-    const { transaction, objectStore } = store(name);
-    const value = await requestPromise(objectStore.count());
-    await transactionDone(transaction);
-    return value || 0;
+    return run(async (connection) => {
+      const { transaction, objectStore } = store(connection, name);
+      const value = await requestPromise(objectStore.count());
+      await transactionDone(transaction);
+      return value || 0;
+    });
   }
 
   /**
@@ -371,44 +465,51 @@ export function createDbAccess(db) {
    */
   async function tx(storeNames, mode, fn) {
     const names = Array.from(new Set(storeNames));
-    const transaction = db.transaction(names, mode || 'readwrite');
-    const helper = {
-      transaction,
-      store(name) {
-        return transaction.objectStore(name);
-      },
-      get(name, key) {
-        return requestPromise(transaction.objectStore(name).get(key));
-      },
-      getAll(name) {
-        return requestPromise(transaction.objectStore(name).getAll());
-      },
-      put(name, record) {
-        return requestPromise(transaction.objectStore(name).put(record));
-      },
-      remove(name, key) {
-        return requestPromise(transaction.objectStore(name).delete(key));
-      },
-      clear(name) {
-        return requestPromise(transaction.objectStore(name).clear());
-      },
-      count(name) {
-        return requestPromise(transaction.objectStore(name).count());
-      },
-    };
-    const done = transactionDone(transaction);
-    try {
-      const result = await fn(helper);
-      await done;
-      return result;
-    } catch (error) {
-      // IndexedDB aborts a transaction on an unhandled request error, but a JavaScript throw
-      // inside fn leaves it alive and every write made so far still commits. That would let a
-      // late failure keep the earlier half of a bulk write. Abort explicitly, then report.
-      try { transaction.abort(); } catch { /* already finished */ }
-      try { await done; } catch { /* the abort is what rejects it */ }
-      throw error;
-    }
+    return run(async (connection) => {
+      const transaction = connection.transaction(names, mode || 'readwrite');
+      const helper = {
+        transaction,
+        store(name) {
+          return transaction.objectStore(name);
+        },
+        get(name, key) {
+          return requestPromise(transaction.objectStore(name).get(key));
+        },
+        getAll(name) {
+          return requestPromise(transaction.objectStore(name).getAll());
+        },
+        put(name, record) {
+          return requestPromise(transaction.objectStore(name).put(record));
+        },
+        putMany(name, records) {
+          const objectStore = transaction.objectStore(name);
+          for (const record of records) objectStore.put(record);
+          return records.length;
+        },
+        remove(name, key) {
+          return requestPromise(transaction.objectStore(name).delete(key));
+        },
+        clear(name) {
+          return requestPromise(transaction.objectStore(name).clear());
+        },
+        count(name) {
+          return requestPromise(transaction.objectStore(name).count());
+        },
+      };
+      const done = transactionDone(transaction);
+      try {
+        const result = await fn(helper);
+        await done;
+        return result;
+      } catch (error) {
+        // IndexedDB aborts a transaction on an unhandled request error, but a JavaScript throw
+        // inside fn leaves it alive and every write made so far still commits. That would let a
+        // late failure keep the earlier half of a bulk write. Abort explicitly, then report.
+        try { transaction.abort(); } catch { /* already finished */ }
+        try { await done; } catch { /* the abort is what rejects it */ }
+        throw error;
+      }
+    });
   }
 
   async function readSnapshot(storeNames) {
@@ -418,7 +519,7 @@ export function createDbAccess(db) {
   }
 
   return {
-    db,
+    get db() { return current; },
     getAll,
     get,
     getAllByIndex,
@@ -430,7 +531,8 @@ export function createDbAccess(db) {
     tx,
     readSnapshot,
     close() {
-      db.close();
+      dead = true;
+      try { current.close(); } catch { /* already closing */ }
     },
   };
 }

@@ -1,6 +1,6 @@
 // Backup, snapshots and restore. Source stores only: derived data is rebuilt after import.
 
-import { BACKUP_DB_NAME, SCHEMA_VERSION, SYNCED_STORES, migrateSnapshot } from './db.js';
+import { BACKUP_DB_NAME, SCHEMA_VERSION, SYNCED_STORES, migrateSnapshot, isConnectionClosingError } from './db.js';
 import { makeAuditRow } from './audit.js';
 import { newId } from './store.js';
 import { storeRule, validateBody, normalizeLegacyBody } from './sync/rules.js';
@@ -213,14 +213,26 @@ export function openBackupDatabase(factory) {
         database.createObjectStore(SNAPSHOT_STORE, { keyPath: 'id' });
       }
     };
-    request.onsuccess = () => resolve(request.result);
+    request.onsuccess = () => {
+      const database = request.result;
+      // Same lifecycle rule as the main database: step aside on upgrade and
+      // let the next request reopen instead of dying on a closing connection.
+      database.onversionchange = () => { try { database.close(); } catch { /* closing */ } };
+      resolve(database);
+    };
     request.onerror = () => reject(request.error || new Error('Could not open the backup database'));
   });
 }
 
-function backupRequest(database, mode, fn) {
+function backupRequestOnce(database, mode, fn) {
   return new Promise((resolve, reject) => {
-    const transaction = database.transaction(SNAPSHOT_STORE, mode);
+    let transaction;
+    try {
+      transaction = database.transaction(SNAPSHOT_STORE, mode);
+    } catch (error) {
+      reject(error);
+      return;
+    }
     let result;
     const store = transaction.objectStore(SNAPSHOT_STORE);
     result = fn(store);
@@ -228,6 +240,18 @@ function backupRequest(database, mode, fn) {
     transaction.onerror = () => reject(transaction.error || new Error('Backup transaction failed'));
     transaction.onabort = () => reject(transaction.error || new Error('Backup transaction aborted'));
   });
+}
+
+async function backupRequest(database, mode, fn) {
+  try {
+    return await backupRequestOnce(database, mode, fn);
+  } catch (error) {
+    if (!isConnectionClosingError(error)) throw error;
+    // The snapshot connection was closed underneath us (browser/SW update):
+    // reopen it once and retry — a closing connection committed nothing.
+    const fresh = await openBackupDatabase();
+    return backupRequestOnce(fresh, mode, fn);
+  }
 }
 
 /**
@@ -373,19 +397,7 @@ export async function importBackup({ dbAccess, store, backupDatabase, parsed, us
     prepared.set(storeName, records);
     for (const record of records) changed.push({ store: storeName, record });
   }
-  // Everything is validated and prepared before the first clear: a refused or
-  // malformed file can never leave a half-replaced book behind.
-  for (const storeName of SYNCED_STORES) {
-    const records = prepared.get(storeName) || [];
-    if (!mergeOnly) await dbAccess.clear(storeName);
-    if (records.length) await dbAccess.putMany(storeName, records);
-  }
-  // A linked device merges: it never deletes what it already has, and it never drops
-  // queued changes. An unlinked device replaces, which is the only place a replace is
-  // allowed (the server is the other copy then, not this file).
-  if (!mergeOnly) await dbAccess.clear('outbox');
   const outboxRows = changed.map(({ store: storeName, record }) => store.outboxRow(storeName, record, record.deletedAt ? 'delete' : 'put'));
-  if (outboxRows.length) await dbAccess.putMany('outbox', outboxRows);
   const auditRow = makeAuditRow({
     id: newId(),
     at: now,
@@ -397,8 +409,6 @@ export async function importBackup({ dbAccess, store, backupDatabase, parsed, us
     division: null,
     summary: `import ${Object.entries(counts).map(([key, value]) => `${key}:${value}`).join(' ')}`,
   });
-  await dbAccess.put('auditLog', auditRow);
-  await dbAccess.put('outbox', store.outboxRow('auditLog', auditRow, 'put'));
   // Seed the document counters past every imported number, so a restored book
   // never reissues a number it already contains.
   const seqMax = new Map();
@@ -408,14 +418,35 @@ export async function importBackup({ dbAccess, store, backupDatabase, parsed, us
     const key = `seq:${document.division}:${document.type}`;
     seqMax.set(key, Math.max(seqMax.get(key) || 0, Number(match[3])));
   }
-  for (const [key, value] of seqMax) {
-    const existing = await dbAccess.get('meta', key).catch(() => null);
-    if (!existing || Number(existing.value || 0) < value) {
-      await dbAccess.put('meta', { key, value });
+  // Everything is validated and prepared before the first clear, and the whole
+  // replace lands in ONE transaction: a refused file, a dying connection or
+  // any mid-write failure aborts it entire — never a half-replaced book.
+  // A linked device merges: it never deletes what it already has, and it never
+  // drops queued changes. An unlinked device replaces, which is the only place
+  // a replace is allowed (the server is the other copy then, not this file).
+  await dbAccess.tx([...SYNCED_STORES, 'outbox', 'meta'], 'readwrite', async (tx) => {
+    for (const storeName of SYNCED_STORES) {
+      const records = prepared.get(storeName) || [];
+      if (!mergeOnly) await tx.clear(storeName);
+      if (records.length) tx.putMany(storeName, records);
     }
-  }
+    if (!mergeOnly) await tx.clear('outbox');
+    if (outboxRows.length) tx.putMany('outbox', outboxRows);
+    await tx.put('auditLog', auditRow);
+    await tx.put('outbox', store.outboxRow('auditLog', auditRow, 'put'));
+    for (const [key, value] of seqMax) {
+      const existing = await tx.get('meta', key).catch(() => null);
+      if (!existing || Number(existing.value || 0) < value) {
+        await tx.put('meta', { key, value });
+      }
+    }
+  });
   store.invalidate();
-  await store.refreshDerivedStores();
+  // Derived stores are a cache rebuilt from the source stores; if that rebuild
+  // hiccups the import itself has already committed and must not read as failed.
+  try {
+    await store.refreshDerivedStores();
+  } catch { /* rebuilt on next load */ }
   return { ok: true, counts, mergeOnly };
 }
 
