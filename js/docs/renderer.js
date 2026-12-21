@@ -260,7 +260,16 @@ export function createLayout({ measure = approximateMeasure, page = PAGE, divisi
     box({ title, rows, width = contentWidth, x = page.margin }) {
       const size = 31;
       const lineHeight = 52;
-      const height = lineHeight * rows.length + (title ? 56 : 0) + 26;
+      // A long label (e.g. «مرتجعات غير مخصصة للعميل…») wraps inside the space
+      // left beside its value instead of running underneath the number.
+      const prepared = rows.map((row) => {
+        const font = fontString(row.strong ? 700 : 400, size);
+        const valueWidth = measure(String(row.value ?? ''), font);
+        const labelWidth = Math.max(120, width - 40 - valueWidth - 28);
+        const labelLines = wrapText(row.label, labelWidth, font, measure);
+        return { row, font, labelLines, height: labelLines.length === 1 ? lineHeight : labelLines.length * Math.round(size * 1.45) + 14 };
+      });
+      const height = prepared.reduce((sum, entry) => sum + entry.height, 0) + (title ? 56 : 0) + 26;
       ensure(height);
       current.ops.push({ type: 'rect', x, y, width, height, fill: TINT, radius: 14 });
       let cursor = y + 16;
@@ -270,15 +279,16 @@ export function createLayout({ measure = approximateMeasure, page = PAGE, divisi
         });
         cursor += 50;
       }
-      for (const row of rows) {
-        const font = fontString(row.strong ? 700 : 400, size);
-        current.ops.push({
-          type: 'text', x: x + width - 20, y: cursor + 34, text: row.label, font, size, color: row.color || MUTED, align: 'right',
+      for (const { row, font, labelLines, height: rowHeight } of prepared) {
+        labelLines.forEach((line, index) => {
+          current.ops.push({
+            type: 'text', x: x + width - 20, y: cursor + 34 + index * Math.round(size * 1.45), text: line, font, size, color: row.color || MUTED, align: 'right',
+          });
         });
         current.ops.push({
           type: 'text', x: x + 20, y: cursor + 34, text: row.value, font, size, color: row.color || INK, align: 'left',
         });
-        cursor += lineHeight;
+        cursor += rowHeight;
       }
       y += height + 18;
       return api;
