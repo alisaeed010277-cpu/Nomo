@@ -342,7 +342,16 @@ export async function importBackup({ dbAccess, store, backupDatabase, parsed, us
     // Worker normalize identically), so a restore round-trips exactly.
     const incoming = sanitizeForBackup(parsed.data)[storeName] || [];
     const existing = new Map((current[storeName] || []).map((row) => [row.id, row]));
-    const records = incoming.map((row) => {
+    const records = incoming.filter((row) => {
+      const previous = existing.get(row.id);
+      // A merge restore must not resurrect a record deleted after this backup
+      // was taken: the incoming copy predates the deletion, so the tombstone
+      // stands and nothing is queued. A copy stamped after the deletion is a
+      // deliberate later restore and still lands.
+      if (mergeOnly && previous && previous.deletedAt && !row.deletedAt
+        && String(row.updatedAt || '') <= String(previous.deletedAt)) return false;
+      return true;
+    }).map((row) => {
       const previous = existing.get(row.id);
       // A settings row is one per workspace, so its identity is the id and not the stamp:
       // restoring over a row that already exists keeps the identity it had. Importing the
