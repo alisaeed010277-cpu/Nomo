@@ -168,12 +168,11 @@ export function buildInvoicePlan({ document, party, items, settings, balance, di
   summary.push({ label: 'الصافي', value: moneyText(totals.total, digits), strong: true, color: '#082820' });
   if (document.paidNow) summary.push({ label: `مدفوع الآن (${METHOD_LABEL[document.paidMethod || 'cash'] || ''})`, value: moneyText(document.paidNow, digits) });
   if (allocated) summary.push({ label: 'مسدّد بسندات', value: moneyText(allocated, digits) });
-  // «المتبقي» belongs to a document that can carry a debt — a sale or a purchase — and prints
-  // in every one of its states: nothing paid, part paid, fully paid, settled by vouchers.
-  // A return, a compensation or a supplier credit note moves the account the other way, so a
-  // «المتبقي» line there would read as money still owed, and the number could never move
-  // because aging counts sale and purchase documents only (isOpenInvoiceType).
-  if (isOpenInvoiceType(document.type)) {
+  // «المتبقي» prints on a sale or a purchase in every state, and on both returns too:
+  // total − refunded now − settled by vouchers is what is still to be refunded/credited,
+  // and the paper must say it explicitly instead of leaving it to subtraction.
+  // A compensation or a supplier credit note has no paidNow and no refund path, so no line.
+  if (isOpenInvoiceType(document.type) || document.type === 'saleReturn' || document.type === 'purchaseReturn') {
     summary.push({ label: 'المتبقي', value: moneyText(totals.total - Math.trunc(document.paidNow || 0) - Math.trunc(allocated || 0), digits), strong: true });
   }
   if (balance && profile.showInvoiceBalances !== false) {
