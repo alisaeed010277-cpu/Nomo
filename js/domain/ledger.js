@@ -12,6 +12,15 @@ import { chequeCountsForParty, isChequePayment, paymentAccountEffect, normaliseC
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+/** Date, then creation instant, then insertion sequence: a stable chronology. */
+export function compareChronological(a, b) {
+  if (a.date !== b.date) return a.date < b.date ? -1 : 1;
+  const aAt = String(a.createdAt || '');
+  const bAt = String(b.createdAt || '');
+  if (aAt !== bAt) return aAt < bAt ? -1 : 1;
+  return (a.seq || 0) - (b.seq || 0);
+}
+
 function clamp(value, min, max) {
   return Math.min(Math.max(value, min), max);
 }
@@ -590,6 +599,9 @@ export function computeSupplierDues({ parties, documents, payments, openingBalan
  */
 export function computeAccountBalances({ accounts, documents, payments, transfers, expenses }) {
   const movements = new Map();
+  // Same-day order is creation order, never the random record id: sorting by
+  // refId scrambled the running balance within a day while closing stayed right.
+  let seq = 0;
   const ensure = (accountId) => {
     if (!movements.has(accountId)) movements.set(accountId, []);
     return movements.get(accountId);
@@ -600,6 +612,8 @@ export function computeAccountBalances({ accounts, documents, payments, transfer
     const isCheque = isChequePayment(payment);
     ensure(effect.accountId).push({
       date: effect.date,
+      createdAt: String(payment.createdAt || ''),
+      seq: seq++,
       kind: isCheque ? (payment.direction === 'in' ? 'chequeIn' : 'chequeOut') : (payment.direction === 'in' ? 'collection' : 'payment'),
       refId: payment.id,
       partyId: payment.partyId,
@@ -618,6 +632,8 @@ export function computeAccountBalances({ accounts, documents, payments, transfer
     if (!signed) continue;
     ensure(document.paidAccountId).push({
       date: document.date,
+      createdAt: String(document.createdAt || ''),
+      seq: seq++,
       kind: 'documentPaid',
       refId: document.id,
       partyId: document.partyId,
@@ -631,6 +647,8 @@ export function computeAccountBalances({ accounts, documents, payments, transfer
     if (!expense.accountId) continue;
     ensure(expense.accountId).push({
       date: expense.date,
+      createdAt: String(expense.createdAt || ''),
+      seq: seq++,
       kind: 'expense',
       refId: expense.id,
       division: expense.scope,
@@ -639,16 +657,13 @@ export function computeAccountBalances({ accounts, documents, payments, transfer
   }
   for (const transfer of transfers || []) {
     const amount = Math.trunc(transfer.amount || 0);
-    ensure(transfer.fromAccountId).push({ date: transfer.date, kind: 'transferOut', refId: transfer.id, amount: -amount });
-    ensure(transfer.toAccountId).push({ date: transfer.date, kind: 'transferIn', refId: transfer.id, amount });
+    ensure(transfer.fromAccountId).push({ date: transfer.date, createdAt: String(transfer.createdAt || ''), seq: seq++, kind: 'transferOut', refId: transfer.id, amount: -amount });
+    ensure(transfer.toAccountId).push({ date: transfer.date, createdAt: String(transfer.createdAt || ''), seq: seq++, kind: 'transferIn', refId: transfer.id, amount });
   }
   const result = new Map();
   let treasuryTotal = 0;
   for (const account of accounts || []) {
-    const rows = (movements.get(account.id) || []).slice().sort((a, b) => {
-      if (a.date !== b.date) return a.date < b.date ? -1 : 1;
-      return String(a.refId) < String(b.refId) ? -1 : 1;
-    });
+    const rows = (movements.get(account.id) || []).slice().sort(compareChronological);
     let balance = Math.trunc(account.openingBalance || 0);
     const running = rows.map((row) => {
       balance += row.amount;
@@ -671,9 +686,11 @@ export function computeAccountBalances({ accounts, documents, payments, transfer
 export function buildStatement({ partyId, role, documents, payments, openingBalances }, options = {}) {
   const mode = normaliseChequeMode(options.chequeBalanceAt);
   const rows = [];
+  let seq = 0;
+  const push = (row, source) => rows.push({ ...row, createdAt: String((source && source.createdAt) || ''), seq: seq++ });
   for (const opening of (openingBalances || []).filter((row) => row.partyId === partyId && row.role === role)) {
     if (Math.trunc(opening.amount || 0) === 0) continue;
-    rows.push({
+    push({
       date: String(opening.date || opening.createdAt || '').slice(0, 10),
       kind: 'opening',
       refId: opening.id,
@@ -681,7 +698,7 @@ export function buildStatement({ partyId, role, documents, payments, openingBala
       // A supplier opening balance is money owed to him: a credit, like his purchases.
       debit: role === 'supplier' ? 0 : Math.trunc(opening.amount),
       credit: role === 'supplier' ? Math.trunc(opening.amount) : 0,
-    });
+    }, opening);
   }
   const wanted = role === 'supplier'
     ? ['purchase', 'purchaseReturn', 'purchaseCredit']
@@ -692,18 +709,18 @@ export function buildStatement({ partyId, role, documents, payments, openingBala
     const paidNow = Math.trunc(document.paidNow || 0);
     if (role === 'customer') {
       if (document.type === 'sale') {
-        rows.push({ date: document.date, kind: 'document', refId: document.id, number: document.number, documentType: document.type, label: 'sale', debit: totals.total, credit: 0 });
-        if (paidNow) rows.push({ date: document.date, kind: 'paidNow', refId: document.id, number: document.number, label: 'paidNow', debit: 0, credit: paidNow });
+        push({ date: document.date, kind: 'document', refId: document.id, number: document.number, documentType: document.type, label: 'sale', debit: totals.total, credit: 0 }, document);
+        if (paidNow) push({ date: document.date, kind: 'paidNow', refId: document.id, number: document.number, label: 'paidNow', debit: 0, credit: paidNow }, document);
       } else {
-        rows.push({ date: document.date, kind: 'document', refId: document.id, number: document.number, documentType: document.type, label: document.type, debit: 0, credit: totals.total });
-        if (paidNow) rows.push({ date: document.date, kind: 'paidNow', refId: document.id, number: document.number, label: 'refundPaid', debit: paidNow, credit: 0 });
+        push({ date: document.date, kind: 'document', refId: document.id, number: document.number, documentType: document.type, label: document.type, debit: 0, credit: totals.total }, document);
+        if (paidNow) push({ date: document.date, kind: 'paidNow', refId: document.id, number: document.number, label: 'refundPaid', debit: paidNow, credit: 0 }, document);
       }
     } else if (document.type === 'purchase') {
-      rows.push({ date: document.date, kind: 'document', refId: document.id, number: document.number, documentType: document.type, label: 'purchase', debit: 0, credit: totals.total });
-      if (paidNow) rows.push({ date: document.date, kind: 'paidNow', refId: document.id, number: document.number, label: 'paidNow', debit: paidNow, credit: 0 });
+      push({ date: document.date, kind: 'document', refId: document.id, number: document.number, documentType: document.type, label: 'purchase', debit: 0, credit: totals.total }, document);
+      if (paidNow) push({ date: document.date, kind: 'paidNow', refId: document.id, number: document.number, label: 'paidNow', debit: paidNow, credit: 0 }, document);
     } else {
-      rows.push({ date: document.date, kind: 'document', refId: document.id, number: document.number, documentType: document.type, label: document.type, debit: totals.total, credit: 0 });
-      if (paidNow) rows.push({ date: document.date, kind: 'paidNow', refId: document.id, number: document.number, label: 'refundReceived', debit: 0, credit: paidNow });
+      push({ date: document.date, kind: 'document', refId: document.id, number: document.number, documentType: document.type, label: document.type, debit: totals.total, credit: 0 }, document);
+      if (paidNow) push({ date: document.date, kind: 'paidNow', refId: document.id, number: document.number, label: 'refundReceived', debit: 0, credit: paidNow }, document);
     }
   }
   for (const payment of payments || []) {
@@ -718,19 +735,16 @@ export function buildStatement({ partyId, role, documents, payments, openingBala
       : (payment.direction === 'in' ? 'collection' : 'payment');
     if (!counts) {
       // A bounced or cancelled cheque is shown for the record but moves nothing.
-      rows.push({ date: payment.date, kind: 'chequeVoid', refId: payment.id, label, debit: 0, credit: 0, chequeNumber: cheque ? cheque.number : '', chequeStatus: cheque ? cheque.status : '' });
+      push({ date: payment.date, kind: 'chequeVoid', refId: payment.id, label, debit: 0, credit: 0, chequeNumber: cheque ? cheque.number : '', chequeStatus: cheque ? cheque.status : '' }, payment);
       continue;
     }
     if (isCredit) {
-      rows.push({ date: payment.date, kind: 'payment', refId: payment.id, label, debit: 0, credit: amount + discount, chequeNumber: cheque ? cheque.number : '', chequeStatus: cheque ? cheque.status : '' });
+      push({ date: payment.date, kind: 'payment', refId: payment.id, label, debit: 0, credit: amount + discount, chequeNumber: cheque ? cheque.number : '', chequeStatus: cheque ? cheque.status : '' }, payment);
     } else {
-      rows.push({ date: payment.date, kind: 'payment', refId: payment.id, label, debit: amount, credit: 0, chequeNumber: cheque ? cheque.number : '', chequeStatus: cheque ? cheque.status : '' });
+      push({ date: payment.date, kind: 'payment', refId: payment.id, label, debit: amount, credit: 0, chequeNumber: cheque ? cheque.number : '', chequeStatus: cheque ? cheque.status : '' }, payment);
     }
   }
-  rows.sort((a, b) => {
-    if (a.date !== b.date) return a.date < b.date ? -1 : 1;
-    return String(a.refId) < String(b.refId) ? -1 : 1;
-  });
+  rows.sort(compareChronological);
   let balance = 0;
   return rows.map((row) => {
     // Customer balance is debit-led (he owes), supplier balance is credit-led

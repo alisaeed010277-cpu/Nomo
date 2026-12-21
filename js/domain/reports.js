@@ -2,7 +2,7 @@
 // table renderer can draw it, print it and export it as CSV.
 
 import { DIVISION_IDS, DOCUMENT_TYPE_ROLE, divisionSuffix, itemDisplayName } from '../config/divisions.js';
-import { computeDocumentTotals, computeAging, buildStatement, computePartyBalances, balanceEffect } from './ledger.js';
+import { computeDocumentTotals, computeAging, buildStatement, computePartyBalances, balanceEffect, compareChronological } from './ledger.js';
 import { inRange, computeProfit, incomeStatement } from './profit.js';
 import { divRoundHalfUp } from './money.js';
 import { costPerBaseUnit, expiryReport as buildExpiryReport } from './stock.js';
@@ -25,6 +25,7 @@ function sumInto(totals, row) {
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+
 
 export function salesAndPurchasesReport({ documents, range, division, type, parties, mixedDivisions }) {
   const partyById = new Map((parties || []).map((party) => [party.id, party]));
@@ -348,6 +349,7 @@ export function treasuryMovementReport({ accounts, accountBalances, range, divis
     { key: 'kind', labelKey: 'reports.columns.type', type: 'text' },
     { key: 'inflow', labelKey: 'reports.columns.inflow', type: 'money', total: true },
     { key: 'outflow', labelKey: 'reports.columns.outflow', type: 'money', total: true },
+    { key: 'balanceAfter', labelKey: 'reports.columns.balance', type: 'money' },
   ];
   const rows = [];
   let opening = 0;
@@ -368,14 +370,19 @@ export function treasuryMovementReport({ accounts, accountBalances, range, divis
         division: account.division,
         kind: movement.kind,
         refId: movement.refId,
+        createdAt: movement.createdAt || '',
+        seq: movement.seq || 0,
+        amount: movement.amount,
         inflow: movement.amount > 0 ? movement.amount : 0,
         outflow: movement.amount < 0 ? -movement.amount : 0,
       });
     }
   }
-  rows.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+  rows.sort(compareChronological);
   const totals = emptyTotals(columns);
   rows.forEach((row) => sumInto(totals, row));
+  let running = opening;
+  for (const row of rows) { running += row.amount; row.balanceAfter = running; }
   const closing = opening + totals.inflow - totals.outflow;
   return { id: 'treasury', columns, rows, totals, meta: { opening, closing, basis: 'cash' } };
 }
@@ -390,7 +397,10 @@ export function expensesByCategoryReport({ expenses, range, division }) {
   const map = new Map();
   for (const expense of expenses || []) {
     if (division && division !== 'consolidated') {
-      if (expense.scope !== 'shared' && expense.scope !== division) continue;
+      // A division's category total must equal its income-statement direct
+      // expenses: shared expenses live in المجمّع only, exactly as in profit.js.
+      // Including them here made the two reports differ by the shared amount.
+      if (expense.scope !== division) continue;
     }
     if (!inRange(expense.date, range)) continue;
     const key = `${expense.scope}|${expense.category}`;

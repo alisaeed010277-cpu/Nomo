@@ -552,7 +552,7 @@ export function expiryReport({ items, expiry, asOf, thresholds = [30, 60, 90] })
       }
       const expiryTime = new Date(`${row.expiry}T00:00:00Z`).getTime();
       const daysLeft = Math.floor((expiryTime - today) / (24 * 60 * 60 * 1000));
-      const bucket = { itemId: item.id, name: item.name, expiry: row.expiry, qty3: row.qty3, daysLeft };
+      const bucket = { itemId: item.id, name: item.name, expiry: row.expiry, qty3: row.qty3, daysLeft, unit: item.baseUnit };
       if (daysLeft < 0) {
         expired.push(bucket);
         continue;
