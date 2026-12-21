@@ -130,7 +130,7 @@ function partyBlock(layout, party) {
 }
 
 /** Sales invoice, purchase invoice and both returns: one layout. */
-export function buildInvoicePlan({ document, party, items, settings, balance, digits = 'western', creatorName = '', allocated = 0 }) {
+export function buildInvoicePlan({ document, party, items, settings, balance, digits = 'western', creatorName = '', allocated = 0, returnCredit = null }) {
   const profile = settings.public || {};
   const division = document.division;
   const layout = createLayout({ division, digits }).start();
@@ -173,7 +173,23 @@ export function buildInvoicePlan({ document, party, items, settings, balance, di
   // and the paper must say it explicitly instead of leaving it to subtraction.
   // A compensation or a supplier credit note has no paidNow and no refund path, so no line.
   if (isOpenInvoiceType(document.type) || document.type === 'saleReturn' || document.type === 'purchaseReturn') {
-    summary.push({ label: 'المتبقي', value: moneyText(totals.total - Math.trunc(document.paidNow || 0) - Math.trunc(allocated || 0), digits), strong: true });
+    const remaining = totals.total - Math.trunc(document.paidNow || 0) - Math.trunc(allocated || 0);
+    summary.push({ label: 'المتبقي', value: moneyText(remaining, digits), strong: true });
+    // Display only, no allocation invented: linked return credit nets on paper,
+    // unallocated return credit is named so the invoice remaining is not read
+    // as the party's whole balance (it is already deducted there).
+    if (returnCredit && returnCredit.linked) {
+      summary.push({ label: 'مرتجعات مرتبطة بهذه الفاتورة', value: moneyText(returnCredit.linked, digits) });
+      summary.push({ label: 'صافي المستحق بعد المرتجعات المرتبطة', value: moneyText(remaining - returnCredit.linked, digits), strong: true });
+    }
+    if (returnCredit && returnCredit.unallocated) {
+      summary.push({
+        label: document.type === 'purchase'
+          ? 'مرتجعات غير مخصصة للمورد (تخصم من مستحقه الكلي)'
+          : 'مرتجعات غير مخصصة للعميل (تخصم من رصيده الكلي)',
+        value: moneyText(returnCredit.unallocated, digits),
+      });
+    }
   }
   if (balance && profile.showInvoiceBalances !== false) {
     summary.push({ label: 'الرصيد السابق', value: moneyText(balance.previous, digits) });
