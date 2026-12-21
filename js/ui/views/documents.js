@@ -1,7 +1,7 @@
 // Sales, purchases, returns, compensations: list, editor sheet, detail, print.
 
 import { DIVISIONS, PURCHASE_TYPES, DIVISION_IDS, itemDisplayName } from '../../config/divisions.js';
-import { computePartyBalances, computeDocumentTotals, allocationsByDocument, documentRemaining } from '../../domain/ledger.js';
+import { computeDocumentTotals, allocationsByDocument, documentRemaining, movementHistoricalBalance } from '../../domain/ledger.js';
 import { exportExcel } from '../../docs/exports.js';
 import { reportFileName } from '../../docs/files.js';
 import { nearestExpiry, negativeStockAfter, saleReturnExcess } from '../../domain/stock.js';
@@ -988,27 +988,24 @@ function documentPrintNode(document, party, itemById) {
 
 /** Builds the document plan and opens the shared preview (PDF, print, share, WhatsApp). */
 /**
- * The two balance lines printed on a document. «الرصيد السابق» is the party ledger
- * recomputed without this document and without the payments it created, so
- * previous + this document's lines − what was paid on it = current, always.
+ * The two balance lines printed on a document. «الرصيد السابق» is the party balance
+ * immediately before this document in the chronological statement and «الحالي» the
+ * balance immediately after it (paidNow included), so later movements never change
+ * what an old invoice prints.
  */
 export async function documentBalance(ctx, document, party) {
   if (!party) return null;
   const dataset = await ctx.store.loadDataset();
-  const derived = await ctx.store.derived();
   const settings = await ctx.store.settings();
   const side = ['sale', 'saleReturn', 'compensation'].includes(document.type) ? 'customer' : 'supplier';
-  const balanceEntry = derived.partyBalances.get(party.id);
-  const current = balanceEntry ? balanceEntry[side] : 0;
-  const without = computePartyBalances({
-    parties: [party],
+  return movementHistoricalBalance({
+    partyId: party.id,
+    role: side,
+    refId: document.id,
+    documents: dataset.documents,
+    payments: dataset.payments,
     openingBalances: dataset.openingBalances,
-    documents: dataset.documents.filter((row) => row.id !== document.id),
-    payments: dataset.payments.filter((row) => row.documentId !== document.id),
   }, { chequeBalanceAt: settings.private.chequeBalanceAt });
-  const entry = without.get(party.id);
-  const previous = entry ? entry[side] : 0;
-  return { previous, current, side };
 }
 
 export async function previewDocument(ctx, document, party) {

@@ -13,7 +13,7 @@ import { openDocumentPreview } from '../../docs/preview.js';
 import { reportFileName } from '../../docs/files.js';
 import { buildWorkbook } from '../../docs/xlsx.js';
 import { money, qty, date as fmtDate, dateTime, digits, today, startOfMonth, endOfMonth, monthLabel } from '../format.js';
-import { el, frag, clear, pageHeader, card, button, field, textInput, emptyState, accordion, dataTable, periodRange, printBlock, segmented, dateInput } from '../components.js';
+import { el, frag, clear, pageHeader, card, button, field, textInput, emptyState, accordion, dataTable, periodRange, segmented, dateInput } from '../components.js';
 import { toast } from '../toast.js';
 import { navigate } from '../../router.js';
 import { csvCell, csvText, exportText } from '../../docs/csv.js';
@@ -58,6 +58,21 @@ export async function render(ctx) {
 
   function range() {
     return periodRange(state.period, state.from, state.to);
+  }
+
+  // The period a report actually covers, for its subtitle/filename/Excel title:
+  // today summary is today, aging/dues/expiry are as-of, snapshots are now.
+  function effectivePeriod(id) {
+    const r = range();
+    if (id === 'todaySummary') return { from: today(), to: today(), label: fmtDate(today()) };
+    if (['customerAging', 'supplierAging', 'supplierDues', 'slowMoving', 'nearExpiry'].includes(id)) {
+      const asOf = r.to && r.to < today() ? r.to : today();
+      return { from: r.from, to: asOf, label: t('reports.asOfSummary', { to: fmtDate(asOf) }) };
+    }
+    if (['stockValuation', 'itemsWithoutCost', 'cheques'].includes(id)) {
+      return { from: r.from, to: r.to, label: t('reports.snapshotNow') };
+    }
+    return { from: r.from, to: r.to, label: t('reports.rangeSummary', { from: fmtDate(r.from), to: fmtDate(r.to) }) };
   }
 
   function buildReport(id) {
@@ -151,6 +166,10 @@ export async function render(ctx) {
     if (report.meta && report.meta.basis) {
       wrapper.appendChild(el('p', { class: 'muted' }, t(`reports.basis.${report.meta.basis}`)));
     }
+    if (report.meta && report.meta.opening !== undefined) {
+      wrapper.appendChild(el('p', { class: 'muted' },
+        t('reports.treasuryOpeningClosing', { opening: money(report.meta.opening), closing: money(report.meta.closing) })));
+    }
     {
       const totalsAsRow = Boolean(report.totalsRow) && report.totals && Object.keys(report.totals).length;
       // A summary report keeps a real table on every screen: header row, one row per party,
@@ -207,7 +226,7 @@ export async function render(ctx) {
       button({
         label: t('reports.exportCsv'),
         tone: 'ghost',
-        onClick: () => exportCsv(report, `${id}-${range().from}-${range().to}.csv`),
+        onClick: () => exportCsv(report, `${id}-${effectivePeriod(id).from}-${effectivePeriod(id).to}.csv`),
       }),
       button({
         label: t('reports.document'),
@@ -240,7 +259,7 @@ export async function render(ctx) {
       }
       return cells;
     });
-    if (report.totalsRow && report.totals && Object.keys(report.totals).length) {
+    if (report.totals && Object.keys(report.totals).length) {
       const totalsCells = {};
       report.columns.forEach((column, index) => {
         if (index === 0) totalsCells[column.key] = t('common.total');
@@ -249,28 +268,34 @@ export async function render(ctx) {
       });
       rows.push(totalsCells);
     }
+    const period = effectivePeriod(id);
+    const notes = [];
+    if (report.meta && report.meta.basis) notes.push(t(`reports.basis.${report.meta.basis}`));
+    if (report.meta && report.meta.opening !== undefined) {
+      notes.push(t('reports.treasuryOpeningClosing', { opening: money(report.meta.opening), closing: money(report.meta.closing) }));
+    }
     const plan = buildLinesPlan({
       settings,
       title,
-      subtitle: `${division === 'consolidated' ? t('common.allDivisions') : t(`divisions.${division}`)} · ${range().from} - ${range().to}`,
+      subtitle: `${division === 'consolidated' ? t('common.allDivisions') : t(`divisions.${division}`)} · ${period.label}`,
       columns,
       rows,
-      notes: report.meta && report.meta.basis ? [t(`reports.basis.${report.meta.basis}`)] : [],
+      notes,
     });
     return openDocumentPreview({
       plan,
-      fileName: reportFileName(id, range().from, range().to, 'pdf'),
-      xlsxName: reportFileName(id, range().from, range().to, 'xlsx'),
+      fileName: reportFileName(id, period.from, period.to, 'pdf'),
+      xlsxName: reportFileName(id, period.from, period.to, 'xlsx'),
       title,
       pdfOptions: { title, author: settings.public.businessName || 'Nomo' },
-      shareText: `${title} · ${range().from} - ${range().to}`,
+      shareText: `${title} · ${period.label}`,
       xlsx: () => {
         const sheet = {
           name: (title || t('reports.document')).slice(0, 31),
           titleBlock: {
             company: settings.public.businessName || t('app.name'),
             title,
-            period: `${range().from} - ${range().to}`,
+            period: period.label,
             generated: fmtDate(today()),
           },
           columns: report.columns.map((column) => ({
@@ -340,6 +365,12 @@ export async function render(ctx) {
   }
 
   const periodSelector = el('div', { class: 'period-bar' });
+  let periodSummaryNode = null;
+  function refreshPeriodSummary() {
+    if (!periodSummaryNode) return;
+    const current = range();
+    periodSummaryNode.textContent = t('reports.rangeSummary', { from: fmtDate(current.from), to: fmtDate(current.to) });
+  }
 
   function renderPeriodControl() {
     const current = range();
@@ -377,6 +408,7 @@ export async function render(ctx) {
             allowClear: true,
             onChange: (value) => {
               state.from = value || '';
+              refreshPeriodSummary();
               renderBody();
             },
           }),
@@ -388,13 +420,15 @@ export async function render(ctx) {
             allowClear: true,
             onChange: (value) => {
               state.to = value || '';
+              refreshPeriodSummary();
               renderBody();
             },
           }),
         })));
     }
-    periodSelector.appendChild(el('p', { class: 'period-bar__summary muted' },
-      t('reports.rangeSummary', { from: fmtDate(current.from), to: fmtDate(current.to) })));
+    periodSummaryNode = el('p', { class: 'period-bar__summary muted' },
+      t('reports.rangeSummary', { from: fmtDate(current.from), to: fmtDate(current.to) }));
+    periodSelector.appendChild(periodSummaryNode);
   }
 
   container.appendChild(pageHeader({
@@ -420,9 +454,9 @@ function exportCsv(report, filename) {
   for (const row of report.rows) {
     lines.push(report.columns.map((column) => csvCell(column, row[column.key], row)).join(','));
   }
-  // The two summary reports carry a totals row on screen, in print and in Excel, so the CSV
-  // ends with the same row under the same label.
-  if (report.totalsRow && report.totals) {
+  // Every report with totals on screen ends its CSV with the same totals row,
+  // under the same label as print and Excel.
+  if (report.totals && Object.keys(report.totals).length) {
     lines.push(report.columns.map((column, index) => {
       if (index === 0) return csvText(t('common.total'));
       if (!column.total) return '';
@@ -442,25 +476,3 @@ function exportCsv(report, filename) {
   toast(t('reports.exported'), { tone: 'success' });
 }
 
-function printReport(report, title, range) {
-  const wrapper = el('div', { class: 'print-sheet' });
-  wrapper.appendChild(el('h2', { class: 'print-sheet__title' }, title));
-  wrapper.appendChild(el('p', {}, `${fmtDate(range.from)} - ${fmtDate(range.to)}`));
-  if (report.columns && report.columns.length) {
-    const table = el('table', { class: 'print-table' });
-    table.appendChild(el('thead', {}, el('tr', {}, report.columns.map((column) => el('th', {}, t(column.labelKey))))));
-    const tbody = el('tbody');
-    for (const row of report.rows) {
-      tbody.appendChild(el('tr', {}, report.columns.map((column) => {
-        const value = row[column.key];
-        if (column.type === 'money') return el('td', {}, money(value || 0));
-        if (column.type === 'qty') return el('td', {}, qty(value || 0));
-        if (column.type === 'date') return el('td', {}, value ? fmtDate(value) : '');
-        return el('td', {}, value === null || value === undefined ? '' : String(value));
-      })));
-    }
-    table.appendChild(tbody);
-    wrapper.appendChild(table);
-  }
-  printBlock(wrapper, title);
-}
