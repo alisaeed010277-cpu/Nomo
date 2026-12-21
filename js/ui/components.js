@@ -554,9 +554,44 @@ export function afterSave(ctx, view) {
 }
 
 /**
- * Controlled date field: always shown and typed as dd/mm/yyyy (the browser's native
- * picker would follow the device locale), accepts Arabic-Indic digits, validates the
- * calendar date and hands back an ISO date or null.
+ * Square calendar button that opens the browser's native picker. The native
+ * input sits invisibly over the button so a tap anywhere on the square opens
+ * the calendar (showPicker is not available everywhere, a direct tap is).
+ */
+function calendarPickerButton({ type, value, label, disabled, onPick }) {
+  const native = el('input', {
+    class: 'date-field__native',
+    type,
+    value: value || '',
+    disabled,
+    tabindex: '-1',
+    'aria-hidden': 'true',
+  });
+  native.addEventListener('change', () => onPick(native.value || ''));
+  const button = el('button', {
+    type: 'button',
+    class: 'date-field__picker',
+    'aria-label': label,
+    title: label,
+    disabled,
+    onClick: () => {
+      if (typeof native.showPicker === 'function') {
+        try { native.showPicker(); } catch { /* the tap itself opens it */ }
+      }
+    },
+  }, el('span', {
+    class: 'date-field__icon',
+    'aria-hidden': 'true',
+    html: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/></svg>',
+  }), native);
+  return { button, native };
+}
+
+/**
+ * Controlled date field: shown and typed as dd/mm/yyyy (accepts Arabic-Indic
+ * digits, validates the calendar date, hands back an ISO date or null), with a
+ * square calendar button beside it that picks the date from the native
+ * calendar. Stored values stay ISO exactly as before.
  */
 export function dateInput({ value, onChange, id, placeholder, onEnter, disabled, allowClear }) {
   const input = el('input', {
@@ -571,6 +606,18 @@ export function dateInput({ value, onChange, id, placeholder, onEnter, disabled,
     disabled,
   });
   let lastIso = value || '';
+  const picker = calendarPickerButton({
+    type: 'date',
+    value: lastIso,
+    label: t('common.pickDate'),
+    disabled,
+    onPick: (iso) => {
+      input.value = iso ? dateTextFromIso(iso) : '';
+      input.classList.remove('input--error');
+      emit(input.value);
+      if (!iso && allowClear) emit('');
+    },
+  });
   const emit = (text) => {
     const clean = digitsOnly(text, 8);
     const iso = parseDateText(groupDateDigits(clean));
@@ -578,6 +625,7 @@ export function dateInput({ value, onChange, id, placeholder, onEnter, disabled,
       lastIso = iso || '';
       if (onChange) onChange(iso);
     }
+    picker.native.value = lastIso;
     return iso;
   };
   input.addEventListener('focus', () => input.select());
@@ -602,14 +650,16 @@ export function dateInput({ value, onChange, id, placeholder, onEnter, disabled,
       onEnter();
     }
   });
-  input.setIsoValue = (next) => {
+  const wrapper = el('span', { class: 'date-field' }, input, picker.button);
+  wrapper.setIsoValue = (next) => {
     lastIso = next || '';
     input.value = next ? dateTextFromIso(next) : '';
+    picker.native.value = lastIso;
   };
-  return input;
+  return wrapper;
 }
 
-/** Month field shown as mm/yyyy and stored as 'YYYY-MM'. */
+/** Month field shown as mm/yyyy and stored as 'YYYY-MM', with a calendar button. */
 export function monthInput({ value, onChange, id, placeholder }) {
   const iso = String(value || '');
   const initial = /^\d{4}-\d{2}$/.test(iso) ? `${iso.slice(5, 7)}/${iso.slice(0, 4)}` : '';
@@ -623,6 +673,21 @@ export function monthInput({ value, onChange, id, placeholder }) {
     placeholder: placeholder || t('common.monthPlaceholder'),
     value: initial ? formatDigits(initial) : '',
   });
+  const picker = calendarPickerButton({
+    type: 'month',
+    value: /^\d{4}-\d{2}$/.test(iso) ? iso : '',
+    label: t('common.pickMonth'),
+    onPick: (picked) => {
+      if (/^\d{4}-\d{2}$/.test(picked)) {
+        input.value = formatDigits(`${picked.slice(5, 7)}/${picked.slice(0, 4)}`);
+        input.classList.remove('input--error');
+        onChange(picked);
+      } else {
+        input.value = '';
+        onChange(null);
+      }
+    },
+  });
   input.addEventListener('input', () => {
     const clean = digitsOnly(input.value, 6);
     const formatted = clean.length <= 2 ? clean : `${clean.slice(0, 2)}/${clean.slice(2)}`;
@@ -631,9 +696,11 @@ export function monthInput({ value, onChange, id, placeholder }) {
     const year = Number(clean.slice(2, 6));
     const valid = clean.length === 6 && month >= 1 && month <= 12 && year >= 1900 && year <= 2200;
     input.classList.toggle('input--error', clean.length === 6 && !valid);
-    onChange(valid ? `${year}-${String(month).padStart(2, '0')}` : null);
+    const next = valid ? `${year}-${String(month).padStart(2, '0')}` : null;
+    picker.native.value = next || '';
+    onChange(next);
   });
-  return input;
+  return el('span', { class: 'date-field' }, input, picker.button);
 }
 
 export function pageHeader({ title, subtitle, actions }) {

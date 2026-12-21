@@ -3,6 +3,9 @@
 
 import { t } from '../i18n/ar.js';
 import { toast } from './toast.js';
+import { isEditDeletePassword, EDIT_DELETE_PASSWORD } from '../store.js';
+
+export { EDIT_DELETE_PASSWORD };
 
 const stack = [];
 // Closing a sheet pops the history entry we pushed; that popstate must not close the
@@ -187,7 +190,7 @@ export function openSheet(options) {
 }
 
 /** Confirmation sheet with an optional typed confirmation. Resolves true when confirmed. */
-export function confirmSheet({ title, message, confirmLabel, cancelLabel, tone, requireText, expected, expectedLabel, onConfirm }) {
+export function confirmSheet({ title, message, confirmLabel, cancelLabel, tone, requireText, expected, expectedLabel, requirePassword, onConfirm }) {
   return new Promise((resolve) => {
     const content = document.createElement('div');
     const text = document.createElement('p');
@@ -195,22 +198,24 @@ export function confirmSheet({ title, message, confirmLabel, cancelLabel, tone, 
     text.textContent = message || '';
     content.appendChild(text);
     let input = null;
-    if (requireText) {
+    if (requireText || requirePassword) {
       const field = document.createElement('label');
       field.className = 'field';
       const label = document.createElement('span');
       label.className = 'field__label';
-      label.textContent = expectedLabel || '';
+      label.textContent = requirePassword ? t('common.enterPasswordToConfirm') : (expectedLabel || '');
       input = document.createElement('input');
       input.className = 'input';
-      input.type = 'text';
+      // The edit/delete password is typed masked: stars while typing (3.3.11).
+      input.type = requirePassword ? 'password' : 'text';
+      if (requirePassword) input.inputMode = 'numeric';
       input.autocomplete = 'off';
       field.appendChild(label);
       field.appendChild(input);
       const error = document.createElement('span');
       error.className = 'field__error';
       error.hidden = true;
-      error.textContent = t('validation.confirmMismatch');
+      error.textContent = t(requirePassword ? 'validation.passwordMismatch' : 'validation.confirmMismatch');
       field.appendChild(error);
       content.appendChild(field);
     }
@@ -227,6 +232,13 @@ export function confirmSheet({ title, message, confirmLabel, cancelLabel, tone, 
           tone,
           closeOnClick: false,
           onClick: () => {
+            if (requirePassword && input && !isEditDeletePassword(input.value)) {
+              input.classList.add('input--error');
+              const error = input.parentElement && input.parentElement.querySelector('.field__error');
+              if (error) error.hidden = false;
+              input.focus();
+              return;
+            }
             if (requireText && input && input.value.trim() !== String(expected || '').trim()) {
               input.classList.add('input--error');
               const error = input.parentElement && input.parentElement.querySelector('.field__error');
@@ -255,6 +267,20 @@ export function confirmSheet({ title, message, confirmLabel, cancelLabel, tone, 
       });
     }
     sheet.node.setAttribute('data-tone', tone || 'default');
+  });
+}
+
+/**
+ * Gate for editing an existing record (3.3.11): resolves true only when the
+ * fixed edit/delete password was entered correctly; a wrong password shows
+ * an Arabic error inside the sheet and nothing is saved.
+ */
+export function requirePasswordSheet({ title, message, confirmLabel } = {}) {
+  return confirmSheet({
+    title: title || t('common.editPasswordTitle'),
+    message: message || t('common.editPasswordMessage'),
+    confirmLabel: confirmLabel || t('common.confirm'),
+    requirePassword: true,
   });
 }
 
