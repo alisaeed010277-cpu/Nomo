@@ -98,11 +98,11 @@ export const DIVISIONS = {
     altUnits: [],
     defaultTracksStock: true,
     lotRequiredOnPurchase: false,
-    // expiry is required on purchases by default, but that is a SETTING now
-    // (settings.private.medsExpiryRequired), not a hard rule of the division.
+    // Expiry is optional on purchases since 3.3.11: a line may carry a
+    // month/year for FEFO and alerts, or none at all.
     expiryRequiredOnPurchase: false,
     lotOptional: true,
-    expiryOptional: false,
+    expiryOptional: true,
     expiryAlerts: [30, 60, 90],
     fefo: true,
     priceChangeHint: false,
