@@ -521,6 +521,24 @@ export function nearestExpiry(expiryMap, itemId) {
   return keys.length ? keys[0] : null;
 }
 
+/**
+ * What the sale line should say about expiry for one item. Undated stock is
+ * real stock: an item whose on-hand is entirely undated must never read as
+ * «no stock» (the 3.3.11 live defect), and a mixed item names both parts.
+ * kind: 'dated' (nearest expiry on hand), 'undated' (stock, none dated),
+ * 'none' (nothing on hand).
+ */
+export function saleExpiryHint(expiryMap, itemId) {
+  const state = expiryMap && expiryMap.get ? expiryMap.get(itemId) : null;
+  if (!state) return { kind: 'none', nearest: null, undatedQty3: 0, totalQty3: 0 };
+  const nearest = nearestExpiry(expiryMap, itemId);
+  const undatedQty3 = Math.max(0, state.undated || 0);
+  const totalQty3 = expiryTotal(expiryMap, itemId);
+  if (nearest) return { kind: 'dated', nearest, undatedQty3, totalQty3 };
+  if (undatedQty3 > 0) return { kind: 'undated', nearest: null, undatedQty3, totalQty3 };
+  return { kind: 'none', nearest: null, undatedQty3: 0, totalQty3 };
+}
+
 /** Total on-hand quantity of one item across every bucket. */
 export function expiryTotal(expiryMap, itemId) {
   const rows = expiryRows(expiryMap, itemId);
