@@ -4,7 +4,7 @@ import { DIVISIONS, PURCHASE_TYPES, DIVISION_IDS, itemDisplayName } from '../../
 import { computeDocumentTotals, allocationsByDocument, documentRemaining, documentReturnCredit, movementHistoricalBalance } from '../../domain/ledger.js';
 import { exportExcel } from '../../docs/exports.js';
 import { reportFileName } from '../../docs/files.js';
-import { nearestExpiry, negativeStockAfter, saleReturnExcess } from '../../domain/stock.js';
+import { saleExpiryHint, replayStock, negativeStockAfter, saleReturnExcess } from '../../domain/stock.js';
 import { unitsForItem } from '../../domain/qty.js';
 import { creditDaysFor, dueDateFor } from '../../domain/credit.js';
 import { can } from '../../auth/permissions.js';
@@ -309,6 +309,11 @@ export async function openEditor(ctx, { type, existing, division }) {
   const targetDivision = division || (existing ? existing.division : (ctx.route.division === 'consolidated' ? DIVISION_IDS[0] : ctx.route.division));
   const dataset = await store.loadDataset();
   const derived = await store.derived();
+  // Editing a sale: its own consumption is already out of derived stock, so
+  // the expiry hint would understate what is on hand. Replay without it.
+  const hintStock = existing && existing.type === 'sale'
+    ? replayStock({ documents: dataset.documents.filter((row) => row.id !== existing.id), items: dataset.items })
+    : derived.stock;
   const isEdit = Boolean(existing);
   const docType = existing ? existing.type : type;
   const isReturn = docType === 'saleReturn' || docType === 'purchaseReturn';
@@ -525,16 +530,22 @@ export async function openEditor(ctx, { type, existing, division }) {
           }),
           hint: t('documents.expiryMonthHint'),
         });
-        if (docType === 'sale' && item) {
+        if (docType === 'sale' && item && item.tracksStock !== false) {
           // Sale expiry is FEFO by design: show the nearest batch, no editable
-          // field that would silently be ignored.
-          const nearest = nearestExpiry(derived.stock.expiry, item.id);
-          const expired = nearest && nearest < new Date().toISOString().slice(0, 10);
+          // field that would silently be ignored. Undated stock is real stock
+          // and must never read as «no stock» (3.3.11 live defect).
+          const hint = saleExpiryHint(hintStock.expiry, item.id);
+          const expired = hint.nearest && hint.nearest < new Date().toISOString().slice(0, 10);
+          const text = hint.kind === 'dated'
+            ? t(expired ? 'documents.expiredOnHand' : 'documents.nearestExpiry', { expiry: monthText(hint.nearest) })
+              + (hint.undatedQty3 > 0 ? ` · ${t('documents.alsoUndatedStock')}` : '')
+            : hint.kind === 'undated'
+              ? t('documents.undatedStockOnHand')
+              : t('documents.noExpiryOnHand');
           lineCard.appendChild(el('div', { class: 'line-card__grid' },
-            el('p', { class: expired ? 'inline-error' : 'muted line-card__hint' },
-              nearest
-                ? t(expired ? 'documents.expiredOnHand' : 'documents.nearestExpiry', { expiry: monthText(nearest) })
-                : t('documents.noExpiryOnHand'))));
+            el('p', { class: expired ? 'inline-error' : 'muted line-card__hint' }, text)));
+        } else if (docType === 'sale' && item) {
+          // Non-tracked item: no stock hint at all, it would only mislead.
         } else {
           lineCard.appendChild(el('div', { class: 'line-card__grid' }, expiryField));
         }
