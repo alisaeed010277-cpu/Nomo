@@ -234,7 +234,11 @@ async function handleImportFile(ctx, file) {
             closeTopSheet();
             ctx.rerender();
           } catch (error) {
-            const message = error && error.message === 'backup.emptyWriteBlocked' ? t('backup.emptyWriteBlocked') : String(error && error.message ? error.message : error);
+            // Never show the browser's raw English (e.g. an IndexedDB closing
+            // connection): the import is atomic, so say plainly that nothing
+            // changed and what to do next.
+            const message = error && error.message === 'backup.emptyWriteBlocked'
+              ? t('backup.emptyWriteBlocked') : t('backup.importFailed');
             body.insertBefore(el('p', { class: 'inline-error' }, message), body.firstChild);
           }
         },
@@ -252,6 +256,13 @@ async function restoreSnapshot(ctx, backupDb, snapshot) {
     tone: 'danger',
   });
   if (!confirmed) return;
+  const { getSnapshot } = await import('../../backup.js');
+  const stored = backupDb ? await getSnapshot(backupDb, snapshot.id).catch(() => null) : null;
+  if (!stored || !stored.data) {
+    toast(t('backup.importFailed'), { tone: 'danger' });
+    return;
+  }
+  snapshot = stored;
   const full = await importBackup({
     dbAccess: store.db,
     store,
@@ -260,7 +271,7 @@ async function restoreSnapshot(ctx, backupDb, snapshot) {
     userId: ctx.session.userId,
     deviceId: store.deviceId,
     mergeOnly: Boolean(ctx.session && ctx.session.workspaceId),
-  }).catch((error) => ({ ok: false, errors: [String(error.message)] }));
+  }).catch(() => ({ ok: false, errors: ['backup.importFailed'] }));
   if (full.ok) {
     toast(t('backup.restored'), { tone: 'success' });
     ctx.rerender();
