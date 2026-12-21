@@ -20,8 +20,16 @@ export function backupFileName(dateString, kind) {
 /** Stable stringify (sorted keys) so the checksum does not depend on key order. */
 export function stableStringify(value) {
   if (value === null || typeof value !== 'object') return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`;
-  const keys = Object.keys(value).sort();
+  if (Array.isArray(value)) {
+    return `[${value.map((entry) => stableStringify(entry) ?? 'null').join(',')}]`;
+  }
+  // Mirror JSON exactly: keys holding undefined/function/symbol are dropped
+  // from the written file, so they must not enter the checksum either —
+  // otherwise a backup exported after editing a record (whose draft carries
+  // undefined fields) could never be restored (checksum mismatch).
+  const keys = Object.keys(value)
+    .filter((key) => value[key] !== undefined && typeof value[key] !== 'function' && typeof value[key] !== 'symbol')
+    .sort();
   return `{${keys.map((key) => `${JSON.stringify(key)}:${stableStringify(value[key])}`).join(',')}}`;
 }
 

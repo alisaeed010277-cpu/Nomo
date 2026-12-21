@@ -11,6 +11,18 @@ import { makeAuditRow } from './audit.js';
 import { unitsForItem } from './domain/qty.js';
 import { CHEQUE_STATUSES, PAYMENT_METHODS } from './domain/cheques.js';
 
+// Fixed password guarding every delete and every edit of an existing record
+// (3.3.11, owner's decision). Typed masked (stars) in the UI; Arabic-Indic
+// digits are accepted as the same digits.
+export const EDIT_DELETE_PASSWORD = '55';
+
+export function isEditDeletePassword(value) {
+  const normalized = String(value == null ? '' : value).trim()
+    .replace(/[\u0660-\u0669]/g, (digit) => String(digit.charCodeAt(0) - 0x0660))
+    .replace(/[\u06f0-\u06f9]/g, (digit) => String(digit.charCodeAt(0) - 0x06f0));
+  return normalized === EDIT_DELETE_PASSWORD;
+}
+
 export class StoreError extends Error {
   constructor(code, details) {
     super(code);
@@ -79,9 +91,10 @@ export const DEFAULT_SETTINGS = {
     chequeBalanceAt: 'receipt',
     // M4: userId -> display name, so documents and the audit trail show a person, not an id
     userNames: {},
-    // Medicines: an expiry month/year is required on purchases (and purchase returns)
-    // unless the owner turns this off.
-    medsExpiryRequired: true,
+    // Medicines expiry is optional on purchases (3.3.11): a line may carry a
+    // month/year for FEFO and alerts, or none at all. The old required flag is
+    // kept only so old settings rows and sync rules stay valid; nothing reads it.
+    medsExpiryRequired: false,
     // showInvoiceBalances lives on the public row only: it is a property of the printed sheet,
     // and the print reads settings.public. A private copy used to exist and controlled nothing.
     categories: {
@@ -228,15 +241,9 @@ export function validateDocument(input, context = {}) {
     if (!Number.isInteger(line.unitPrice) || line.unitPrice < 0) push(errors, 'validation.priceRequired', 'lines', index);
     const unitNames = unitsForItem(item).map((unit) => unit.name);
     if (line.unit && !unitNames.includes(line.unit)) push(errors, 'validation.unitUnknown', 'lines', index);
-    // M3: medicines carry an expiry month/year and no lot. Purchases (and purchase
-    // returns) need it while the setting is on; editing an old line without one only
-    // warns, so nothing already recorded becomes unsaveable.
-    if (divisionConfig && divisionConfig.id === 'meds' && (input.type === 'purchase' || input.type === 'purchaseReturn')) {
-      if (options.medsExpiryRequired !== false && !line.expiry) {
-        if (options.allowMissingLot) push(warnings, 'validation.expiryMissingLegacy', 'lines', index);
-        else push(errors, 'validation.expiryRequired', 'lines', index);
-      }
-    }
+    // Medicines expiry is optional (3.3.11): a purchase or purchase-return line
+    // may carry an expiry month/year or none; batches without one are tracked
+    // as «بدون تاريخ صلاحية» in stock, sales, returns and reports.
   });
   if (input.paidNow && !input.paidAccountId) push(errors, 'validation.paidAccountRequired', 'paidAccountId');
   if (input.paidNow && input.paidMethod && !['cash', 'transfer', 'postal'].includes(input.paidMethod)) {
@@ -496,8 +503,18 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     return false;
   }
 
+  // Item names are stored with single spaces: a double space typed by mistake
+  // used to make the saved name differ invisibly from what the list shows.
+  function cleanRecordName(storeName, data) {
+    if (storeName === 'items' && data && typeof data.name === 'string') {
+      return { ...data, name: data.name.replace(/\s+/g, ' ').trim() };
+    }
+    return data;
+  }
+
   async function create(storeName, data) {
     await assertWritable();
+    data = cleanRecordName(storeName, data);
     const validator = STORE_VALIDATORS[storeName];
     if (validator) validator(data);
     const record = stampCreate(data);
@@ -523,6 +540,7 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
 
   async function update(storeName, id, patch, options = {}) {
     await assertWritable();
+    patch = cleanRecordName(storeName, patch);
     const existing = await get(storeName, id);
     if (!existing) throw new StoreError('validation.recordNotFound');
     const merged = stampUpdate(existing, patch);
@@ -558,11 +576,10 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     await assertWritable();
     const existing = await get(storeName, id);
     if (!existing) throw new StoreError('validation.recordNotFound');
-    if (options.confirmText !== undefined && String(options.confirmText).trim() !== String(options.expected || existing.name || existing.number || '').trim()) {
-      throw new StoreError('validation.confirmMismatch');
-    }
     // A party or item with movements cannot be deleted: its documents would be
-    // left pointing at «غير معروف» while still moving balances and stock.
+    // left pointing at «غير معروف» while still moving balances and stock. This
+    // is checked before the typed confirmation so the refusal is never a
+    // surprise after typing.
     if (storeName === 'parties' || storeName === 'items') {
       const documents = await list('documents');
       const payments = storeName === 'parties' ? await list('payments') : [];
@@ -571,6 +588,11 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
           || payments.some((payment) => payment.partyId === id)
         : documents.some((document) => (document.lines || []).some((line) => line.itemId === id));
       if (used) throw new StoreError('validation.deleteHasMovements');
+    }
+    // Deleting is confirmed by the fixed edit/delete password (3.3.11):
+    // typing the full name failed on hamza/taa/double-space details.
+    if (options.confirmText !== undefined && !isEditDeletePassword(options.confirmText)) {
+      throw new StoreError('validation.passwordMismatch');
     }
     const tombstone = stampUpdate(existing, { deletedAt: now() });
     const removeStores = storeName === 'documents'
@@ -614,7 +636,7 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
       items: await list('items'),
       parties: await list('parties'),
       documents: await list('documents'),
-      options: { medsExpiryRequired: current.private.medsExpiryRequired !== false, ...(input.__options || {}) },
+      options: { ...(input.__options || {}) },
     };
     const payload = { ...input };
     delete payload.__options;
@@ -666,7 +688,6 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
       original: existing,
       options: {
         allowMissingLot: true,
-        medsExpiryRequired: current.private.medsExpiryRequired !== false,
         ...(options.validation || {}),
       },
     });
@@ -694,11 +715,11 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     return { record, warnings: validation.warnings };
   }
 
-  async function deleteDocument(id, confirmNumber, options = {}) {
+  async function deleteDocument(id, confirmPassword, options = {}) {
     await assertWritable();
     const existing = await get('documents', id);
     if (!existing) throw new StoreError('validation.recordNotFound');
-    if (String(confirmNumber || '').trim() !== existing.number) throw new StoreError('validation.confirmMismatch');
+    if (!isEditDeletePassword(confirmPassword)) throw new StoreError('validation.passwordMismatch');
     const tombstone = stampUpdate(existing, { deletedAt: now() });
     await db.tx(['documents', 'outbox', 'auditLog', 'items'], 'readwrite', async (tx) => {
       await assertTimelineInsideTx(tx, null, existing, options.allowNegativeStockTimeline === true);
@@ -779,12 +800,10 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
    * the live rows, so the money effect goes with it: the party balance, the treasury, and
    * the remaining amount of any invoice the voucher had settled.
    */
-  async function tombstoneByAmount(storeName, id, confirmAmount, summaryOf) {
+  async function tombstoneByPassword(storeName, id, confirmPassword, summaryOf) {
     const existing = await db.get(storeName, id);
     if (!existing) throw new StoreError('validation.recordNotFound');
-    const typed = Number(String(confirmAmount == null ? '' : confirmAmount).replace(/[^0-9.]/g, ''));
-    const expected = Math.trunc(existing.amount || 0) / 100;
-    if (!Number.isFinite(typed) || Math.abs(typed - expected) > 0.004) throw new StoreError('validation.confirmMismatch');
+    if (!isEditDeletePassword(confirmPassword)) throw new StoreError('validation.passwordMismatch');
     // A party or item with movements cannot be deleted: its documents would be
     // left pointing at «غير معروف» while still moving balances and stock.
     if (storeName === 'parties' || storeName === 'items') {
@@ -814,14 +833,14 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     return tombstone;
   }
 
-  async function deletePayment(id, confirmAmount) {
+  async function deletePayment(id, confirmPassword) {
     await assertWritable();
-    return tombstoneByAmount('payments', id, confirmAmount, (row) => `payment ${row.direction || ''} ${row.amount}`.trim());
+    return tombstoneByPassword('payments', id, confirmPassword, (row) => `payment ${row.direction || ''} ${row.amount}`.trim());
   }
 
-  async function deleteExpense(id, confirmAmount) {
+  async function deleteExpense(id, confirmPassword) {
     await assertWritable();
-    return tombstoneByAmount('expenses', id, confirmAmount, (row) => `expense ${row.category || ''} ${row.amount}`.trim());
+    return tombstoneByPassword('expenses', id, confirmPassword, (row) => `expense ${row.category || ''} ${row.amount}`.trim());
   }
 
   async function getMeta(key, fallback = null) {
