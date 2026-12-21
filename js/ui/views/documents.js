@@ -1,7 +1,7 @@
 // Sales, purchases, returns, compensations: list, editor sheet, detail, print.
 
 import { DIVISIONS, PURCHASE_TYPES, DIVISION_IDS, itemDisplayName } from '../../config/divisions.js';
-import { computeDocumentTotals, allocationsByDocument, documentRemaining, movementHistoricalBalance } from '../../domain/ledger.js';
+import { computeDocumentTotals, allocationsByDocument, documentRemaining, documentReturnCredit, movementHistoricalBalance } from '../../domain/ledger.js';
 import { exportExcel } from '../../docs/exports.js';
 import { reportFileName } from '../../docs/files.js';
 import { nearestExpiry, negativeStockAfter, saleReturnExcess } from '../../domain/stock.js';
@@ -914,6 +914,21 @@ export async function renderDetail(ctx) {
   infoCells.push(
     infoCell(t('documents.remaining'), money(single.remaining)),
     infoCell(t('common.total'), money(totals.total)));
+  // Return credit beside the invoice, display only: linked returns net against
+  // this invoice on paper; unallocated ones already reduce the party balance,
+  // so naming them stops «المتبقي» reading higher than what is actually owed.
+  const returnCredit = documentReturnCredit(document, dataset.documents, dataset.payments,
+    { chequeBalanceAt: settings.private.chequeBalanceAt });
+  if (returnCredit.linked) {
+    infoCells.push(
+      infoCell(t('documents.linkedReturns'), money(returnCredit.linked)),
+      infoCell(t('documents.netAfterLinkedReturns'), money(single.remaining - returnCredit.linked)));
+  }
+  if (returnCredit.unallocated) {
+    infoCells.push(infoCell(
+      t(document.type === 'purchase' ? 'documents.unallocatedReturnsSupplier' : 'documents.unallocatedReturnsCustomer'),
+      money(returnCredit.unallocated)));
+  }
   const info = el('div', { class: 'info-grid' }, ...infoCells);
   container.appendChild(card({ title: t('common.details'), children: info }));
 
@@ -1020,6 +1035,8 @@ export async function previewDocument(ctx, document, party) {
     settings,
     balance,
     allocated: documentRemaining(document, dataset.payments, { chequeBalanceAt: settings.private.chequeBalanceAt }).allocated,
+    returnCredit: documentReturnCredit(document, dataset.documents, dataset.payments,
+      { chequeBalanceAt: settings.private.chequeBalanceAt }),
     creatorName: (settings.private.userNames || {})[document.createdBy] || '',
   });
   return openDocumentPreview({
