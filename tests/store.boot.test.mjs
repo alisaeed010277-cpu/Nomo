@@ -124,7 +124,7 @@ test('immutable document fields cannot be changed by an edit', async () => {
   assert.equal(updated.record.notes, 'ملاحظة');
 });
 
-test('meds purchases require lot and expiry, but legacy edits are only warned', async () => {
+test('meds expiry is optional on purchase since 3.3.11, with or without a date', async () => {
   const { store } = await bootStore('lots');
   const supplier = await store.create('parties', { division: 'meds', name: 'شركة الشفاء', isCustomer: false, isSupplier: true });
   const item = await store.create('items', { division: 'meds', name: 'أموكسيسيلين', baseUnit: 'عبوة', altUnits: [], defaultSalePrice: 6000, defaultCost: 4500, tracksStock: true, attrs: {} });
@@ -133,12 +133,13 @@ test('meds purchases require lot and expiry, but legacy edits are only warned', 
     lines: [{ itemId: item.id, qty3: 1000, unit: 'عبوة', unitPrice: 4500, discountType: 'amount', discountValue: 0 }],
     invoiceDiscount: { type: 'amount', value: 0 }, paidNow: 0, paidAccountId: null, notes: '',
   };
-  await assert.rejects(() => store.createDocument(base), (error) => error.code === 'validation.documentInvalid');
-  const validation = validateDocument(base, { items: [item], parties: [supplier], options: { allowMissingLot: true } });
+  const validation = validateDocument(base, { items: [item], parties: [supplier] });
   assert.equal(validation.ok, true);
-  assert.equal(validation.warnings.length, 1);
+  assert.equal(validation.warnings.length, 0);
+  const noExpiry = await store.createDocument(base);
+  assert.equal(noExpiry.record.number, 'MD-P-A-0001');
   const ok = await store.createDocument({ ...base, lines: [{ ...base.lines[0], lotNo: 'L1', expiry: '2027-01-01' }] });
-  assert.equal(ok.record.number, 'MD-P-A-0001');
+  assert.equal(ok.record.number, 'MD-P-A-0002');
 });
 
 test('derived data rebuilds stock and balances from documents', async () => {

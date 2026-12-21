@@ -112,7 +112,7 @@ test('store refuses a timeline-breaking purchase edit/delete without explicit ov
     (error) => error.code === 'validation.negativeStockTimeline',
   );
   await assert.rejects(
-    () => store.deleteDocument(buy.record.id, buy.record.number),
+    () => store.deleteDocument(buy.record.id, '55'),
     (error) => error.code === 'validation.negativeStockTimeline',
   );
   // The documented correction path: explicit override lands and queues its flag.

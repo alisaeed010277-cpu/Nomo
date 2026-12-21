@@ -301,7 +301,7 @@ test('conflict restore: a tombstoned current sale holds no stock for the restore
   await document('purchase', supplier.id, 10000);
   const sale = await document('sale', customer.id, 4000);
   await document('sale', customer.id, 5000);
-  await store.deleteDocument(sale.record.id, sale.record.number); // winner is the delete; 5 on hand
+  await store.deleteDocument(sale.record.id, '55'); // winner is the delete; 5 on hand
   const losing = { ...sale.record, lines: [{ itemId: item.id, qty3: 6000, unit: 'شيكارة', unitPrice: 1050, index: 0 }] };
   await assert.rejects(
     () => store.restoreConflictVersion('documents', sale.record.id, losing),
