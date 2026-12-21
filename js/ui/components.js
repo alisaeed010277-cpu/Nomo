@@ -567,14 +567,22 @@ function calendarPickerButton({ type, value, label, disabled, onPick }) {
     tabindex: '-1',
     'aria-hidden': 'true',
   });
+  // Some browsers fire only 'input' for a picker selection, others 'change';
+  // listen to both so the picked value always lands in the visible field.
   native.addEventListener('change', () => onPick(native.value || ''));
+  native.addEventListener('input', () => { if (native.value) onPick(native.value); });
   const button = el('button', {
     type: 'button',
     class: 'date-field__picker',
     'aria-label': label,
     title: label,
     disabled,
-    onClick: () => {
+    onClick: (event) => {
+      // A tap on the invisible native input already opens the picker by
+      // itself; calling showPicker() on top of it can fight that open.
+      // Only open programmatically when the button itself was activated
+      // (keyboard), not when the click came through the native overlay.
+      if (event.target === native) return;
       if (typeof native.showPicker === 'function') {
         try { native.showPicker(); } catch { /* the tap itself opens it */ }
       }
