@@ -3,7 +3,7 @@
 // open invoices. A cheque carries its number, bank and due date and stays pending until
 // it is cleared from the cheques screen.
 
-import { computeAging, autoAllocate } from '../../domain/ledger.js';
+import { computeAging, autoAllocate, movementHistoricalBalance } from '../../domain/ledger.js';
 import { PAYMENT_METHODS, METHOD_ACCOUNT_KINDS } from '../../domain/cheques.js';
 import { t } from '../../i18n/ar.js';
 import { money, date as fmtDate, today, digits } from '../format.js';
@@ -111,19 +111,24 @@ export async function deletePaymentRow(ctx, payment, party) {
 
 async function previewReceipt(ctx, payment, party) {
   const dataset = await ctx.store.loadDataset();
-  const derived = await ctx.store.derived();
   const settings = await ctx.store.settings();
   const side = payment.role === 'supplier' ? 'supplier' : 'customer';
-  const entry = derived.partyBalances.get(payment.partyId);
-  const after = entry ? entry[side] : 0;
-  const signed = payment.direction === 'in' ? Math.trunc(payment.amount || 0) : -Math.trunc(payment.amount || 0);
+  // Historical, like the invoice lines: later movements never change an old receipt.
+  const historical = movementHistoricalBalance({
+    partyId: payment.partyId,
+    role: side,
+    refId: payment.id,
+    documents: dataset.documents,
+    payments: dataset.payments,
+    openingBalances: dataset.openingBalances,
+  }, { chequeBalanceAt: settings.private.chequeBalanceAt }) || { previous: 0, current: 0 };
   const account = dataset.accounts.find((row) => row.id === (payment.accountId || (payment.cheque && payment.cheque.clearedAccountId)));
   const plan = buildReceiptPlan({
     payment,
     party,
     settings,
-    balanceBefore: after - (side === 'customer' ? -signed : signed),
-    balanceAfter: after,
+    balanceBefore: historical.previous,
+    balanceAfter: historical.current,
     accountName: account ? account.name : '',
   });
   return openDocumentPreview({

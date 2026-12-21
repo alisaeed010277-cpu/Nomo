@@ -441,11 +441,6 @@ export async function openTodaySummary({ store, division, dataset, settings }) {
   });
   const rows = report.rows.map((row) => ({ label: t(row.label), amount: row.amount }));
   const scoped = (row) => !division || division === 'consolidated' || row.division === division || row.division === 'shared';
-  const figures = todayFigures({
-    documents: (data.documents || []).filter((row) => scoped(row) && row.date === today()),
-    payments: (data.payments || []).filter((row) => scoped(row) && row.date === today()),
-    asOf: today(),
-  });
   const alerts = [];
   const chequeState = chequeAlerts((data.payments || []).filter(scoped), today());
   if (chequeState.received.overdue.length) {
