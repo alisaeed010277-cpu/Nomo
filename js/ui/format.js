@@ -43,9 +43,14 @@ export function date(iso) {
 export function dateTime(iso) {
   const text = String(iso || '');
   if (!text) return '';
-  const day = date(text.slice(0, 10));
-  const time = text.length > 11 ? digits(text.slice(11, 16)) : '';
-  return time ? `${day} ${time}` : day;
+  // Timestamps are stored in UTC; the audit log must read in device-local time,
+  // so parse the instant and format its local day and clock, never slice UTC.
+  const instant = new Date(text);
+  if (Number.isNaN(instant.getTime())) return date(text.slice(0, 10));
+  const pad = (value) => String(value).padStart(2, '0');
+  const localDay = `${instant.getFullYear()}-${pad(instant.getMonth() + 1)}-${pad(instant.getDate())}`;
+  if (!/[T ]\d{2}:\d{2}/.test(text)) return date(localDay);
+  return `${date(localDay)} ${digits(`${pad(instant.getHours())}:${pad(instant.getMinutes())}`)}`;
 }
 
 export function monthLabel(monthKey) {
