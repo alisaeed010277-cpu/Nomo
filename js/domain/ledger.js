@@ -728,7 +728,14 @@ export function buildStatement({ partyId, role, documents, payments, openingBala
     const counts = chequeCountsForParty(payment, mode);
     const amount = Math.trunc(payment.amount || 0);
     const discount = Math.trunc(payment.discount || 0);
-    const isCredit = role === 'customer' ? payment.direction === 'in' : payment.direction === 'out';
+    // Money in is a credit row and money out a debit row on either side's
+    // statement — the same rule the party screen uses. (The old role-flipped
+    // side made a supplier payment raise what we owe him in this builder.)
+    // The settlement discount rides on the side that reduces the balance:
+    // a customer collection (in) or a supplier payment (out).
+    const isCredit = payment.direction === 'in';
+    const reduces = role === 'customer' ? isCredit : !isCredit;
+    const moved = reduces ? amount + discount : amount;
     const cheque = isChequePayment(payment) ? payment.cheque : null;
     const label = cheque
       ? (counts ? (payment.direction === 'in' ? 'chequeReceived' : 'chequeIssued') : `cheque.${cheque.status}`)
@@ -739,9 +746,9 @@ export function buildStatement({ partyId, role, documents, payments, openingBala
       continue;
     }
     if (isCredit) {
-      push({ date: payment.date, kind: 'payment', refId: payment.id, label, debit: 0, credit: amount + discount, chequeNumber: cheque ? cheque.number : '', chequeStatus: cheque ? cheque.status : '' }, payment);
+      push({ date: payment.date, kind: 'payment', refId: payment.id, label, debit: 0, credit: moved, chequeNumber: cheque ? cheque.number : '', chequeStatus: cheque ? cheque.status : '' }, payment);
     } else {
-      push({ date: payment.date, kind: 'payment', refId: payment.id, label, debit: amount, credit: 0, chequeNumber: cheque ? cheque.number : '', chequeStatus: cheque ? cheque.status : '' }, payment);
+      push({ date: payment.date, kind: 'payment', refId: payment.id, label, debit: moved, credit: 0, chequeNumber: cheque ? cheque.number : '', chequeStatus: cheque ? cheque.status : '' }, payment);
     }
   }
   rows.sort(compareChronological);
@@ -752,6 +759,22 @@ export function buildStatement({ partyId, role, documents, payments, openingBala
     balance += role === 'supplier' ? row.credit - row.debit : row.debit - row.credit;
     return { ...row, balanceAfter: balance };
   });
+}
+
+/**
+ * The party balance immediately before and after one movement (a document with its
+ * paidNow rows, or one payment voucher), read off the chronological statement.
+ * «الرصيد السابق» on a printed invoice is historical: movements that happen after
+ * the document never change it, unlike recomputing today's balance without it.
+ */
+export function movementHistoricalBalance({ partyId, role, refId, documents, payments, openingBalances }, options = {}) {
+  const rows = buildStatement({ partyId, role, documents, payments, openingBalances }, options);
+  const own = rows.filter((row) => row.refId === refId);
+  if (!own.length) return null;
+  const firstAt = rows.indexOf(own[0]);
+  const previous = firstAt > 0 ? rows[firstAt - 1].balanceAfter : 0;
+  const current = own[own.length - 1].balanceAfter;
+  return { previous, current, side: role };
 }
 
 /** Total balance of every account on one division plus shared ones, for one division's treasury. */

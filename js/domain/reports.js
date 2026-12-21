@@ -8,6 +8,7 @@ import { divRoundHalfUp } from './money.js';
 import { costPerBaseUnit, expiryReport as buildExpiryReport } from './stock.js';
 import { todayFigures } from './treasury.js';
 import { chequeAlerts, isChequePayment, chequeCountsForParty, normaliseChequeMode } from './cheques.js';
+import { auditActionLabel, auditEntityLabel, auditSummaryLabel } from '../audit.js';
 
 function money(value) {
   return Math.trunc(value || 0);
@@ -113,19 +114,37 @@ function divRoundUpBp(part, whole) {
 }
 
 export function partyProfitabilityReport({ parties, documents, docCosts, range, division, role }) {
-  const columns = [
-    { key: 'name', labelKey: 'reports.columns.party', type: 'text' },
-    { key: 'documents', labelKey: 'reports.columns.documents', type: 'number', total: true },
-    { key: 'revenue', labelKey: 'reports.columns.revenue', type: 'money', total: true },
-    { key: 'cost', labelKey: 'reports.columns.cost', type: 'money', total: true },
-    { key: 'profit', labelKey: 'reports.columns.profit', type: 'money', total: true },
-    { key: 'margin', labelKey: 'reports.columns.marginPercent', type: 'percent' },
-  ];
-  const wanted = role === 'supplier' ? ['purchase', 'purchaseReturn', 'purchaseCredit'] : ['sale', 'saleReturn', 'compensation'];
+  const supplier = role === 'supplier';
+  // «حركة الموردين» is purchases movement, not profitability: a purchase's cost is its
+  // own total, so revenue/cost/profit columns only ever read revenue = cost, profit 0.
+  // The supplier columns name what they are: purchases, returns/credits, and the net.
+  const columns = supplier
+    ? [
+      { key: 'name', labelKey: 'reports.columns.supplier', type: 'text' },
+      { key: 'documents', labelKey: 'reports.columns.documents', type: 'number', total: true },
+      { key: 'purchases', labelKey: 'reports.columns.summaryPurchases', type: 'money', total: true },
+      { key: 'returns', labelKey: 'reports.columns.summaryPurchaseReturns', type: 'money', total: true },
+      { key: 'net', labelKey: 'reports.columns.summaryNet', type: 'money', total: true },
+    ]
+    : [
+      { key: 'name', labelKey: 'reports.columns.party', type: 'text' },
+      { key: 'documents', labelKey: 'reports.columns.documents', type: 'number', total: true },
+      { key: 'revenue', labelKey: 'reports.columns.revenue', type: 'money', total: true },
+      { key: 'cost', labelKey: 'reports.columns.cost', type: 'money', total: true },
+      { key: 'profit', labelKey: 'reports.columns.profit', type: 'money', total: true },
+      { key: 'margin', labelKey: 'reports.columns.marginPercent', type: 'percent' },
+    ];
+  const wanted = supplier ? ['purchase', 'purchaseReturn', 'purchaseCredit'] : ['sale', 'saleReturn', 'compensation'];
   const byParty = new Map();
   for (const party of parties || []) {
+    // Only the side the report is about: a supplier-only party has no place (as a
+    // zero row) in customer profitability, and vice versa.
+    if (supplier ? !party.isSupplier : !party.isCustomer) continue;
     if (division && division !== 'consolidated' && party.division !== division) continue;
-    byParty.set(party.id, { partyId: party.id, name: party.name, division: party.division, documents: 0, revenue: 0, cost: 0, profit: 0, margin: 0 });
+    byParty.set(party.id, {
+      partyId: party.id, name: party.name, division: party.division,
+      documents: 0, revenue: 0, cost: 0, profit: 0, margin: 0, purchases: 0, returns: 0, net: 0,
+    });
   }
   for (const document of documents || []) {
     if (!wanted.includes(document.type)) continue;
@@ -137,14 +156,21 @@ export function partyProfitabilityReport({ parties, documents, docCosts, range, 
     const costs = docCosts && docCosts.get(document.id) ? docCosts.get(document.id) : null;
     const sign = document.type === 'sale' || document.type === 'purchase' ? 1 : -1;
     row.documents += 1;
-    row.revenue += totals.total * sign;
-    row.cost += (costs ? costs.totalCost : 0) * sign;
+    if (supplier) {
+      if (document.type === 'purchase') row.purchases += totals.total;
+      else row.returns += totals.total;
+    } else {
+      row.revenue += totals.total * sign;
+      row.cost += (costs ? costs.totalCost : 0) * sign;
+    }
   }
-  const rows = [...byParty.values()].map((row) => {
-    const profit = row.revenue - row.cost;
-    return { ...row, profit, margin: row.revenue ? divRoundUpBp(profit, row.revenue) : 0 };
-  });
-  rows.sort((a, b) => b.profit - a.profit);
+  const rows = [...byParty.values()]
+    .filter((row) => row.documents > 0)
+    .map((row) => {
+      const profit = row.revenue - row.cost;
+      return { ...row, profit, net: row.purchases - row.returns, margin: row.revenue ? divRoundUpBp(profit, row.revenue) : 0 };
+    });
+  rows.sort((a, b) => (supplier ? b.net - a.net : b.profit - a.profit));
   const totals = emptyTotals(columns);
   rows.forEach((row) => sumInto(totals, row));
   return { id: `party-profitability-${role}`, columns, rows, totals };
@@ -614,7 +640,9 @@ function pick(profit, field, sign = 1) {
 export function todaySummaryReport({ documents, payments, accounts, accountBalances, asOf, division }) {
   const scope = (row) => !division || division === 'consolidated' || row.division === division || row.division === 'shared';
   const docs = (documents || []).filter((document) => scope(document) && document.date === asOf);
-  const pays = (payments || []).filter((payment) => scope(payment) && payment.date === asOf);
+  // Payments are NOT date-filtered here: todayFigures checks each kind's own date,
+  // and a cheque received last week but cleared today is today's collection.
+  const pays = (payments || []).filter((payment) => scope(payment));
   const figures = todayFigures({ documents: docs, payments: pays, asOf });
   let sales = 0;
   let purchases = 0;
@@ -636,6 +664,8 @@ export function todaySummaryReport({ documents, payments, accounts, accountBalan
     { key: 'paid', label: 'reports.lines.paidToday', amount: figures.paid },
     { key: 'chequesReceived', label: 'reports.lines.chequesReceivedToday', amount: figures.chequesReceivedToday },
     { key: 'chequesIssued', label: 'reports.lines.chequesIssuedToday', amount: figures.chequesIssuedToday },
+    { key: 'chequesClearedIn', label: 'reports.lines.chequesClearedInToday', amount: figures.chequesClearedIn },
+    { key: 'chequesClearedOut', label: 'reports.lines.chequesClearedOutToday', amount: figures.chequesClearedOut },
   ];
   if (!division || division === 'consolidated') {
     let treasury = 0;
@@ -680,10 +710,10 @@ export function auditReport({ auditLog, range, division, userNames }) {
     rows.push({
       at: entry.at,
       user: name || entry.userId,
-      action: entry.action,
-      entity: entry.entity,
+      action: auditActionLabel(entry.action),
+      entity: auditEntityLabel(entry.entity),
       entityId: entry.entityId,
-      summary: entry.summary,
+      summary: auditSummaryLabel(entry.summary),
       division: entry.division,
     });
   }

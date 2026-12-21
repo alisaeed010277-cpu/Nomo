@@ -6,7 +6,9 @@
 //                    on sales) + cheques cleared today.
 //   'سداد اليوم'   = supplier payments dated today by cash/bank/postal (including
 //                    'مدفوع الآن' on purchases) + cheques cleared today (issued).
-//   'شيكات مستلمة اليوم (لم تُحصّل)' and 'شيكات مصروفة اليوم (لم تُصرف)' are secondary.
+//   'شيكات مستلمة/مصروفة اليوم' count cheques handed over today whatever their
+//   status now is (a cheque received and cleared the same day was still received
+//   today); only a cancelled cheque never happened. Cleared-today is separate.
 // Cheques never count as cash on the day they are handed over; they count at clearing.
 
 import { isChequePayment, isImmediateMethod } from './cheques.js';
@@ -41,7 +43,7 @@ export function todayFigures({ documents, payments, asOf }) {
     const amount = Math.trunc(payment.amount || 0);
     if (isChequePayment(payment)) {
       const cheque = payment.cheque;
-      if (payment.date === asOf && cheque.status === 'pending') {
+      if (payment.date === asOf && cheque.status !== 'cancelled') {
         if (payment.direction === 'in') chequesReceivedToday += amount;
         else chequesIssuedToday += amount;
       }
