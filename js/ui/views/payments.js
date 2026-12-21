@@ -11,7 +11,7 @@ import {
   el, frag, clear, pageHeader, button, field, textInput, numberInput, textArea,
   searchSelect, emptyState, dataTable, segmented, sectionTitle, chip, afterSave, dateInput,
 } from '../components.js';
-import { openSheet, closeTopSheet, confirmSheet } from '../sheet.js';
+import { openSheet, closeTopSheet, confirmSheet, EDIT_DELETE_PASSWORD } from '../sheet.js';
 import { buildReceiptPlan } from '../../docs/documents.js';
 import { openDocumentPreview } from '../../docs/preview.js';
 import { documentFileName } from '../../docs/files.js';
@@ -98,13 +98,11 @@ export async function deletePaymentRow(ctx, payment, party) {
     title: t('payments.deleteTitle'),
     message: t('payments.deleteMessage', { party: party ? party.name : t('common.unknown'), amount: amountText }),
     confirmLabel: t('common.delete'),
-    requireText: true,
-    expected: amountText,
-    expectedLabel: t('payments.typeAmountToConfirm'),
+    requirePassword: true,
     tone: 'danger',
   });
   if (!confirmed) return;
-  await ctx.store.deletePayment(payment.id, amountText);
+  await ctx.store.deletePayment(payment.id, EDIT_DELETE_PASSWORD);
   toast(t('payments.deleted'), { tone: 'success' });
   ctx.rerender();
 }

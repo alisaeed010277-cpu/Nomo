@@ -389,17 +389,6 @@ export async function render(ctx) {
       }),
       hint: t('settings.chequeModeHint'),
     }));
-    m3Node.appendChild(el('label', { class: 'checkbox' },
-      el('input', {
-        type: 'checkbox',
-        checked: settings.private.medsExpiryRequired !== false,
-        onChange: async (event) => {
-          await store.saveSettings('private', { medsExpiryRequired: event.target.checked });
-          settings = await store.settings();
-          toast(t('common.saved'), { tone: 'success' });
-        },
-      }),
-      el('span', { class: 'checkbox__label' }, t('settings.medsExpiry'))));
     const thresholdsInput = textInput({
       value: (settings.private.nearExpiryThresholds || []).join(', '),
       onInput: () => {},

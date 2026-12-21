@@ -11,7 +11,7 @@ import {
   el, frag, clear, pageHeader, card, button, iconButton, field, textInput, numberInput,
   emptyState, chip, dataTable, segmented, sectionTitle, afterSave, selectInput,
 } from '../components.js';
-import { openSheet, confirmSheet, closeTopSheet } from '../sheet.js';
+import { openSheet, confirmSheet, closeTopSheet, requirePasswordSheet, EDIT_DELETE_PASSWORD } from '../sheet.js';
 import { toast } from '../toast.js';
 import { exportExcel } from '../../docs/exports.js';
 import { reportFileName } from '../../docs/files.js';
@@ -332,6 +332,7 @@ export async function openEditor(ctx, { division, item }) {
               toast(t('items.duplicate'), { tone: 'error' });
               return;
             }
+            if (isEdit && !(await requirePasswordSheet())) return;
             if (isEdit) {
               await store.update('items', item.id, draft);
               toast(t('items.updated'), { tone: 'success' });
@@ -375,18 +376,27 @@ export async function renderDetail(ctx) {
         label: t('common.delete'),
         tone: 'danger',
         onClick: async () => {
+          // A record with movements can never be deleted: say so before asking
+          // for any confirmation, so nobody types anything then gets refused.
+          if (movements.length) {
+            await confirmSheet({
+              title: t('items.deleteTitle'),
+              message: t('validation.deleteHasMovements'),
+              confirmLabel: t('common.confirm'),
+              tone: 'danger',
+            });
+            return;
+          }
           const confirmed = await confirmSheet({
             title: t('items.deleteTitle'),
             message: t('items.deleteMessage', { name: itemDisplayName(item) }),
             confirmLabel: t('common.delete'),
-            requireText: true,
-            expected: itemDisplayName(item),
-            expectedLabel: t('parties.typeNameToConfirm'),
+            requirePassword: true,
             tone: 'danger',
           });
           if (!confirmed) return;
           try {
-            await store.remove('items', item.id);
+            await store.remove('items', item.id, { confirmText: EDIT_DELETE_PASSWORD });
           } catch (error) {
             toast(t(error && error.code ? error.code : 'common.error'), { tone: 'danger' });
             return;

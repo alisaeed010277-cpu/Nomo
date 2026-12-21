@@ -11,7 +11,7 @@ import {
   el, frag, clear, pageHeader, card, button, iconButton, field, textInput, numberInput, textArea,
   emptyState, chip, dataTable, segmented, sectionTitle, printBlock, afterSave,
 } from '../components.js';
-import { openSheet, confirmSheet, closeTopSheet } from '../sheet.js';
+import { openSheet, confirmSheet, closeTopSheet, requirePasswordSheet, EDIT_DELETE_PASSWORD } from '../sheet.js';
 import { toast } from '../toast.js';
 import { buildStatementPlan } from '../../docs/documents.js';
 import { buildWorkbook, statementSheet } from '../../docs/xlsx.js';
@@ -257,6 +257,7 @@ export async function openEditor(ctx, { role, division, party }) {
         closeOnClick: false,
         onClick: async () => {
           try {
+            if (isEdit && !(await requirePasswordSheet())) return;
             if (isEdit) {
               await store.update('parties', party.id, draft);
               toast(t('parties.updated'), { tone: 'success' });
@@ -307,6 +308,8 @@ function openDistribution(ctx, party, role, plan) {
         primary: true,
         closeOnClick: false,
         onClick: async () => {
+          // Applying allocations edits existing vouchers: password first.
+          if (!(await requirePasswordSheet())) return;
           let applied = 0;
           for (const row of plan.rows) {
             const allocations = [...row.existing, ...row.allocations.map((allocation) => ({
@@ -383,18 +386,27 @@ export async function renderDetail(ctx, roleOverride) {
         label: t('common.delete'),
         tone: 'danger',
         onClick: async () => {
+          const hasMovements = dataset.documents.some((document) => document.partyId === party.id)
+            || dataset.payments.some((payment) => payment.partyId === party.id);
+          if (hasMovements) {
+            await confirmSheet({
+              title: t('parties.deleteTitle'),
+              message: t('validation.deleteHasMovements'),
+              confirmLabel: t('common.confirm'),
+              tone: 'danger',
+            });
+            return;
+          }
           const confirmed = await confirmSheet({
             title: t('parties.deleteTitle'),
             message: t('parties.deleteMessage', { name: party.name }),
             confirmLabel: t('common.delete'),
-            requireText: true,
-            expected: party.name,
-            expectedLabel: t('parties.typeNameToConfirm'),
+            requirePassword: true,
             tone: 'danger',
           });
           if (!confirmed) return;
           try {
-            await store.remove('parties', party.id);
+            await store.remove('parties', party.id, { confirmText: EDIT_DELETE_PASSWORD });
           } catch (error) {
             toast(t(error && error.code ? error.code : 'common.error'), { tone: 'danger' });
             return;
@@ -518,6 +530,7 @@ async function openOpeningBalance(ctx, party, role) {
         primary: true,
         closeOnClick: false,
         onClick: async () => {
+          if (existing && !(await requirePasswordSheet())) return;
           if (existing) await store.update('openingBalances', existing.id, { amount });
           else await store.create('openingBalances', { partyId: party.id, role, amount, division: party.division });
           toast(t('common.saved'), { tone: 'success' });
