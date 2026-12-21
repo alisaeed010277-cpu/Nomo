@@ -1263,6 +1263,12 @@ mergeMessages(messages, {
   accounts: {
     postal: 'حساب بريد',
     kinds: {
+      collection: 'تحصيل',
+      payment: 'سداد',
+      documentPaid: 'مدفوع مع فاتورة',
+      expense: 'مصروف',
+      transferIn: 'تحويل وارد',
+      transferOut: 'تحويل صادر',
       chequeIn: 'شيك محصَّل',
       chequeOut: 'شيك مصروف',
     },
@@ -1502,6 +1508,7 @@ mergeMessages(messages, {
     expired: 'منتهي الصلاحية',
     noCost: 'بدون تكلفة',
     chicksLeft: 'كتاكيت متبقية',
+    qty: 'الكمية',
   },
 });
 
