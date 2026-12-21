@@ -234,6 +234,36 @@ export function documentRemaining(document, payments, options = {}) {
 }
 
 /**
+ * Return credit standing next to one invoice, for display only — it changes no
+ * balance and invents no allocation. A return linked to this invoice
+ * (sourceDocumentId) still owed back to the party is `linked`; returns of the
+ * same party/division with no source invoice are `unallocated`: they already
+ * reduce the party's whole balance, so an invoice screen that shows only its
+ * own «المتبقي» reads higher than what the party actually owes. Naming both
+ * lines is what keeps the invoice paper honest without reallocating anything.
+ * Credit per return = its total − refunded now − vouchers pointed at it,
+ * floored at zero, deleted returns excluded.
+ */
+export function documentReturnCredit(document, documents, payments, options = {}) {
+  const returnType = document.type === 'sale' ? 'saleReturn'
+    : document.type === 'purchase' ? 'purchaseReturn' : null;
+  if (!returnType) return { linked: 0, unallocated: 0 };
+  const allocated = allocationsByDocument(payments, options);
+  let linked = 0;
+  let unallocated = 0;
+  for (const row of documents || []) {
+    if (!row || row.deletedAt || row.type !== returnType) continue;
+    if (row.partyId !== document.partyId || row.division !== document.division) continue;
+    const totals = computeDocumentTotals(row);
+    const credit = Math.max(0, totals.total - Math.trunc(row.paidNow || 0) - (allocated.get(row.id) || 0));
+    if (!credit) continue;
+    if (row.sourceDocumentId === document.id) linked += credit;
+    else if (!row.sourceDocumentId) unallocated += credit;
+  }
+  return { linked, unallocated };
+}
+
+/**
  * A real book can already hold money that was collected but never pointed at an invoice, while
  * the invoices it belongs to still show as owing. This builds the ordinary allocations that
  * would settle those invoices oldest-first, payment by payment. It changes nothing: the caller
