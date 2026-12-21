@@ -10,7 +10,7 @@ import { money, date as fmtDate, today, digits } from '../format.js';
 import {
   el, clear, pageHeader, button, field, searchSelect, emptyState, dataTable, tabs, chip, dateInput, sectionTitle,
 } from '../components.js';
-import { openSheet, closeTopSheet, confirmSheet } from '../sheet.js';
+import { openSheet, closeTopSheet, confirmSheet, requirePasswordSheet } from '../sheet.js';
 import { toast } from '../toast.js';
 import { confirmNegativeTreasury } from '../treasury-warning.js';
 
@@ -301,6 +301,7 @@ function openClearSheet(ctx, payment) {
           // Clearing an issued cheque is the moment money actually leaves the account.
           if (payment.direction === 'out'
             && !(await confirmNegativeTreasury(ctx.store, [{ accountId: draft.accountId, amount: payment.amount }]))) return;
+          if (!(await requirePasswordSheet())) return;
           const done = await saveAction(ctx, payment, 'clear', { date: draft.date, accountId: draft.accountId }, t('cheque.clearTitle'));
           if (done) closeTopSheet();
         },
@@ -315,6 +316,7 @@ async function confirmAction(ctx, payment, action, message) {
     title: action === 'bounce' ? t('cheque.bounce') : t('cheque.cancel'),
     message,
     confirmLabel: action === 'bounce' ? t('cheque.bounce') : t('cheque.cancel'),
+    requirePassword: true,
     tone: 'danger',
   });
   if (!confirmed) return;
@@ -326,9 +328,7 @@ async function undoAction(ctx, payment) {
     title: t('cheque.undoTitle'),
     message: t('cheque.undoHint'),
     confirmLabel: t('cheque.undo'),
-    requireText: true,
-    expected: payment.cheque.number || '',
-    expectedLabel: t('cheque.number'),
+    requirePassword: true,
     tone: 'danger',
   });
   if (!confirmed) return;

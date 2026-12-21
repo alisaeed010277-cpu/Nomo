@@ -15,7 +15,7 @@ import {
   searchSelect, emptyState, chip, dataTable, segmented, sectionTitle, inlineError, printBlock, afterSave,
   dateInput, monthInput,
 } from '../components.js';
-import { openSheet, confirmSheet, closeTopSheet, closeSheetSilently, setUnsaved } from '../sheet.js';
+import { openSheet, confirmSheet, closeTopSheet, closeSheetSilently, setUnsaved, requirePasswordSheet, EDIT_DELETE_PASSWORD } from '../sheet.js';
 import { buildInvoicePlan, documentTitle } from '../../docs/documents.js';
 import { openDocumentPreview } from '../../docs/preview.js';
 import { documentFileName } from '../../docs/files.js';
@@ -317,7 +317,6 @@ export async function openEditor(ctx, { type, existing, division }) {
   // picker name it that way instead of the generic «الطرف».
   const partyFieldLabel = t(isPurchaseSide ? 'parties.supplierLabel' : 'parties.customerLabel');
   const settings = await store.settings();
-  const medsExpiryRequired = settings.private.medsExpiryRequired !== false;
 
   const draft = {
     type: docType,
@@ -516,7 +515,6 @@ export async function openEditor(ctx, { type, existing, division }) {
         })));
       if (draft.division === 'meds') {
         // M3: expiry month/year only (stored as the last day of that month), no lots.
-        const needsExpiry = medsExpiryRequired && (docType === 'purchase' || docType === 'purchaseReturn');
         const expiryField = field({
           label: t('documents.expiryMonth'),
           control: monthInput({
@@ -525,7 +523,7 @@ export async function openEditor(ctx, { type, existing, division }) {
               line.expiry = value ? lastDayOfMonth(value) : '';
             },
           }),
-          hint: needsExpiry ? t('documents.required') : t('documents.expiryMonthHint'),
+          hint: t('documents.expiryMonthHint'),
         });
         if (docType === 'sale' && item) {
           // Sale expiry is FEFO by design: show the nearest batch, no editable
@@ -721,6 +719,9 @@ export async function openEditor(ctx, { type, existing, division }) {
         ? Math.trunc(existing.paidNow || 0)
         : 0;
       if (!(await confirmNegativeTreasury(store, [{ accountId: draft.paidAccountId, amount: outflow, previousAmount: previousOutflow }]))) return;
+      // Editing an existing document needs the fixed password (3.3.11);
+      // creating a new one never asks.
+      if (isEdit && !(await requirePasswordSheet())) return;
       if (isEdit) {
         const result = await store.updateDocument(existing.id, payload, { validation: { allowMissingLot: true }, allowNegativeStockTimeline });
         showWarnings(result.warnings);
@@ -887,13 +888,11 @@ export async function renderDetail(ctx) {
             title: t('documents.deleteTitle', { noun: noun(document.type) }),
             message: t('documents.deleteMessage', { noun: noun(document.type), number: document.number }) + warning,
             confirmLabel: t('common.delete'),
-            requireText: true,
-            expected: document.number,
-            expectedLabel: t('documents.typeNumberToConfirm', { noun: noun(document.type) }),
+            requirePassword: true,
             tone: 'danger',
           });
           if (!confirmed) return;
-          await store.deleteDocument(document.id, document.number, { allowNegativeStockTimeline: negative.length > 0 });
+          await store.deleteDocument(document.id, EDIT_DELETE_PASSWORD, { allowNegativeStockTimeline: negative.length > 0 });
           toast(t('documents.deleted', { noun: noun(document.type) }), { tone: 'success' });
           navigate('sales');
         },

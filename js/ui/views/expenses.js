@@ -11,7 +11,7 @@ import {
   searchSelect, emptyState, dataTable, segmented, sectionTitle, chip, checkbox, afterSave,
   dateInput, monthInput,
 } from '../components.js';
-import { openSheet, closeTopSheet, confirmSheet } from '../sheet.js';
+import { openSheet, closeTopSheet, confirmSheet, EDIT_DELETE_PASSWORD } from '../sheet.js';
 import { toast } from '../toast.js';
 import { confirmNegativeTreasury } from '../treasury-warning.js';
 
@@ -136,13 +136,11 @@ async function deleteExpenseRow(ctx, expense) {
     title: t('expenses.deleteTitle'),
     message: t('expenses.deleteMessage', { amount: amountText }),
     confirmLabel: t('common.delete'),
-    requireText: true,
-    expected: amountText,
-    expectedLabel: t('expenses.typeAmountToConfirm'),
+    requirePassword: true,
     tone: 'danger',
   });
   if (!confirmed) return;
-  await ctx.store.deleteExpense(expense.id, amountText);
+  await ctx.store.deleteExpense(expense.id, EDIT_DELETE_PASSWORD);
   toast(t('expenses.deleted'), { tone: 'success' });
   ctx.rerender();
 }
