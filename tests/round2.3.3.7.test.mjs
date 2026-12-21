@@ -133,8 +133,8 @@ test('negative treasury projection accounts for the outflow being edited', () =>
   assert.equal(projectedBalance(50000, 40000), 10000);
 });
 
-test('app version is the 3.3.8 release', () => {
-  assert.equal(APP_VERSION, '3.3.8');
+test('app version is the 3.3.9 release', () => {
+  assert.equal(APP_VERSION, '3.3.9');
 });
 
 test('deleting or shrinking a purchase after the sale warns of negative stock', () => {

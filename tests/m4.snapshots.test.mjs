@@ -36,8 +36,7 @@ const CASES = {
     document: { id: 'd2', type: 'sale', division: 'feed', number: 'FD-S-A-0002', date: '2026-12-13', partyId: 'p1', paidNow: 50000, invoiceDiscount: { type: 'amount', value: 1000 }, lines: saleLines(60), notes: 'ملاحظة على الفاتورة' },
     party, items, settings,
   }),
-  // A return and a compensation: the totals box must not print «المتبقي» on either — the
-  // document moves the account the other way, so a remaining figure would read as money owed.
+  // A return prints «المتبقي» (still to refund/credit); a compensation does not.
   'return-invoice': () => buildInvoicePlan({
     document: { id: 'd3', type: 'saleReturn', division: 'feed', number: 'CH-SR-A-0001', date: '2026-12-13', partyId: 'p1', paidNow: 0, invoiceDiscount: { type: 'amount', value: 0 }, lines: saleLines(2) },
     party, items, settings, balance: { previous: -87451, current: -89451 },
