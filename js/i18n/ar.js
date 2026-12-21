@@ -335,7 +335,7 @@ export const messages = {
     chooseAccount: 'اختر الخزينة',
     saveAndNew: 'حفظ وجديد',
     saved: 'تم حفظ {noun} {number}',
-    updated: 'تم تحديث {noun}',
+    updated: 'تم تحديث {noun} {number}',
     deleted: 'تم حذف {noun}',
     deleteTitle: 'حذف {noun}',
     deleteMessage: 'سيتم إلغاء أثر {noun} {number} على المخزون والأرصدة. لا يمكن التراجع. ادخل كلمة المرور للتأكيد.',
@@ -1639,8 +1639,22 @@ function lookup(path) {
 export function t(path, params) {
   const value = lookup(path);
   if (typeof value !== 'string') return String(path);
-  if (!params) return value;
-  return value.replace(/\{(\w+)\}/g, (match, key) => (params[key] === undefined ? match : String(params[key])));
+  // A raw {placeholder} must never reach the screen (3.3.13: «تم تحديث {noun}»
+  // shipped because one call site passed no params). Missing params collapse
+  // to nothing and the leftover spacing/punctuation is tidied; a fully
+  // substituted string is returned untouched.
+  let missing = false;
+  const replaced = value.replace(/\{(\w+)\}/g, (match, key) => {
+    if (params && params[key] !== undefined) return String(params[key]);
+    missing = true;
+    return '';
+  });
+  if (!missing) return replaced;
+  return replaced
+    .replace(/«\s*»/g, '')
+    .replace(/\s+([·:،.])/g, '$1')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
 }
 
 export function hasKey(path) {
