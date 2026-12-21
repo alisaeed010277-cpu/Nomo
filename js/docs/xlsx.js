@@ -272,7 +272,7 @@ ${sheets.map((sheet, index) => `<Override PartName="/xl/worksheets/sheet${index 
 }
 
 /** A statement sheet ready for Excel: one row per movement with a running balance. */
-export function statementSheet({ party, movements = [], opening = 0, closing = 0, digits = 'western' }) {
+export function statementSheet({ party, movements = [], opening = 0, closing = 0, digits = 'western', totals = null }) {
   const rows = movements.map((movement, index) => ([
     { value: index + 1, type: 'number' },
     { value: excelDate(movement.date), type: 'date' },
@@ -296,8 +296,8 @@ export function statementSheet({ party, movements = [], opening = 0, closing = 0
     rows,
     totals: [
       'الإجمالي', '', party ? party.name : '', '',
-      { value: movements.reduce((sum, movement) => sum + (movement.debit || 0), 0) / 100, type: 'number' },
-      { value: movements.reduce((sum, movement) => sum + (movement.credit || 0), 0) / 100, type: 'number' },
+      { value: (totals ? totals.debit : movements.reduce((sum, movement) => sum + (movement.debit || 0), 0)) / 100, type: 'number' },
+      { value: (totals ? totals.credit : movements.reduce((sum, movement) => sum + (movement.credit || 0), 0)) / 100, type: 'number' },
       { value: closing / 100, type: 'number' },
     ],
   };

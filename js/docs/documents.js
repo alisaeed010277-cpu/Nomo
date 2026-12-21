@@ -270,7 +270,7 @@ export function buildReceiptPlan({ payment, party, settings, balanceBefore, bala
  */
 export function buildStatementPlan({
   party, movements = [], settings, period, opening = 0, closing = 0, scope = 'كافة الأقسام',
-  overdue = null, pendingCheques = [], digits = 'western', role = '',
+  overdue = null, pendingCheques = [], digits = 'western', role = '', totals = null,
 }) {
   // A statement is opened for one side of the account; without an explicit role, the party's
   // own flags decide, and a party that is both is shown as a customer (the default side).
@@ -317,8 +317,8 @@ export function buildStatementPlan({
   }
 
   layout.space(14);
-  const totalDebit = movements.reduce((sum, movement) => sum + (movement.debit || 0), 0);
-  const totalCredit = movements.reduce((sum, movement) => sum + (movement.credit || 0), 0);
+  const totalDebit = totals ? totals.debit : movements.reduce((sum, movement) => sum + (movement.debit || 0), 0);
+  const totalCredit = totals ? totals.credit : movements.reduce((sum, movement) => sum + (movement.credit || 0), 0);
   layout.box({
     title: 'الإجماليات',
     rows: [
