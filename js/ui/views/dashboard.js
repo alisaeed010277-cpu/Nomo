@@ -10,7 +10,7 @@ import { expiryReport, costPerBaseUnit } from '../../domain/stock.js';
 import { chequeAlerts } from '../../domain/cheques.js';
 import { accountTotals, todayFigures } from '../../domain/treasury.js';
 import { t } from '../../i18n/ar.js';
-import { money, date as fmtDate, today, digits, addDays, startOfMonth, monthLabel } from '../format.js';
+import { money, qty, date as fmtDate, today, digits, addDays, startOfMonth, monthLabel } from '../format.js';
 import { el, frag, pageHeader, card, kpiCard, segmented, emptyState, sectionTitle, dateInput, button } from '../components.js';
 import { todaySummaryReport } from '../../domain/reports.js';
 import { buildLinesPlan } from '../../docs/documents.js';
@@ -353,16 +353,16 @@ function alertsCard(division, dataset, derived, settings, chequeOptions, asOf) {
     rows.push(alertRow('warning', `${t('alerts.chequeDue')} · ${row.number} · ${fmtDate(row.dueDate)}`, money(row.amount), () => navigate(row.division || division, 'cheques')));
   }
   for (const row of lowStock.slice(0, 5)) {
-    rows.push(alertRow('warning', `${t('alerts.lowStock')} · ${row.item.name}`, '', null));
+    rows.push(alertRow('warning', `${t('alerts.lowStock')} · ${row.item.name} · ${t('alerts.qty')} ${qty(row.qty3, row.item.baseUnit)}`, '', null));
   }
   for (const row of expiry.near.slice(0, 5)) {
-    rows.push(alertRow('warning', `${t('alerts.nearExpiry')} · ${row.name} · ${fmtDate(row.expiry)}`, '', null));
+    rows.push(alertRow('warning', `${t('alerts.nearExpiry')} · ${row.name} · ${fmtDate(row.expiry)} · ${t('alerts.qty')} ${qty(row.qty3, row.unit)}`, '', null));
   }
   for (const row of expiry.expired.slice(0, 5)) {
-    rows.push(alertRow('negative', `${t('alerts.expired')} · ${row.name} · ${fmtDate(row.expiry)}`, '', null));
+    rows.push(alertRow('negative', `${t('alerts.expired')} · ${row.name} · ${fmtDate(row.expiry)} · ${t('alerts.qty')} ${qty(row.qty3, row.unit)}`, '', null));
   }
   for (const row of chicksLeft.slice(0, 3)) {
-    rows.push(alertRow('neutral', `${t('alerts.chicksLeft')} · ${row.item.name}`, '', null));
+    rows.push(alertRow('neutral', `${t('alerts.chicksLeft')} · ${row.item.name} · ${t('alerts.qty')} ${qty(row.qty3, row.item.baseUnit)}`, '', null));
   }
   for (const item of noCost.slice(0, 3)) {
     rows.push(alertRow('neutral', `${t('alerts.noCost')} · ${item.name}`, '', null));

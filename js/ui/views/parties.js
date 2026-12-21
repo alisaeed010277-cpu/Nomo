@@ -544,6 +544,7 @@ export function statementMovements({ party, role, documents, payments, dataset, 
     });
   }
   const entries = [];
+  let seq = 0;
   const wantedTypes = role === 'supplier'
     ? ['purchase', 'purchaseReturn', 'purchaseCredit']
     : ['sale', 'saleReturn', 'compensation'];
@@ -555,6 +556,8 @@ export function statementMovements({ party, role, documents, payments, dataset, 
       : document.type === 'sale';
     entries.push({
       date: document.date,
+      createdAt: String(document.createdAt || ''),
+      seq: seq++,
       label: t(TYPE_LABEL[document.type] || document.type),
       reference: document.number || '',
       debit: isDebit ? totals.total : 0,
@@ -568,6 +571,8 @@ export function statementMovements({ party, role, documents, payments, dataset, 
       const isInvoice = document.type === 'sale' || document.type === 'purchase';
       entries.push({
         date: document.date,
+        createdAt: String(document.createdAt || ''),
+        seq: seq++,
         label: t(isInvoice ? 'parties.paidWithInvoice' : 'parties.refundedWithDocument'),
         reference: document.number || '',
         debit: isDebit ? 0 : paidNow,
@@ -587,6 +592,8 @@ export function statementMovements({ party, role, documents, payments, dataset, 
     const moved = counted ? (reduces ? amount + discount : amount) : 0;
     entries.push({
       date: payment.date,
+      createdAt: String(payment.createdAt || ''),
+      seq: seq++,
       label: t(counted
         ? (payment.direction === 'in' ? 'parties.collection' : 'parties.supplierPayment')
         : 'parties.unclearedChequeRow'),
@@ -595,7 +602,11 @@ export function statementMovements({ party, role, documents, payments, dataset, 
       credit: isCreditRow ? moved : 0,
     });
   }
-  entries.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+  entries.sort((a, b) => {
+    if (a.date !== b.date) return a.date < b.date ? -1 : 1;
+    if (a.createdAt !== b.createdAt) return a.createdAt < b.createdAt ? -1 : 1;
+    return a.seq - b.seq;
+  });
   let running = opening;
   for (const entry of entries) {
     // the running balance reads from the party's side: positive means they owe us (customer)
@@ -603,13 +614,20 @@ export function statementMovements({ party, role, documents, payments, dataset, 
     running += role === 'supplier' ? entry.credit - entry.debit : entry.debit - entry.credit;
     rows.push({ ...entry, balance: running });
   }
-  return { rows, opening, closing: running };
+  // One totals definition everywhere (screen preview, print, Excel): the sum of
+  // the debit/credit columns exactly as displayed, opening row included, so
+  // closing = opening-side totals difference with no hidden exclusion.
+  const totals = {
+    debit: rows.reduce((sum, row) => sum + (row.debit || 0), 0),
+    credit: rows.reduce((sum, row) => sum + (row.credit || 0), 0),
+  };
+  return { rows, opening, closing: running, totals };
 }
 
 /** The statement as a document: preview it, print it, share it, or take it to Excel. */
 export async function openStatement(ctx, party, role, documents, payments, dataset) {
   const settings = await ctx.store.settings();
-  const { rows, opening, closing } = statementMovements({ party, role, documents, payments, dataset, chequeBalanceAt: settings.private.chequeBalanceAt });
+  const { rows, opening, closing, totals } = statementMovements({ party, role, documents, payments, dataset, chequeBalanceAt: settings.private.chequeBalanceAt });
   const dated = rows.filter((row) => row.date);
   const period = dated.length
     ? t('parties.statementPeriod', { from: fmtDate(dated[0].date), to: fmtDate(dated[dated.length - 1].date) })
@@ -638,6 +656,7 @@ export async function openStatement(ctx, party, role, documents, payments, datas
     period,
     opening,
     closing,
+    totals,
     overdue: { amount: ageing.overdueTotal || 0, maxDays: ageing.maxDaysOverdue || 0 },
     pendingCheques,
     scope: `${t(`divisions.${party.division}`)} · ${role === 'supplier' ? t('parties.supplier') : t('parties.customer')}`,
@@ -654,7 +673,7 @@ export async function openStatement(ctx, party, role, documents, payments, datas
     partyPhone: party.phone || '',
     shareText: `${t('parties.statement')} · ${name}`,
     xlsx: () => {
-      const sheet = statementSheet({ party, movements: rows, opening, closing });
+      const sheet = statementSheet({ party, movements: rows, opening, closing, totals });
       sheet.titleBlock = {
         company: settings.public.businessName || t('app.name'),
         title: `${t('parties.statement')} · ${name}`,
