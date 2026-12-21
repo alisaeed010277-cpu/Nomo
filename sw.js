@@ -10,7 +10,7 @@
  * - activate deletes only caches whose name starts with pt-cache- and is not current
  */
 
-const CACHE_NAME = 'pt-cache-v57i';
+const CACHE_NAME = 'pt-cache-v57j';
 const CACHE_PREFIX = 'pt-cache-';
 
 const APP_SHELL = [
@@ -61,6 +61,7 @@ const APP_SHELL = [
   './js/docs/preview.js',
   './js/docs/xlsx.js',
   './js/docs/exports.js',
+  './js/docs/csv.js',
   './js/docs/files.js',
   './js/docs/logo.js',
   './js/domain/reports.js',
