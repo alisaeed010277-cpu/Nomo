@@ -736,7 +736,7 @@ export async function openEditor(ctx, { type, existing, division }) {
       if (isEdit) {
         const result = await store.updateDocument(existing.id, payload, { validation: { allowMissingLot: true }, allowNegativeStockTimeline });
         showWarnings(result.warnings);
-        toast(t('documents.updated'), { tone: 'success' });
+        toast(t('documents.updated', { noun: noun(docType), number: existing.number }), { tone: 'success' });
       } else {
         const result = await store.createDocument(payload);
         showWarnings(result.warnings);
