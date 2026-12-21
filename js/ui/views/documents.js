@@ -666,6 +666,8 @@ export async function openEditor(ctx, { type, existing, division }) {
   updateTotals();
 
   const save = async (andNew) => {
+    // A new attempt replaces the previous error instead of stacking under it.
+    body.querySelectorAll('.inline-error, .error-list').forEach((node) => node.remove());
     try {
       const payload = {
         ...draft,

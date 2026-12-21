@@ -15,6 +15,10 @@ import { buildWorkbook } from '../../docs/xlsx.js';
 import { money, qty, date as fmtDate, dateTime, digits, today, startOfMonth, endOfMonth, monthLabel } from '../format.js';
 import { el, frag, clear, pageHeader, card, button, field, textInput, emptyState, accordion, dataTable, periodRange, printBlock, segmented, dateInput } from '../components.js';
 import { toast } from '../toast.js';
+import { navigate } from '../../router.js';
+import { csvCell, csvText, exportText } from '../../docs/csv.js';
+
+export { csvCell, exportText };
 
 const REPORT_LIST = [
   { id: 'todaySummary', titleKey: 'reports.titles.todaySummary', needsCost: false },
@@ -58,7 +62,10 @@ export async function render(ctx) {
 
   function buildReport(id) {
     const r = range();
-    const asOf = r.to;
+    // «حتى» for aging/dues/expiry is today, never the period end: with the month
+    // filter r.to is month-end, which made a due date 29 days away read as 19.
+    // A past custom range still reports as of its own end.
+    const asOf = r.to && r.to < today() ? r.to : today();
     switch (id) {
       case 'sales':
         return salesAndPurchasesReport({ documents: dataset.documents, range: r, division, type: 'sale', parties: dataset.parties, mixedDivisions: division === 'consolidated' });
@@ -324,6 +331,7 @@ export async function render(ctx) {
         if (column && column.key === 'user') {
           return value === 'local-owner' ? t('users.owner') : String(value);
         }
+        if (column && column.key === 'kind' && value) return t(`accounts.kinds.${value}`);
         if (column && column.key === 'party' && row && row.partyId) {
           return row.party || value;
         }
@@ -392,47 +400,14 @@ export async function render(ctx) {
   container.appendChild(pageHeader({
     title: t('nav.reports'),
     subtitle: division === 'consolidated' ? t('common.allDivisions') : t(`divisions.${division}`),
+    actions: can('manageSettings')
+      ? button({ label: t('integrity.title'), tone: 'ghost', onClick: () => navigate(division, 'integrity') })
+      : null,
   }));
   renderPeriodControl();
   container.appendChild(periodSelector);
   container.appendChild(bodyNode);
   renderBody();
-}
-
-/** A CSV text cell: quoted, so a comma or a quote in the value cannot break the row. */
-function csvText(value) {
-  // A leading = + - @ would be read by Excel as a formula even inside quotes.
-  const text = /^[=+\-@]/.test(String(value)) ? `'${value}` : String(value);
-  return `"${text.replace(/"/g, '""')}"`;
-}
-
-/** Keyed values (scope/status/group/label) export as their Arabic label. */
-export function exportText(column, value, row) {
-  if (value === null || value === undefined) return '';
-  if (column && column.key === 'scope' && value) return t(`divisions.${value}`);
-  if (column && ['status', 'group', 'label'].includes(column.key) && String(value).includes('.')) {
-    return t(String(value));
-  }
-  if (column && column.key === 'user' && value === 'local-owner') return t('users.owner');
-  return String(value);
-}
-
-/**
- * A CSV value cell. A money column is written in pounds with two decimals and no thousands
- * separator and no currency sign: `-199742.18`. That is the one shape Excel reads as a real
- * number in every locale, so the client can still sum the column — a comma there would turn
- * the cell into text. Every other type keeps its stored value, exactly as before.
- */
-export function csvCell(column, value, row) {
-  if (value === null || value === undefined) return '';
-  if (column && column.type === 'money') {
-    const pounds = Number(value) / 100;
-    return Number.isFinite(pounds) ? pounds.toFixed(2) : '';
-  }
-  if (column && column.type === 'qty') return String(Number(value) / 1000);
-  if (column && column.type === 'percent') return (Number(value) / 100).toFixed(2);
-  if (column && column.type === 'number') return String(Number(value));
-  return csvText(exportText(column, value, row));
 }
 
 function exportCsv(report, filename) {
