@@ -10,7 +10,7 @@
  * - activate deletes only caches whose name starts with pt-cache- and is not current
  */
 
-const CACHE_NAME = 'pt-cache-v57o';
+const CACHE_NAME = 'pt-cache-v57p';
 const CACHE_PREFIX = 'pt-cache-';
 
 const APP_SHELL = [

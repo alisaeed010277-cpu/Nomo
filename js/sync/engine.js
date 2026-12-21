@@ -16,6 +16,7 @@ import { listPending, markSent, markRejected, pendingCount, batchIdFor } from '.
 import { storeRule, normalizeLegacyBody } from './rules.js';
 import { setServerTime, syncedNow } from './clock.js';
 import { PROTOCOL_VERSION } from '../config/backend.js';
+import { shrinkLogoDataUrl, logoFitsSync } from '../docs/logo.js';
 
 export const SYNC_TIMINGS = {
   pushDebounceMs: 3000,
@@ -258,7 +259,28 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
     return guardAgainstEmptyPush({ hasSyncedBefore, empty });
   }
 
+  /**
+   * A logo stored by an older build can exceed the server's text ceiling and
+   * would fail the very first settings push with a raw invalid-field error.
+   * Re-encode it in place first; the shrunken settings row is what gets pushed.
+   */
+  async function ensureLogoFitsSync() {
+    const row = await db.get('settings', 'public');
+    const logo = row && row.logoDataUrl;
+    if (!logo || logoFitsSync(logo)) return;
+    let shrunk;
+    try {
+      shrunk = await shrinkLogoDataUrl(logo);
+    } catch {
+      const error = new Error('logo-too-large');
+      error.code = 'logo-too-large';
+      throw error;
+    }
+    if (shrunk && shrunk !== logo) await store.saveSettings('public', { logoDataUrl: shrunk });
+  }
+
   async function pushAll(session, options = {}) {
+    await ensureLogoFitsSync();
     const guard = await checkEmptyGuard();
     if (!guard.safe) {
       // Never push the absence of data: re-pull everything instead, silently.
@@ -423,6 +445,12 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
       }
       state.lastError = error.code || `http-${error.status}`;
       return { retry: error.isNetwork || error.status >= 500 || error.status === 429 };
+    }
+    if (error && error.code === 'logo-too-large') {
+      state.blocked = { kind: 'logo' };
+      state.lastError = 'logo-too-large';
+      if (onBlocked) onBlocked(state.blocked);
+      return { retry: false };
     }
     state.lastError = String((error && error.code) || (error && error.message) || error);
     return { retry: true };

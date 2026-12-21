@@ -112,9 +112,8 @@ export async function render(ctx) {
 }
 
 async function collectData(store) {
-  const data = {};
-  for (const storeName of SYNCED_STORES) data[storeName] = await store.db.getAll(storeName);
-  return data;
+  // One readonly transaction across every store: the backup is one moment.
+  return store.db.readSnapshot(SYNCED_STORES);
 }
 
 async function exportNow(ctx) {

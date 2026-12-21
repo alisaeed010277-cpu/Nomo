@@ -4,7 +4,7 @@
 
 import { DIVISION_IDS } from '../config/divisions.js';
 import { replayStock } from './stock.js';
-import { computePartyBalances, computeAccountBalances } from './ledger.js';
+import { computePartyBalances, computeAccountBalances, computeDocumentTotals, allocationsByDocument } from './ledger.js';
 
 const SEVERITY = {
   orphanReference: 'high',
@@ -79,18 +79,24 @@ export function checkIntegrity(dataset, options = {}) {
   push(findings, 'duplicateNumber', [...byNumber.entries()].filter(([, ids]) => ids.length > 1).map(([number]) => number));
 
   const over = [];
-  const allocatedByInvoice = new Map();
+  // Same arithmetic the screens use: document totals include line/invoice
+  // discounts (amount and legacy percent), and allocations count only live
+  // payments — a bounced/cancelled cheque settles nothing, so it must not
+  // raise a false over-allocation alarm, and a real excess hidden by a
+  // discount must still be caught.
+  const chequeBalanceAt = dataset.settingsPrivate ? dataset.settingsPrivate.chequeBalanceAt : 'receipt';
+  const allocatedByInvoice = allocationsByDocument(payments, { chequeBalanceAt });
   for (const payment of payments) {
     for (const allocation of payment.allocations || []) {
-      const invoice = documentById.get(allocation.documentId);
-      if (!invoice) { over.push(`دفعة ${payment.number || ''} ← فاتورة مفقودة`); continue; }
-      allocatedByInvoice.set(invoice.id, (allocatedByInvoice.get(invoice.id) || 0) + Number(allocation.amount || 0));
+      if (allocation && allocation.documentId && !documentById.has(allocation.documentId)) {
+        over.push(`دفعة ${payment.number || ''} ← فاتورة مفقودة`);
+      }
     }
   }
   for (const [invoiceId, allocated] of allocatedByInvoice) {
     const invoice = documentById.get(invoiceId);
-    const total = (invoice.lines || []).reduce((sum, line) => sum + Math.trunc(line.qty3 * line.unitPrice / 1000), 0) - Math.trunc((invoice.invoiceDiscount || {}).value || 0);
-    const remaining = total - Math.trunc(invoice.paidNow || 0);
+    if (!invoice) continue;
+    const remaining = computeDocumentTotals(invoice).total - Math.trunc(invoice.paidNow || 0);
     if (allocated > remaining) over.push(`${invoice.number}: تخصيص ${allocated} > المتبقي ${remaining}`);
   }
   push(findings, 'overAllocation', over);

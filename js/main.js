@@ -318,8 +318,7 @@ async function restoreSourceDevice() {
   try {
     const backupDatabase = await openBackupDatabase(globalThis.indexedDB).catch(() => null);
     if (backupDatabase) {
-      const data = {};
-      for (const storeName of SYNCED_STORES) data[storeName] = await db.getAll(storeName);
+      const data = await db.readSnapshot(SYNCED_STORES);
       await saveSnapshot(backupDatabase, { kind: 'pre-risk', data, note: 'before re-uploading this device as the source' });
     }
     await db.tx([...SYNCED_STORES, 'recordSync', 'meta'], 'readwrite', async (tx) => {
@@ -459,8 +458,7 @@ async function afterBootTasks(db, store, backupDatabase) {
 
 export async function attemptAutoBackup(store, backupDatabase) {
   try {
-    const data = {};
-    for (const storeName of SYNCED_STORES) data[storeName] = await store.db.getAll(storeName);
+    const data = await store.db.readSnapshot(SYNCED_STORES);
     const file = buildBackupFile({ data, createdAt: new Date().toISOString(), schemaVersion: SCHEMA_VERSION });
     // Settings, the audit trail and the two seeded default accounts are not a book: a fresh
     // install holds only those, and they used to count as data and download an empty backup.

@@ -77,8 +77,7 @@ async function clearLocalBusinessData(db) {
 }
 
 async function exportBackupNow(db) {
-  const data = {};
-  for (const storeName of SYNCED_STORES) data[storeName] = await db.getAll(storeName);
+  const data = await db.readSnapshot(SYNCED_STORES);
   const file = buildBackupFile({ data, createdAt: new Date().toISOString(), schemaVersion: SCHEMA_VERSION });
   const name = backupFileName(today(), 'manual');
   downloadText(name, JSON.stringify(file));
@@ -277,8 +276,7 @@ function storeNameOf(storeName) {
 async function snapshotBeforeSetup(db) {
   const database = await openBackupDatabase(globalThis.indexedDB).catch(() => null);
   if (!database) return null;
-  const data = {};
-  for (const storeName of SYNCED_STORES) data[storeName] = await db.getAll(storeName);
+  const data = await db.readSnapshot(SYNCED_STORES);
   return saveSnapshot(database, { kind: 'pre-risk', data, note: 'before linking this device' });
 }
 

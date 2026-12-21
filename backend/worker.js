@@ -25,7 +25,7 @@
  * Every response carries serverTime so a device can measure its clock offset.
  */
 
-const WORKER_VERSION = '3.3.13';
+const WORKER_VERSION = '3.3.14';
 
 // ===== RULES-DATA BEGIN =====
 export const SYNC_LIMITS = {
@@ -1225,33 +1225,77 @@ async function refuseOversoldSales(env, workspaceId, writes, existing) {
   // (date, createdAt, id) — the same timeline the app enforces locally. A
   // final-balance check alone lets a back-dated sale starve a later sale, and
   // lets a purchase date edit/delete evaporate an earlier sale's cost.
-  const worstDepth = (docs, itemId) => {
-    const events = [];
-    for (const document of docs.values()) {
-      if (document.status === 'draft') continue;
-      const effect = STOCK_EFFECT[document.type] || 0;
-      if (effect === 0) continue;
-      const qty3 = aggregatedBaseQty3(document, items).get(itemId) || 0;
-      if (qty3) {
-        events.push({
-          date: String(document.date || ''),
-          createdAt: String(document.createdAt || ''),
-          id: String(document.id),
-          delta: effect * qty3,
-        });
-      }
+  //
+  // Performance (first seed of a long history): every document is aggregated
+  // ONCE into per-item sorted event lists. A candidate then only scans the
+  // events of its own items, with its own event swapped for the original —
+  // never the whole book again per candidate per item.
+  const compareEvents = (a, b) => (a.date !== b.date ? (a.date < b.date ? -1 : 1)
+    : a.createdAt !== b.createdAt ? (a.createdAt < b.createdAt ? -1 : 1)
+      : (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const eventFor = (document, itemId, qty3) => {
+    if (!document || document.status === 'draft') return null;
+    const effect = STOCK_EFFECT[document.type] || 0;
+    if (effect === 0 || !qty3) return null;
+    return {
+      date: String(document.date || ''),
+      createdAt: String(document.createdAt || ''),
+      id: String(document.id),
+      delta: effect * qty3,
+    };
+  };
+  const itemEvents = new Map();
+  for (const document of documents.values()) {
+    if (document.status === 'draft') continue;
+    if ((STOCK_EFFECT[document.type] || 0) === 0) continue;
+    for (const [itemId, qty3] of aggregatedBaseQty3(document, items)) {
+      const event = eventFor(document, itemId, qty3);
+      if (!event) continue;
+      if (!itemEvents.has(itemId)) itemEvents.set(itemId, []);
+      itemEvents.get(itemId).push(event);
     }
-    events.sort((a, b) => (a.date !== b.date ? (a.date < b.date ? -1 : 1)
-      : a.createdAt !== b.createdAt ? (a.createdAt < b.createdAt ? -1 : 1)
-        : (a.id < b.id ? -1 : 1)));
+  }
+  for (const events of itemEvents.values()) events.sort(compareEvents);
+
+  // Deepest negative balance on one item's timeline. When replaceId is given,
+  // that document's event is swapped for `replacement` (or removed when null):
+  // that is the "before this candidate" book, computed without rebuilding it.
+  const worstDepth = (itemId, replaceId, replacement) => {
+    const events = itemEvents.get(itemId) || [];
     let balance = 0;
     let deepest = 0;
+    let inserted = !replacement;
     for (const event of events) {
+      if (replaceId !== undefined && event.id === replaceId) continue;
+      if (!inserted && compareEvents(replacement, event) < 0) {
+        balance += replacement.delta;
+        if (balance < deepest) deepest = balance;
+        inserted = true;
+      }
       balance += event.delta;
+      if (balance < deepest) deepest = balance;
+    }
+    if (!inserted) {
+      balance += replacement.delta;
       if (balance < deepest) deepest = balance;
     }
     return deepest;
   };
+  const removeEvent = (itemId, documentId) => {
+    const events = itemEvents.get(itemId);
+    if (!events) return;
+    const index = events.findIndex((event) => event.id === documentId);
+    if (index >= 0) events.splice(index, 1);
+  };
+  const insertEvent = (itemId, event) => {
+    if (!event) return;
+    if (!itemEvents.has(itemId)) itemEvents.set(itemId, []);
+    const events = itemEvents.get(itemId);
+    let index = events.length;
+    while (index > 0 && compareEvents(event, events[index - 1]) < 0) index -= 1;
+    events.splice(index, 0, event);
+  };
+
   for (const write of candidates) {
     const candidate = write.body;
     const storedRow = existing.get(`documents\u0000${candidate.id}`) || null;
@@ -1264,16 +1308,10 @@ async function refuseOversoldSales(env, workspaceId, writes, existing) {
     // so the document cannot land until the item itself does.
     const unknownItem = (candidate.lines || []).some((line) => line && line.itemId && !items.has(line.itemId));
     let refused = unknownItem;
+    const requested = aggregatedBaseQty3(candidate, items);
+    const originalQty = original ? aggregatedBaseQty3(original, items) : new Map();
     if (!refused) {
-      const before = new Map(documents);
-      if (original) before.set(candidate.id, original);
-      else before.delete(candidate.id);
-      const itemIds = new Set([
-        ...aggregatedBaseQty3(candidate, items).keys(),
-        ...(original ? aggregatedBaseQty3(original, items).keys() : []),
-      ]);
-      const originalQty = original ? aggregatedBaseQty3(original, items) : new Map();
-      const requested = aggregatedBaseQty3(candidate, items);
+      const itemIds = new Set([...requested.keys(), ...originalQty.keys()]);
       for (const itemId of itemIds) {
         const item = items.get(itemId);
         if (!item || item.tracksStock === false) continue;
@@ -1283,8 +1321,13 @@ async function refuseOversoldSales(env, workspaceId, writes, existing) {
           && STOCK_OUT_TO_CUSTOMER.includes(original.type)
           && String(candidate.date || '') >= String(original.date || '')
           && (requested.get(itemId) || 0) <= (originalQty.get(itemId) || 0)) continue;
-        const worsening = worstDepth(documents, itemId) < worstDepth(before, itemId)
-          && worstDepth(documents, itemId) < 0;
+        const afterDepth = worstDepth(itemId);
+        const beforeDepth = worstDepth(
+          itemId,
+          String(candidate.id),
+          original ? eventFor(original, itemId, originalQty.get(itemId) || 0) : null,
+        );
+        const worsening = afterDepth < beforeDepth && afterDepth < 0;
         if (!worsening) continue;
         // A receipt edit/delete the user explicitly confirmed after the local
         // timeline warning (or a deliberate conflict restore) may land; an
@@ -1301,8 +1344,15 @@ async function refuseOversoldSales(env, workspaceId, writes, existing) {
     write.result.reason = unknownItem ? 'unknown-item' : 'insufficient-stock';
     write.result.seq = null;
     writes.splice(writes.indexOf(write), 1);
+    // The refused candidate leaves the book: later candidates in this batch
+    // are judged against the book without it, exactly as before.
     if (original) documents.set(candidate.id, original);
     else documents.delete(candidate.id);
+    const touched = new Set([...requested.keys(), ...originalQty.keys()]);
+    for (const itemId of touched) {
+      removeEvent(itemId, String(candidate.id));
+      if (original) insertEvent(itemId, eventFor(original, itemId, originalQty.get(itemId) || 0));
+    }
   }
 }
 
@@ -1315,6 +1365,9 @@ async function handlePush(env, request, actor, cors) {
   } catch {
     throw new ApiError(400, 'invalid-json');
   }
+  // Same protocol guard as pull: an old build must never WRITE a record shape
+  // it does not know. 426 tells the client to update, not to retry.
+  requireProtocol(body);
   if (body.workspaceId && body.workspaceId !== actor.workspaceId) {
     throw new ApiError(409, 'workspace-mismatch', { serverWorkspaceId: actor.workspaceId });
   }

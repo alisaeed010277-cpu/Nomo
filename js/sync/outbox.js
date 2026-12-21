@@ -54,12 +54,23 @@ export async function listRejected(db) {
 export async function markSent(db, rows) {
   const sent = (rows || []).filter((row) => row && row.id);
   if (!sent.length) return 0;
-  const keys = new Set(sent.map((row) => `${row.store}\u0000${row.recordId}`));
+  // The queue row for a record keeps a stable id, so an edit made while this
+  // batch was in flight REPLACES the row with a newer rev. Deleting by id
+  // would silently drop that edit from the queue and it would never reach the
+  // server. Only rows at or below the rev actually sent are acknowledged;
+  // a newer rev stays queued for the next round.
+  const sentRevByKey = new Map();
+  for (const row of sent) {
+    const key = `${row.store}\u0000${row.recordId}`;
+    sentRevByKey.set(key, Math.max(sentRevByKey.get(key) || 0, Number(row.rev) || 0));
+  }
   await db.tx([OUTBOX_STORE], 'readwrite', async (tx) => {
     const all = await tx.getAll(OUTBOX_STORE);
     for (const row of all) {
       if (row.rejected) continue;
-      if (keys.has(`${row.store}\u0000${row.recordId}`)) await tx.remove(OUTBOX_STORE, row.id);
+      const sentRev = sentRevByKey.get(`${row.store}\u0000${row.recordId}`);
+      if (sentRev === undefined) continue;
+      if ((Number(row.rev) || 0) <= sentRev) await tx.remove(OUTBOX_STORE, row.id);
     }
   });
   return sent.length;
@@ -72,6 +83,10 @@ export async function markRejected(db, rows, reason) {
     for (const row of list) {
       const existing = await tx.get(OUTBOX_STORE, row.id);
       if (!existing) continue;
+      // Same race as markSent: an edit made while the batch was in flight
+      // replaced this row with a newer rev. Flagging it rejected would trap
+      // the newer edit out of the queue; leave it pending to be pushed.
+      if ((Number(existing.rev) || 0) > (Number(row.rev) || 0)) continue;
       await tx.put(OUTBOX_STORE, { ...existing, rejected: true, reason: reason || 'rejected', rejectedAt: new Date().toISOString() });
     }
   });

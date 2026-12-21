@@ -512,10 +512,21 @@ export function createDbAccess(db, options = {}) {
     });
   }
 
+  /**
+   * Every named store read inside ONE readonly transaction, so the snapshot is
+   * a single consistent moment: a write committing mid-export can never leave
+   * a voucher in the backup without its invoice. All requests are launched
+   * immediately inside the transaction (an IndexedDB transaction dies if it
+   * waits on unrelated work between requests).
+   */
   async function readSnapshot(storeNames) {
-    const snapshot = {};
-    for (const name of storeNames) snapshot[name] = await getAll(name);
-    return snapshot;
+    const names = Array.from(new Set(storeNames));
+    return tx(names, 'readonly', async (helper) => {
+      const pending = names.map((name) => [name, helper.getAll(name)]);
+      const snapshot = {};
+      for (const [name, request] of pending) snapshot[name] = (await request) || [];
+      return snapshot;
+    });
   }
 
   return {

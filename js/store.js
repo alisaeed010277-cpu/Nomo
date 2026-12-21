@@ -970,9 +970,10 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
 
   async function loadDataset() {
     if (cache) return cache;
+    const snapshot = await db.readSnapshot(SYNCED_STORES);
     const dataset = {};
     for (const storeName of SYNCED_STORES) {
-      dataset[storeName] = (await db.getAll(storeName)).filter((row) => !row.deletedAt);
+      dataset[storeName] = (snapshot[storeName] || []).filter((row) => !row.deletedAt);
     }
     dataset.settingsPublic = dataset.settings.find((row) => row.id === 'public') || null;
     dataset.settingsPrivate = dataset.settings.find((row) => row.id === 'private') || null;
@@ -1001,14 +1002,18 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     const computed = computeDerived(dataset);
     derivedCache = computed;
     const movements = computed.stock.movements.map((movement) => ({ ...movement, id: movement.id }));
-    await db.clear('stockMovements');
-    if (movements.length) await db.putMany('stockMovements', movements);
-    await db.put('aggregates', {
-      id: 'derived',
-      builtAt: computed.builtAt,
-      movementCount: movements.length,
-      documentCount: dataset.documents.length,
-      schemaVersion: SCHEMA_VERSION,
+    // One transaction: an interruption can never leave an empty movement cache
+    // beside a fresh aggregates stamp.
+    await db.tx(['stockMovements', 'aggregates'], 'readwrite', async (tx) => {
+      await tx.clear('stockMovements');
+      if (movements.length) tx.putMany('stockMovements', movements);
+      await tx.put('aggregates', {
+        id: 'derived',
+        builtAt: computed.builtAt,
+        movementCount: movements.length,
+        documentCount: dataset.documents.length,
+        schemaVersion: SCHEMA_VERSION,
+      });
     });
     return computed;
   }
