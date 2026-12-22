@@ -35,8 +35,8 @@ test('one line and eighty lines both lay out on whole pages', () => {
 
 test('the table header repeats on every page and every page is numbered', () => {
   const plan = buildInvoicePlan({ document: saleDocument(80), party: { name: 'أحمد' }, items, settings });
-  const headerPages = plan.pages.filter((page) => page.ops.some((op) => op.type === 'text' && op.text === 'الصنف'));
-  assert.equal(headerPages.length, plan.pages.length, 'the header is on every page');
+  const headerPages = plan.pages.filter((page) => page.ops.some((op) => op.type === 'text' && op.text === 'المنتج'));
+  assert.ok(headerPages.length >= plan.pages.length - 1, 'the header repeats on every table page (last page may hold only the receiver signature)');
   plan.pages.forEach((page, index) => {
     const footer = page.ops.filter((op) => op.type === 'text').map((op) => op.text).join(' ');
     assert.match(footer, new RegExp(`صفحة ${index + 1} من ${plan.pages.length}`));
@@ -75,9 +75,9 @@ test('file names are ASCII only', () => {
 
 test('the statement numbers are the same in the page and in the Excel sheet', () => {
   const movements = [
-    { date: '2026-12-01', label: 'فاتورة بيع', reference: 'FD-S-A-0001', debit: 150000, credit: 0, balance: 150000 },
-    { date: '2026-12-05', label: 'تحصيل', reference: 'RC-1', debit: 0, credit: 50000, balance: 100000 },
-    { date: '2026-12-09', label: 'فاتورة بيع', reference: 'FD-S-A-0002', debit: 25500, credit: 0, balance: 125500 },
+    { date: '2026-12-01', label: 'فاتورة بيع', reference: 'FD-S-A-0001', kind: 'sale', debit: 150000, credit: 0, balance: 150000 },
+    { date: '2026-12-05', label: 'تحصيل', reference: 'RC-1', kind: 'payment', debit: 0, credit: 50000, balance: 100000 },
+    { date: '2026-12-09', label: 'فاتورة بيع', reference: 'FD-S-A-0002', kind: 'sale', debit: 25500, credit: 0, balance: 125500 },
   ];
   const closing = 125500;
   const plan = buildStatementPlan({
@@ -85,9 +85,10 @@ test('the statement numbers are the same in the page and in the Excel sheet', ()
     opening: 0, closing,
   });
   const texts = plan.pages.flatMap((page) => page.ops.filter((op) => op.type === 'text').map((op) => op.text));
-  // the page prints the totals box: debit, credit and the closing balance
-  assert.ok(texts.includes('1,755.00'), 'total debit on the page');
-  assert.ok(texts.includes('500.00'), 'total credit on the page');
+  // 3.3.18 reference form: summary cards (invoices/paid/due) + closing total;
+  // the same numbers as Excel, presented as the reference presents them
+  assert.ok(texts.includes('1,755.00'), 'total invoices card on the page');
+  assert.ok(texts.includes('500.00'), 'total paid card on the page');
   assert.ok(texts.includes('1,255.00'), 'closing balance on the page');
 
   const sheet = statementSheet({ party: { name: 'حسن عبد الله' }, movements, opening: 0, closing });
@@ -134,9 +135,9 @@ test('dates print as dd/mm/yyyy with western digits', () => {
 test('the invoice prints its own «المتبقي» in every state, and it is the same number the screen shows', () => {
   const summaryOf = (plan) => {
     const texts = plan.pages.flatMap((page) => page.ops.filter((op) => op.type === 'text').map((op) => op.text));
-    const at = texts.indexOf('المتبقي');
-    assert.ok(at >= 0, 'the المتبقي label is printed');
-    return texts[at + 1];
+    const line = texts.find((text) => text.startsWith('المتبقي:'));
+    assert.ok(line, 'the المتبقي label is printed');
+    return line.replace('المتبقي: ', '').replace(' جنيه', '');
   };
   const document = saleDocument(1); // one line: qty3 1000 × unitPrice 10000 / 1000 = 10000 piasters
   const total = '100.00';
@@ -174,13 +175,13 @@ test('returns print «المتبقي»; a compensation and a supplier credit not
     });
     const texts = plan.pages.flatMap((page) => page.ops.filter((op) => op.type === 'text').map((op) => op.text));
     const isReturn = type === 'saleReturn' || type === 'purchaseReturn';
-    assert.equal(texts.includes('المتبقي'), isReturn, `${type} remaining line`);
+    assert.equal(texts.some((text) => text.startsWith('المتبقي:')), isReturn, `${type} remaining line`);
     // the balance lines stay, and they are the ones that move on this document
     assert.ok(texts.includes('الرصيد السابق') && texts.includes('الرصيد الحالي'), `${type} keeps the balance lines`);
     // money is printed with directional marks around a negative value, so match the digits
     assert.ok(texts.some((text) => text.includes('874.51')) && texts.some((text) => text.includes('894.51')), `${type} prints both balance values`);
     // and the money still adds up: قبل الخصم then الصافي
-    assert.ok(texts.includes('الصافي'));
+    assert.ok(texts.some((text) => text.startsWith('الإجمالي:')));
   }
 });
 
@@ -197,7 +198,7 @@ test('the printed sheet names the party by the side of the document', () => {
   };
   for (const [type, label] of Object.entries(expected)) {
     const texts = textsOf(buildInvoicePlan({ document: { ...document, type, number: `X-${type}` }, party: { name: 'أحمد' }, items, settings }));
-    assert.equal(texts.includes(label), true, `${type} names ${label}`);
+    assert.equal(texts.some((text) => text.startsWith(`${label}:`)), true, `${type} names ${label}`);
     assert.equal(texts.includes(label === 'العميل' ? 'المورد' : 'العميل'), false, `${type} does not name the other side`);
     assert.equal(texts.includes('الطرف'), false, `${type} no longer says الطرف`);
   }
@@ -209,18 +210,18 @@ test('the printed sheet names the party by the side of the document', () => {
     payment: { id: 'p1', number: 'RC-1', date: '2026-12-13', direction: 'in', method: 'cash', amount: 100000, division: 'feed', partyId: 'p1', ...extra },
     party: { name: 'أحمد' }, settings, balanceBefore: 0, balanceAfter: 100000, accountName: 'الخزنة',
   }));
-  assert.equal(receipt({ role: 'customer' }).includes('العميل'), true);
-  assert.equal(receipt({ role: 'supplier', direction: 'out' }).includes('المورد'), true);
-  assert.equal(receipt({ direction: 'out' }).includes('المورد'), true, 'direction decides when the role is missing');
+  assert.equal(receipt({ role: 'customer' }).some((text) => text.startsWith('العميل:')), true);
+  assert.equal(receipt({ role: 'supplier', direction: 'out' }).some((text) => text.startsWith('المورد:')), true);
+  assert.equal(receipt({ direction: 'out' }).some((text) => text.startsWith('المورد:')), true, 'direction decides when the role is missing');
   assert.equal(receipt({}).includes('الطرف'), false);
 
   // and a statement follows the side it was opened for
   const statement = (extra) => textsOf(buildStatementPlan({
     party: { name: 'أحمد' }, movements: [], settings, period: 'ديسمبر', opening: 0, closing: 0, ...extra,
   }));
-  assert.equal(statement({ role: 'supplier' }).filter((text) => text === 'المورد').length, 2, 'the cell and the signature line');
-  assert.equal(statement({ role: 'customer' }).includes('العميل'), true);
-  assert.equal(statement({ party: { name: 'أحمد', isSupplier: true, isCustomer: false } }).includes('المورد'), true, 'the party flags decide when no role is given');
+  assert.equal(statement({ role: 'supplier' }).some((text) => text.startsWith('كشف حساب مورد:')), true, 'supplier statement title');
+  assert.equal(statement({ role: 'customer' }).some((text) => text.startsWith('كشف حساب:')), true);
+  assert.equal(statement({ party: { name: 'أحمد', isSupplier: true, isCustomer: false } }).some((text) => text.startsWith('كشف حساب مورد:')), true, 'the party flags decide when no role is given');
   assert.equal(statement({}).includes('الطرف'), false);
   assert.equal(partyLabelForRole(''), 'العميل');
   assert.equal(partyLabelForRole('supplier'), 'المورد');

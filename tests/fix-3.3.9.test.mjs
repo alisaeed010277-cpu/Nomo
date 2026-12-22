@@ -161,13 +161,11 @@ test('both returns print an explicit remaining line', () => {
       party: { name: 'طرف' }, items, settings: { public: {} },
     });
     const texts = textsOf(plan);
-    const at = texts.indexOf('المتبقي');
-    assert.ok(at >= 0, `${type} prints المتبقي`);
-    assert.equal(texts[at + 1], '321.25');
+    assert.ok(texts.includes('المتبقي: 321.25 جنيه'), `${type} prints المتبقي`);
   }
   const compensation = buildInvoicePlan({
     document: doc({ id: 'r2', type: 'compensation', date: '2026-12-21', number: 'C1', lines: line(52125) }),
     party: { name: 'طرف' }, items, settings: { public: {} },
   });
-  assert.equal(textsOf(compensation).includes('المتبقي'), false);
+  assert.equal(textsOf(compensation).some((text) => text.startsWith('المتبقي:')), false);
 });

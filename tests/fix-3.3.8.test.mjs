@@ -54,9 +54,9 @@ test('statement same-day rows follow creation order, running balance sequential'
 
 test('statement totals are one definition in print plan and Excel, refund included', () => {
   const movements = [
-    { date: '2026-12-21', label: 'بيع', reference: 'S1', debit: 10000, credit: 0, balance: 10000 },
-    { date: '2026-12-21', label: 'مرتجع', reference: 'R1', debit: 0, credit: 5000, balance: 5000 },
-    { date: '2026-12-21', label: 'مسترد', reference: 'R1', debit: 2000, credit: 0, balance: 7000 },
+    { date: '2026-12-21', label: 'بيع', reference: 'S1', kind: 'sale', debit: 10000, credit: 0, balance: 10000 },
+    { date: '2026-12-21', label: 'مرتجع', reference: 'R1', kind: 'saleReturn', debit: 0, credit: 5000, balance: 5000 },
+    { date: '2026-12-21', label: 'مسترد', reference: 'R1', kind: 'paidNow', debit: 2000, credit: 0, balance: 7000 },
   ];
   const totals = { debit: 12000, credit: 5000 };
   const sheet = statementSheet({ party: { name: 'عميل' }, movements, opening: 0, closing: 7000, totals });
@@ -66,9 +66,11 @@ test('statement totals are one definition in print plan and Excel, refund includ
     party: { name: 'عميل', isCustomer: true }, movements, settings: { public: {} },
     period: '', opening: 0, closing: 7000, totals,
   });
+  // 3.3.18 reference cards: invoices 100, paid/refunded 20, returns 50, due 70;
+  // Excel keeps the debit/credit totals definition above.
   const text = JSON.stringify(plan);
-  assert.match(text, /120/);
-  assert.match(text, /70/);
+  assert.match(text, /100\.00/);
+  assert.match(text, /70\.00/);
 });
 
 test('treasury movements chronological with running balance and Arabic kinds', () => {

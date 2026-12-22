@@ -20,11 +20,19 @@ export const DIVISION_COLOR = {
   shared: '#082820',
 };
 
-const INK = '#12211c';
-const MUTED = '#5f6f6a';
-const LINE = '#dde6e2';
-const TINT = '#f2f7f5';
-const ZEBRA = '#fafcfb';
+// 3.3.18: the printed form follows the «صديقك المحاسبي» reference exactly
+// (DOC_STYLE): deep blue header rule and title, pale blue table head, zebra
+// rows, summary cards, dotted receiver signature. Colours/sizes below are
+// the reference CSS values scaled from 96dpi to this page's 200dpi (x2.083).
+const INK = '#000000';
+const MUTED = '#2c3e50';
+const LINE = '#aeb6bf';
+const TINT = '#d6e6f2';
+const ZEBRA = '#f2f3f4';
+export const DOC_BLUE = '#1a5276';
+export const DOC_TITLE = '#0b3a5b';
+const STMT_LINE = '#7f8c8d';
+const CARD_BORDER = '#5d6d7e';
 
 export function fontString(weight, size) {
   return `${weight} ${size}px Cairo, "Segoe UI", sans-serif`;
@@ -73,7 +81,7 @@ export function wrapText(text, maxWidth, font, measure) {
  * options: { measure, page, division }
  */
 export function createLayout({ measure = approximateMeasure, page = PAGE, division = 'consolidated', digits = 'western' } = {}) {
-  const accent = DIVISION_COLOR[division] || DIVISION_COLOR.consolidated;
+  const accent = DOC_BLUE;
   const contentWidth = page.width - page.margin * 2;
   const pages = [];
   let current = null;
@@ -130,8 +138,8 @@ export function createLayout({ measure = approximateMeasure, page = PAGE, divisi
       current.ops.push({ type: 'rect', x, y: top, width, height, fill, radius, stroke, lineWidth });
       return api;
     },
-    line({ x1 = page.margin, x2 = page.margin + contentWidth, y: top = y, color = LINE, width = 2 }) {
-      current.ops.push({ type: 'line', x1, x2, y: top, color, width });
+    line({ x1 = page.margin, x2 = page.margin + contentWidth, y: top = y, color = LINE, width = 2, dash = null }) {
+      current.ops.push({ type: 'line', x1, x2, y: top, color, width, dash });
       return api;
     },
     text(value, options = {}) {
@@ -190,7 +198,7 @@ export function createLayout({ measure = approximateMeasure, page = PAGE, divisi
      * A table with a header that repeats on every page and rows that never split.
      * columns: [{ key, label, width (fraction), align, render(row) }]
      */
-    table({ columns, rows, size = 30, headerSize = 31, padding = 14, minRowHeight = 52 }) {
+    table({ columns, rows, size = 31, headerSize = 31, padding = 21, minRowHeight = 58, statement = false }) {
       const total = columns.reduce((sum, column) => sum + (column.width || 1), 0);
       const widths = columns.map((column) => Math.round(((column.width || 1) / total) * contentWidth));
       const xs = [];
@@ -199,12 +207,15 @@ export function createLayout({ measure = approximateMeasure, page = PAGE, divisi
         cursorX -= width;
         xs.push(cursorX);
       }
-      const font = fontString(400, size);
+      const font = fontString(700, size);
       const headerFont = fontString(700, headerSize);
+      const rowLine = statement ? STMT_LINE : LINE;
+      const rowLineWidth = statement ? 4 : 3;
 
       const drawHeader = () => {
-        const height = 62;
+        const height = 66;
         current.ops.push({ type: 'rect', x: page.margin, y, width: contentWidth, height, fill: TINT, radius: 0 });
+        current.ops.push({ type: 'line', x1: page.margin, x2: page.margin + contentWidth, y, color: DOC_BLUE, width: 4 });
         columns.forEach((column, index) => {
           current.ops.push({
             type: 'text',
@@ -217,48 +228,148 @@ export function createLayout({ measure = approximateMeasure, page = PAGE, divisi
             align: column.align === 'left' ? 'left' : 'right',
           });
         });
-        current.ops.push({ type: 'line', x1: page.margin, x2: page.margin + contentWidth, y: y + height, color: LINE, width: 2 });
+        current.ops.push({ type: 'line', x1: page.margin, x2: page.margin + contentWidth, y: y + height, color: DOC_BLUE, width: 4 });
         y += height;
       };
 
-      ensure(62 + minRowHeight);
+      ensure(66 + minRowHeight);
       drawHeader();
       rows.forEach((row, rowIndex) => {
-        // Detail rows (an invoice's items under it in a statement) read as a
-        // quieter sub-line: smaller, muted, tighter, never zebra-striped.
-        const rowSize = row.detail ? Math.max(20, size - 5) : size;
-        const rowFont = row.detail ? fontString(400, rowSize) : font;
-        const rowMinHeight = row.detail ? Math.round(minRowHeight * 0.78) : minRowHeight;
         const cells = columns.map((column, index) => {
           const value = column.render ? column.render(row) : row[column.key];
           return {
             text: value === null || value === undefined ? '' : String(value),
-            lines: wrapText(value === null || value === undefined ? '' : String(value), widths[index] - padding * 2, rowFont, measure),
+            lines: wrapText(value === null || value === undefined ? '' : String(value), widths[index] - padding * 2, font, measure),
           };
         });
-        const height = Math.max(rowMinHeight, ...cells.map((cell) => cell.lines.length * Math.round(rowSize * 1.45) + padding * 1.2));
+        // Statement detail box (.stmt-det): the invoice's items inside the
+        // بيان cell, name bold then «qty × price = net ج», dashed separators,
+        // pale fill with a thick right rule. Display only.
+        const detailIndex = columns.findIndex((column) => column.detailBox);
+        const details = detailIndex >= 0 && Array.isArray(row.detailItems) ? row.detailItems : [];
+        const detailWidth = detailIndex >= 0 ? widths[detailIndex] - padding * 2 : 0;
+        const detailBlocks = details.map((detail) => ({
+          nameLines: wrapText(detail.name, detailWidth - 42, fontString(700, 33), measure),
+          calcLines: wrapText(detail.calc, detailWidth - 42, fontString(700, 31), measure),
+          extraLines: detail.extra ? wrapText(detail.extra, detailWidth - 42, fontString(700, 29), measure) : [],
+        }));
+        const detailHeight = details.length
+          ? 17 + detailBlocks.reduce((sum, block) => sum
+            + block.nameLines.length * 50 + block.calcLines.length * 50
+            + block.extraLines.length * 44 + 25, 0)
+          : 0;
+        const labelHeight = detailIndex >= 0
+          ? cells[detailIndex].lines.length * Math.round(size * 1.45) + (details.length ? 17 + detailHeight : 0)
+          : 0;
+        const height = Math.max(
+          minRowHeight,
+          labelHeight + padding * 1.2,
+          ...cells.map((cell, index) => (index === detailIndex
+            ? 0
+            : cell.lines.length * Math.round(size * 1.45) + padding * 1.2)),
+        );
         if (ensure(height)) drawHeader();
-        if (!row.detail && rowIndex % 2 === 1) {
+        if (rowIndex % 2 === 1) {
           current.ops.push({ type: 'rect', x: page.margin, y, width: contentWidth, height, fill: ZEBRA, radius: 0 });
         }
         cells.forEach((cell, index) => {
           const column = columns[index];
+          const color = column.color ? column.color(row) : INK;
           cell.lines.forEach((line, lineIndex) => {
             current.ops.push({
               type: 'text',
               x: column.align === 'left' ? xs[index] + padding : xs[index] + widths[index] - padding,
-              y: y + padding * 0.9 + Math.round(rowSize * 1.45) * (lineIndex + 0.75),
+              y: y + padding * 0.9 + Math.round(size * 1.45) * (lineIndex + 0.75),
               text: line,
-              font: rowFont,
-              size: rowSize,
-              color: row.detail ? '#5f6f6a' : INK,
+              font,
+              size,
+              color,
               align: column.align === 'left' ? 'left' : 'right',
             });
           });
         });
+        if (details.length) {
+          const boxX = xs[detailIndex] + padding;
+          const boxY = y + padding * 0.9 + cells[detailIndex].lines.length * Math.round(size * 1.45) + 17;
+          current.ops.push({ type: 'rect', x: boxX, y: boxY, width: detailWidth, height: detailHeight, fill: '#f2f6fa', radius: 8 });
+          current.ops.push({ type: 'rect', x: boxX + detailWidth - 8, y: boxY, width: 8, height: detailHeight, fill: DOC_TITLE, radius: 0 });
+          let cursor = boxY + 8;
+          detailBlocks.forEach((block, blockIndex) => {
+            const textX = boxX + detailWidth - 21;
+            block.nameLines.forEach((line) => {
+              current.ops.push({ type: 'text', x: textX, y: cursor + 38, text: line, font: fontString(700, 33), size: 33, color: INK, align: 'right' });
+              cursor += 50;
+            });
+            block.calcLines.forEach((line) => {
+              current.ops.push({ type: 'text', x: textX, y: cursor + 38, text: line, font: fontString(700, 31), size: 31, color: '#1c2833', align: 'right' });
+              cursor += 50;
+            });
+            block.extraLines.forEach((line) => {
+              current.ops.push({ type: 'text', x: textX, y: cursor + 34, text: line, font: fontString(700, 29), size: 29, color: '#8a4b00', align: 'right' });
+              cursor += 44;
+            });
+            cursor += 12;
+            if (blockIndex < detailBlocks.length - 1) {
+              current.ops.push({ type: 'line', x1: boxX + 21, x2: boxX + detailWidth - 21, y: cursor, color: STMT_LINE, width: 2, dash: [7, 7] });
+              cursor += 13;
+            }
+          });
+        }
         y += height;
+        current.ops.push({ type: 'line', x1: page.margin, x2: page.margin + contentWidth, y, color: rowLine, width: rowLineWidth });
       });
-      current.ops.push({ type: 'line', x1: page.margin, x2: page.margin + contentWidth, y, color: LINE, width: 2 });
+      return api;
+    },
+    /** Summary cards (.doc-summary): bordered rounded boxes, value over label. */
+    summaryCards(cards) {
+      if (!cards.length) return api;
+      const gap = 21;
+      const width = (contentWidth - gap * (cards.length - 1)) / cards.length;
+      const height = 128;
+      ensure(height + 33);
+      cards.forEach((card, index) => {
+        const x = page.margin + contentWidth - width - index * (width + gap);
+        current.ops.push({ type: 'rect', x, y, width, height, fill: '#ffffff', radius: 17, stroke: CARD_BORDER, lineWidth: 3 });
+        current.ops.push({ type: 'text', x: x + width / 2, y: y + 58, text: card.value, font: fontString(700, 42), size: 42, color: DOC_TITLE, align: 'center' });
+        current.ops.push({ type: 'text', x: x + width / 2, y: y + 104, text: card.label, font: fontString(700, 29), size: 29, color: '#2c3e50', align: 'center' });
+      });
+      y += height + 33;
+      return api;
+    },
+    /** Balance box (table.doc-bal): label cell tinted, value centred, on the left. */
+    balanceBox(rows) {
+      const width = 625;
+      const labelWidth = 333;
+      const rowHeight = 66;
+      const height = rows.length * rowHeight;
+      ensure(height + 33);
+      const x = page.margin;
+      rows.forEach((row, index) => {
+        const top = y + index * rowHeight;
+        current.ops.push({ type: 'rect', x: x + width - labelWidth, y: top, width: labelWidth, height: rowHeight, fill: TINT, radius: 0, stroke: DOC_TITLE, lineWidth: 3 });
+        current.ops.push({ type: 'rect', x, y: top, width: width - labelWidth, height: rowHeight, fill: '#ffffff', radius: 0, stroke: DOC_TITLE, lineWidth: 3 });
+        current.ops.push({ type: 'text', x: x + width - 25, y: top + 44, text: row.label, font: fontString(700, 33), size: 33, color: INK, align: 'right' });
+        current.ops.push({ type: 'text', x: x + (width - labelWidth) / 2, y: top + 45, text: row.value, font: fontString(700, 35), size: 35, color: INK, align: 'center' });
+      });
+      y += height + 33;
+      return api;
+    },
+    /** Document total (.doc-total): large, deep blue, on the left. */
+    docTotal(text) {
+      ensure(70);
+      current.ops.push({ type: 'text', x: page.margin, y: y + 46, text, font: fontString(700, 42), size: 42, color: DOC_TITLE, align: 'left' });
+      y += 70;
+      return api;
+    },
+    /** Receiver signature (.doc-signature): label right, dotted line under it,
+     *  pushed to the foot of the page like margin-top:auto in the reference. */
+    receiverSignature(label) {
+      const needed = 210;
+      if (y + needed > page.height - page.margin - footerReserved) startPage();
+      const top = Math.max(y + 60, page.height - page.margin - footerReserved - 190);
+      current.ops.push({ type: 'text', x: page.margin + contentWidth, y: top + 36, text: label, font: fontString(700, 33), size: 33, color: INK, align: 'right' });
+      current.ops.push({ type: 'line', x1: page.margin + contentWidth - 417, x2: page.margin + contentWidth, y: top + 150, color: '#717d7e', width: 2, dash: [2, 6] });
+      y = top + 170;
       return api;
     },
     /** A key/value box kept on one page. */
@@ -276,7 +387,7 @@ export function createLayout({ measure = approximateMeasure, page = PAGE, divisi
       });
       const height = prepared.reduce((sum, entry) => sum + entry.height, 0) + (title ? 56 : 0) + 26;
       ensure(height);
-      current.ops.push({ type: 'rect', x, y, width, height, fill: TINT, radius: 14 });
+      current.ops.push({ type: 'rect', x, y, width, height, fill: '#ffffff', radius: 17, stroke: CARD_BORDER, lineWidth: 3 });
       let cursor = y + 16;
       if (title) {
         current.ops.push({
@@ -305,7 +416,7 @@ export function createLayout({ measure = approximateMeasure, page = PAGE, divisi
       const width = (contentWidth - gap * (columns - 1)) / columns;
       labels.forEach((label, index) => {
         const x = page.margin + contentWidth - width - index * (width + gap);
-        current.ops.push({ type: 'line', x1: x, x2: x + width, y: y + 80, color: '#9fb2ab', width: 2 });
+        current.ops.push({ type: 'line', x1: x, x2: x + width, y: y + 80, color: '#717d7e', width: 2, dash: [2, 6] });
         current.ops.push({
           type: 'text', x: x + width, y: y + 130, text: label, font: fontString(400, 29), size: 29, color: MUTED, align: 'right',
         });
@@ -313,22 +424,30 @@ export function createLayout({ measure = approximateMeasure, page = PAGE, divisi
       y += height;
       return api;
     },
-    finish({ footerNote, brand = 'المستقبل للدواجن والأعلاف', pageLabel = 'صفحة' }) {
+    finish({ footerNote, brand = 'المستقبل للدواجن والأعلاف', brandLogo = null, pageLabel = 'صفحة' }) {
       const total = pages.length;
       pages.forEach((sheet, index) => {
         const footY = page.height - page.margin - 10;
-        sheet.ops.push({ type: 'line', x1: page.margin, x2: page.margin + contentWidth, y: footY - 46, color: LINE, width: 2 });
+        sheet.ops.push({ type: 'line', x1: page.margin, x2: page.margin + contentWidth, y: footY - 46, color: '#999999', width: 2 });
+        // Footer signature: the small Almustaqbal logo beside its name on the
+        // left (the reference footer side), page number on the right.
+        const logoSize = 46;
+        let brandX = page.margin;
+        if (brandLogo) {
+          sheet.ops.push({ type: 'image', x: brandX, y: footY - 38, width: logoSize, height: logoSize, source: brandLogo });
+          brandX += logoSize + 10;
+        }
         sheet.ops.push({
-          type: 'text', x: page.margin + contentWidth, y: footY, text: footerNote || '', font: fontString(400, 25), size: 25, color: MUTED, align: 'right',
+          type: 'text', x: brandX, y: footY, text: brand, font: fontString(700, 25), size: 25, color: '#444444', align: 'left',
         });
+        if (footerNote) {
+          sheet.ops.push({
+            type: 'text', x: page.margin + contentWidth / 2, y: footY, text: footerNote, font: fontString(700, 25), size: 25, color: '#444444', align: 'center',
+          });
+        }
         sheet.ops.push({
-          type: 'text', x: page.margin, y: footY, text: `${pageLabel} ${toWesternDigits(index + 1)} من ${toWesternDigits(total)}`, font: fontString(400, 25), size: 25, color: MUTED, align: 'left',
+          type: 'text', x: page.margin + contentWidth, y: footY, text: `${pageLabel} ${toWesternDigits(index + 1)} من ${toWesternDigits(total)}`, font: fontString(700, 25), size: 25, color: '#717d7e', align: 'right',
         });
-        sheet.ops.push({
-          type: 'text', x: page.margin + contentWidth / 2, y: footY, text: brand, font: fontString(700, 32), size: 32, color: accent, align: 'center',
-        });
-        // the accent line at the very top of the page
-        sheet.ops.unshift({ type: 'rect', x: 0, y: 0, width: page.width, height: 10, fill: accent, radius: 0 });
       });
       return { pages, division, accent };
     },
@@ -360,13 +479,32 @@ export function paintPages(ctx, plan, { page = PAGE } = {}) {
             ctx.fillRect(op.x, op.y, op.width, op.height);
           }
         }
+        if (op.stroke) {
+          ctx.strokeStyle = op.stroke;
+          ctx.lineWidth = op.lineWidth || 2;
+          if (op.radius) {
+            const r = op.radius;
+            ctx.beginPath();
+            ctx.moveTo(op.x + r, op.y);
+            ctx.arcTo(op.x + op.width, op.y, op.x + op.width, op.y + op.height, r);
+            ctx.arcTo(op.x + op.width, op.y + op.height, op.x, op.y + op.height, r);
+            ctx.arcTo(op.x, op.y + op.height, op.x, op.y, r);
+            ctx.arcTo(op.x, op.y, op.x + op.width, op.y, r);
+            ctx.closePath();
+            ctx.stroke();
+          } else {
+            ctx.strokeRect(op.x, op.y, op.width, op.height);
+          }
+        }
       } else if (op.type === 'line') {
         ctx.strokeStyle = op.color || LINE;
         ctx.lineWidth = op.width || 2;
+        ctx.setLineDash(op.dash || []);
         ctx.beginPath();
         ctx.moveTo(op.x1, op.y);
         ctx.lineTo(op.x2, op.y);
         ctx.stroke();
+        ctx.setLineDash([]);
       } else if (op.type === 'text') {
         ctx.font = op.font;
         ctx.fillStyle = op.color || INK;

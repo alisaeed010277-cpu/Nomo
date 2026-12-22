@@ -507,6 +507,20 @@ export async function openEditor(ctx, { type, existing, division }) {
             onChange: (value) => {
               line.qty3 = value || 0;
               updateTotals();
+              // 3.3.18: the conversion hint must follow the quantity as it is
+              // typed; it used to keep the render-time value («0 طن = 0 شيكارة»
+              // under a full ton) because qty changes never re-rendered lines.
+              if (line._hintNode && item) {
+                const chosen = unitsForItem(item).find((unit) => unit.name === line.unit);
+                if (chosen && !chosen.missing && chosen.source) {
+                  line._hintNode.textContent = t(
+                    chosen.source === 'bagsPerTon' ? 'documents.tonsHint' : 'documents.kilosHint',
+                    chosen.source === 'bagsPerTon'
+                      ? { tons: qtyPlain(line.qty3 || 0), bags: qtyPlain(toBaseQty3(item, line.qty3 || 0, line.unit)) }
+                      : { kilos: qtyPlain(line.qty3 || 0), bags: qtyPlain(toBaseQty3(item, line.qty3 || 0, line.unit)) },
+                  );
+                }
+              }
             },
           }),
         }),
@@ -562,18 +576,13 @@ export async function openEditor(ctx, { type, existing, division }) {
           lineCard.appendChild(el('p', { class: 'inline-error line-card__hint' },
             t(chosen.missing === 'bagsPerTon'
               ? 'documents.bagsPerTonMissing' : 'documents.packWeightMissing')));
-        } else if (chosen && chosen.source === 'bagsPerTon') {
-          lineCard.appendChild(el('p', { class: 'muted line-card__hint' },
-            t('documents.tonsHint', {
-              tons: qtyPlain(line.qty3 || 0),
-              bags: qtyPlain(toBaseQty3(item, line.qty3 || 0, line.unit)),
-            })));
-        } else if (chosen && chosen.source === 'packWeightKg') {
-          lineCard.appendChild(el('p', { class: 'muted line-card__hint' },
-            t('documents.kilosHint', {
-              kilos: qtyPlain(line.qty3 || 0),
-              bags: qtyPlain(toBaseQty3(item, line.qty3 || 0, line.unit)),
-            })));
+        } else if (chosen && chosen.source) {
+          line._hintNode = el('p', { class: 'muted line-card__hint' },
+            t(chosen.source === 'bagsPerTon' ? 'documents.tonsHint' : 'documents.kilosHint',
+              chosen.source === 'bagsPerTon'
+                ? { tons: qtyPlain(line.qty3 || 0), bags: qtyPlain(toBaseQty3(item, line.qty3 || 0, line.unit)) }
+                : { kilos: qtyPlain(line.qty3 || 0), bags: qtyPlain(toBaseQty3(item, line.qty3 || 0, line.unit)) }));
+          lineCard.appendChild(line._hintNode);
         }
       }
       linesNode.appendChild(lineCard);

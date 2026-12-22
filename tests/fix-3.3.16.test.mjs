@@ -162,9 +162,9 @@ test('printed footer signature is المستقبل للدواجن والأعلا
     movements, period: '', opening: 0, closing: 200000, totals: { debit: 0, credit: 200000 },
   });
   for (const page of plan.pages) {
-    const brand = page.ops.find((op) => op.type === 'text' && op.text === 'المستقبل للدواجن والأعلاف' && op.align === 'center');
+    const brand = page.ops.find((op) => op.type === 'text' && op.text === 'المستقبل للدواجن والأعلاف' && op.align === 'left');
     assert.ok(brand, 'footer signature present');
-    assert.equal(brand.size, 32);
+    assert.ok(page.ops.some((op) => op.type === 'image' && String(op.source).startsWith('data:image/png')), 'footer logo beside the name');
     assert.equal(page.ops.some((op) => op.type === 'text' && op.text === 'نمو'), false);
   }
 });

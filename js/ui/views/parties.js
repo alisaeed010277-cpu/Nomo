@@ -576,6 +576,7 @@ export function statementMovements({ party, role, documents, payments, dataset, 
       reference: document.number || '',
       debit: isDebit ? totals.total : 0,
       credit: isDebit ? 0 : totals.total,
+      kind: document.type,
       // 3.3.16: the invoice's items detailed under it, display only — the
       // totals and running balance below never read these lines.
       details: statementLineDetails(document, totals, itemById),
@@ -594,6 +595,7 @@ export function statementMovements({ party, role, documents, payments, dataset, 
         reference: document.number || '',
         debit: isDebit ? 0 : paidNow,
         credit: isDebit ? paidNow : 0,
+        kind: 'paidNow',
       });
     }
   }
@@ -617,6 +619,7 @@ export function statementMovements({ party, role, documents, payments, dataset, 
       reference: payment.number || '',
       debit: isCreditRow ? 0 : moved,
       credit: isCreditRow ? moved : 0,
+      kind: counted ? 'payment' : 'unclearedCheque',
     });
   }
   entries.sort((a, b) => {
