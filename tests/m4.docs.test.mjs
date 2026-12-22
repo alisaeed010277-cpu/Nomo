@@ -135,9 +135,10 @@ test('dates print as dd/mm/yyyy with western digits', () => {
 test('the invoice prints its own «المتبقي» in every state, and it is the same number the screen shows', () => {
   const summaryOf = (plan) => {
     const texts = plan.pages.flatMap((page) => page.ops.filter((op) => op.type === 'text').map((op) => op.text));
-    const line = texts.find((text) => text.startsWith('المتبقي:'));
-    assert.ok(line, 'the المتبقي label is printed');
-    return line.replace('المتبقي: ', '').replace(' جنيه', '');
+    // 3.3.19: المتبقي is a summary card — value text right before its label.
+    const index = texts.indexOf('المتبقي');
+    assert.ok(index > 0, 'the المتبقي card is printed');
+    return texts[index - 1];
   };
   const document = saleDocument(1); // one line: qty3 1000 × unitPrice 10000 / 1000 = 10000 piasters
   const total = '100.00';
@@ -175,7 +176,7 @@ test('returns print «المتبقي»; a compensation and a supplier credit not
     });
     const texts = plan.pages.flatMap((page) => page.ops.filter((op) => op.type === 'text').map((op) => op.text));
     const isReturn = type === 'saleReturn' || type === 'purchaseReturn';
-    assert.equal(texts.some((text) => text.startsWith('المتبقي:')), isReturn, `${type} remaining line`);
+    assert.equal(texts.includes('المتبقي'), isReturn, `${type} remaining card`);
     // the balance lines stay, and they are the ones that move on this document
     assert.ok(texts.includes('الرصيد السابق') && texts.includes('الرصيد الحالي'), `${type} keeps the balance lines`);
     // money is printed with directional marks around a negative value, so match the digits

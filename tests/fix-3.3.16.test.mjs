@@ -164,7 +164,7 @@ test('printed footer signature is المستقبل للدواجن والأعلا
   for (const page of plan.pages) {
     const brand = page.ops.find((op) => op.type === 'text' && op.text === 'المستقبل للدواجن والأعلاف' && op.align === 'left');
     assert.ok(brand, 'footer signature present');
-    assert.ok(page.ops.some((op) => op.type === 'image' && String(op.source).startsWith('data:image/png')), 'footer logo beside the name');
+    assert.ok(page.ops.some((op) => op.type === 'image' && String(op.source).startsWith('data:image/png;base64,')), 'footer logo beside the name');
     assert.equal(page.ops.some((op) => op.type === 'text' && op.text === 'نمو'), false);
   }
 });

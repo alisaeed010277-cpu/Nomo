@@ -707,7 +707,12 @@ export async function openEditor(ctx, { type, existing, division }) {
         // A line with an item but no quantity stays in the payload: dropping it here is what
         // made the form say «أضف سطراً واحداً على الأقل» over a line the user could see. It now
         // reaches validation and the message names the line that is missing the quantity.
-        lines: draft.lines.filter((line) => line.itemId),
+        // Strip editor-only fields (_hintNode is a DOM node): IndexedDB
+        // cannot clone it and the save died silently in 3.3.18.
+        lines: draft.lines.filter((line) => line.itemId).map((line) => {
+          const { _hintNode, ...clean } = line;
+          return clean;
+        }),
       };
       // Editing/creating a purchase, return or purchase return can push stock
       // below zero (goods already sold): warn and confirm, never hard-block a
@@ -789,7 +794,12 @@ export async function openEditor(ctx, { type, existing, division }) {
       }
     } catch (error) {
       const message = error && error.code ? t(error.code) : String(error && error.message ? error.message : error);
-      body.insertBefore(inlineError(message), body.firstChild);
+      const errorNode = inlineError(message);
+      body.insertBefore(errorNode, body.firstChild);
+      // A failed save must never look silent (3.3.18): toast it and bring
+      // the inline error into view wherever the sheet was scrolled.
+      toast(message, { tone: 'danger', duration: 6000 });
+      if (errorNode.scrollIntoView) errorNode.scrollIntoView({ block: 'start' });
       if (error && error.details && error.details.errors) {
         const list = el('ul', { class: 'error-list' });
         for (const item of error.details.errors) {

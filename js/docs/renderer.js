@@ -431,14 +431,14 @@ export function createLayout({ measure = approximateMeasure, page = PAGE, divisi
         sheet.ops.push({ type: 'line', x1: page.margin, x2: page.margin + contentWidth, y: footY - 46, color: '#999999', width: 2 });
         // Footer signature: the small Almustaqbal logo beside its name on the
         // left (the reference footer side), page number on the right.
-        const logoSize = 46;
+        const logoSize = 64;
         let brandX = page.margin;
         if (brandLogo) {
-          sheet.ops.push({ type: 'image', x: brandX, y: footY - 38, width: logoSize, height: logoSize, source: brandLogo });
-          brandX += logoSize + 10;
+          sheet.ops.push({ type: 'image', x: brandX, y: footY - 52, width: logoSize, height: logoSize, source: brandLogo });
+          brandX += logoSize + 12;
         }
         sheet.ops.push({
-          type: 'text', x: brandX, y: footY, text: brand, font: fontString(700, 25), size: 25, color: '#444444', align: 'left',
+          type: 'text', x: brandX, y: footY, text: brand, font: fontString(700, 29), size: 29, color: '#444444', align: 'left',
         });
         if (footerNote) {
           sheet.ops.push({

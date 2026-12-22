@@ -310,6 +310,22 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     document.dispatchEvent(new CustomEvent('pt:saved'));
   }
 
+  // 3.3.19: editor-only fields (keys starting with «_», e.g. the conversion
+  // hint's DOM node _hintNode added in 3.3.18) must never reach IndexedDB:
+  // a DOM node is not structured-cloneable, so the put threw DataCloneError
+  // and every feed document in طن/كيلو silently failed to save.
+  function sanitizeDocumentLines(lines) {
+    if (!Array.isArray(lines)) return lines;
+    return lines.map((line) => {
+      if (!line || typeof line !== 'object') return line;
+      const clean = {};
+      for (const [key, value] of Object.entries(line)) {
+        if (!key.startsWith('_')) clean[key] = value;
+      }
+      return clean;
+    });
+  }
+
   function stampCreate(data) {
     const timestamp = now();
     return {
@@ -646,7 +662,7 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
       documents: await list('documents'),
       options: { ...(input.__options || {}) },
     };
-    const payload = { ...input };
+    const payload = { ...input, lines: sanitizeDocumentLines(input.lines) };
     delete payload.__options;
     const validation = validateDocument(payload, context);
     if (!validation.ok) throw new StoreError('validation.documentInvalid', validation);
@@ -680,6 +696,7 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     const existing = await get('documents', id);
     if (!existing) throw new StoreError('validation.recordNotFound');
     const clean = { ...patch };
+    if (clean.lines !== undefined) clean.lines = sanitizeDocumentLines(clean.lines);
     delete clean.id;
     delete clean.division;
     delete clean.type;
