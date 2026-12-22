@@ -1628,6 +1628,43 @@ mergeMessages(messages, {
   }
 });
 
+// 3.3.15 UI fixes: blocked-screen branches, disabled-account badge, division
+// choice on a voucher opened from المجمّع, cheque action date, recurring
+// template edit/delete, and the expiry-threshold error.
+mergeMessages(messages, {
+  sync: {
+    blockedProtocolTitle: 'يلزم تحديث التطبيق للمتابعة',
+    blockedProtocolHint: 'الخادم يطلب نسخة أحدث من التطبيق، فتوقفت المزامنة حتى يتم التحديث. حدّث التطبيق ثم أعد المحاولة.',
+    blockedProtocolAction: 'تحديث الآن / إعادة التحميل',
+    blockedLogoTitle: 'الشعار أكبر من حد المزامنة',
+    blockedLogoHint: 'الشعار الحالي أكبر من الحد المسموح لمزامنته، فتوقفت المزامنة. صغّر الشعار أو غيّره من الإعدادات ثم أعد المزامنة.',
+    blockedLogoAction: 'فتح الإعدادات',
+    blockedDataSafe: 'كل البيانات الموجودة على هذا الجهاز باقية كما هي ولم تُمسح، والمزامنة متوقفة مؤقتاً حتى تُحل المشكلة.',
+  },
+  accounts: {
+    disabledBadge: 'معطّل — به رصيد',
+  },
+  payments: {
+    chooseDivision: 'القسم',
+    chooseDivisionHint: 'اختر القسم أولاً، وبعده اختر الطرف من عملاء أو موردي هذا القسم.',
+  },
+  cheque: {
+    bounceDate: 'تاريخ الارتداد',
+    cancelDate: 'تاريخ الإلغاء',
+    accountsLoading: 'جارٍ تحميل الحسابات، انتظر لحظة ثم اضغط تحصيل.',
+  },
+  expenses: {
+    editTemplate: 'تعديل القالب',
+    deleteTemplateTitle: 'حذف قالب متكرر',
+    deleteTemplateMessage: 'سيُحذف قالب «{category}» ولن يظهر في ترحيل الشهور القادمة. المصاريف التي رُحّلت منه قبل ذلك تبقى كما هي.',
+    templateDeleted: 'تم حذف القالب',
+    noTemplatesInDivisionHint: 'لا توجد قوالب لهذا القسم. قوالب الأقسام الأخرى والمشتركة تظهر في المجمّع.',
+  },
+  settings: {
+    expiryThresholdsInvalid: 'اكتب حدوداً صحيحة: أرقام أيام أكبر من صفر مفصولة بفاصلة، مثال: 30، 60، 90. لم يُحفظ شيء.',
+  },
+});
+
 function lookup(path) {
   const parts = String(path).split('.');
   let current = messages;

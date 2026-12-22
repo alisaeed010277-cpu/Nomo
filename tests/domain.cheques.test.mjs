@@ -54,7 +54,8 @@ test('the state machine allows only the documented transitions', () => {
   const directBounce = applyChequeAction(cleared, { action: 'bounce', date: '2026-02-01' });
   assert.equal(directBounce.ok, true);
   assert.equal(directBounce.patch.cheque.status, 'bounced');
-  assert.equal(directBounce.patch.cheque.clearedAccountId, null, 'the clearing account is released in the same write');
+  assert.equal(directBounce.patch.cheque.clearedAccountId, 'bank', '3.3.15: clearing account kept so the bank statement shows entry + reversal');
+  assert.equal(directBounce.patch.cheque.wasCleared, true);
   assert.equal(directBounce.patch.cheque.statusDate, '2026-02-01');
   // and once it bounced the same paper is never collected again
   const bounced = chequePayment({ cheque: directBounce.patch.cheque });

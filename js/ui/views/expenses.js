@@ -48,7 +48,9 @@ export async function render(ctx) {
     return dataset.expenses
       // a division screen shows that division's direct expenses only; shared ones live in المجمّع
       .filter((expense) => (division === 'consolidated' ? true : expense.scope === division))
-      .sort((a, b) => (a.date < b.date ? 1 : -1));
+      .sort((a, b) => String(b.date || '').localeCompare(String(a.date || ''))
+        || String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+        || String(b.id || '').localeCompare(String(a.id || '')));
   }
 
   function renderList() {
@@ -90,7 +92,14 @@ export async function render(ctx) {
   }
 
   function renderRecurring() {
-    const templates = dataset.recurringExpenseTemplates.slice().sort((a, b) => a.dayOfMonth - b.dayOfMonth);
+    // A division sees its own templates only; shared and other divisions' templates
+    // live in المجمّع, exactly like the expenses themselves.
+    const templates = dataset.recurringExpenseTemplates
+      .filter((template) => division === 'consolidated' || template.scope === division)
+      .slice()
+      .sort((a, b) => (a.dayOfMonth - b.dayOfMonth)
+        || String(a.createdAt || '').localeCompare(String(b.createdAt || ''))
+        || String(a.id || '').localeCompare(String(b.id || '')));
     bodyNode.appendChild(card({
       title: t('expenses.recurringTitle'),
       subtitle: t('expenses.recurringHint'),
@@ -104,16 +113,35 @@ export async function render(ctx) {
             { key: 'scope', label: t('reports.columns.scope') },
             { key: 'dayOfMonth', label: t('expenses.dayOfMonth'), align: 'end' },
             { key: 'amount', label: t('common.total'), align: 'end' },
+            { key: 'actions', label: '' },
           ],
           rows: templates,
           renderCell: (template, column) => {
             if (column.key === 'scope') return template.scope === 'shared' ? t('common.shared') : t(`divisions.${template.scope}`);
             if (column.key === 'dayOfMonth') return digits(template.dayOfMonth);
             if (column.key === 'amount') return money(template.amount);
+            if (column.key === 'actions') {
+              return frag(
+                button({
+                  label: t('common.edit'),
+                  size: 'sm',
+                  tone: 'ghost',
+                  onClick: () => openTemplateSheet(ctx, { division, settings, template }),
+                }),
+                button({
+                  label: t('common.delete'),
+                  size: 'sm',
+                  tone: 'ghost',
+                  onClick: () => deleteTemplateRow(ctx, template),
+                }));
+            }
             return template.category;
           },
         })
-        : emptyState({ title: t('expenses.noTemplates'), hint: t('expenses.noTemplatesHint') }),
+        : emptyState({
+          title: t('expenses.noTemplates'),
+          hint: division === 'consolidated' ? t('expenses.noTemplatesHint') : t('expenses.noTemplatesInDivisionHint'),
+        }),
     }));
   }
 
@@ -143,6 +171,25 @@ async function deleteExpenseRow(ctx, expense) {
   await ctx.store.deleteExpense(expense.id, EDIT_DELETE_PASSWORD);
   toast(t('expenses.deleted'), { tone: 'success' });
   ctx.rerender();
+}
+
+async function deleteTemplateRow(ctx, template) {
+  const confirmed = await confirmSheet({
+    title: t('expenses.deleteTemplateTitle'),
+    message: t('expenses.deleteTemplateMessage', { category: template.category }),
+    confirmLabel: t('common.delete'),
+    requirePassword: true,
+    tone: 'danger',
+  });
+  if (!confirmed) return;
+  try {
+    await ctx.store.remove('recurringExpenseTemplates', template.id, { confirmText: EDIT_DELETE_PASSWORD });
+    toast(t('expenses.templateDeleted'), { tone: 'success' });
+    ctx.rerender();
+  } catch (error) {
+    const message = error && error.code ? t(error.code) : String(error && error.message ? error.message : error);
+    toast(message, { tone: 'error' });
+  }
 }
 
 export async function openExpenseSheet(ctx, { division, settings }) {
@@ -223,9 +270,15 @@ export async function openExpenseSheet(ctx, { division, settings }) {
   });
 }
 
-async function openTemplateSheet(ctx, { division, settings }) {
+async function openTemplateSheet(ctx, { division, settings, template }) {
   const { store } = ctx;
-  const draft = { scope: division === 'consolidated' ? 'shared' : division, category: '', amount: 0, dayOfMonth: 1, accountId: null, active: true };
+  const draft = template
+    ? {
+      scope: template.scope, category: template.category, amount: template.amount,
+      dayOfMonth: template.dayOfMonth, accountId: template.accountId || null,
+      active: template.active !== false,
+    }
+    : { scope: division === 'consolidated' ? 'shared' : division, category: '', amount: 0, dayOfMonth: 1, accountId: null, active: true };
   const dataset = await store.loadDataset();
   const body = el('div', { class: 'stack' });
   const categoryNode = el('div');
@@ -257,13 +310,13 @@ async function openTemplateSheet(ctx, { division, settings }) {
     control: searchSelect({
       items: dataset.accounts.filter((account) => account.active !== false)
         .map((account) => ({ value: account.id, label: account.name, sub: account.kind === 'cash' ? t('accounts.cash') : t('accounts.bank') })),
-      value: null,
+      value: draft.accountId,
       placeholder: t('documents.chooseAccount'),
       onSelect: (value) => { draft.accountId = value; },
     }).node,
   }));
   openSheet({
-    title: t('expenses.newTemplate'),
+    title: t(template ? 'expenses.editTemplate' : 'expenses.newTemplate'),
     content: body,
     actions: [
       { label: t('common.cancel'), onClick: () => {} },
@@ -273,7 +326,8 @@ async function openTemplateSheet(ctx, { division, settings }) {
         closeOnClick: false,
         onClick: async () => {
           try {
-            await store.create('recurringExpenseTemplates', draft);
+            if (template) await store.update('recurringExpenseTemplates', template.id, draft);
+            else await store.create('recurringExpenseTemplates', draft);
             toast(t('expenses.templateSaved'), { tone: 'success' });
             closeTopSheet();
             ctx.rerender();

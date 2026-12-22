@@ -2,7 +2,7 @@
 // Purpose is accountability, not restriction: every user has full access, roles are not
 // shown, and the server refuses to disable the last active user.
 
-import { el, card, pageHeader, emptyState, button, inlineError, field, textInput } from '../components.js';
+import { el, card, pageHeader, emptyState, button, inlineError, field, textInput, listRow } from '../components.js';
 import { t } from '../../i18n/ar.js';
 import * as api from '../../sync/api.js';
 import { getSession } from '../../auth/session.js';
@@ -63,10 +63,13 @@ export async function render(ctx) {
 
   const users = response.users || [];
   state.limit = Number(response.limit) || 5;
-  // remember id -> name locally so documents and the audit trail can name the person
+  // Remember id -> name locally so documents and the audit trail can name the person.
+  // It lives in meta, not settings: it is a local display cache (never synced), and
+  // saving it into settings bumped the settings rev and wrote an audit row on every
+  // visit to this page. Readers merge meta over any legacy settings copy.
   const names = {};
   for (const user of users) names[user.id] = user.displayName || user.username;
-  await ctx.store.saveSettings('private', { userNames: names }).catch(() => {});
+  await ctx.store.setMeta('userNames', names).catch(() => {});
   holder.replaceChildren();
   const rows = el('div', { class: 'stack' });
   for (const user of users) {

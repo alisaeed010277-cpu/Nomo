@@ -31,21 +31,45 @@ export async function render(ctx) {
   const counts = await store.counts();
   const body = el('div', { class: 'stack' });
 
-  // --- business identity -------------------------------------------------
-  const nameInput = textInput({ value: settings.public.businessName, onInput: (value) => { settings.public.businessName = value; } });
-  const phoneInput = textInput({ value: settings.public.phone, dir: 'ltr', onInput: (value) => { settings.public.phone = value; } });
-  const addressInput = textInput({ value: settings.public.address, onInput: (value) => { settings.public.address = value; } });
-  const logoPreview = el('div', { class: 'logo-preview' });
-  const renderLogo = () => {
-    clear(logoPreview);
-    if (settings.public.logoDataUrl) {
-      logoPreview.appendChild(el('img', { src: settings.public.logoDataUrl, alt: t('settings.logo'), class: 'logo-preview__img' }));
-    } else {
-      logoPreview.appendChild(el('span', { class: 'muted' }, t('settings.noLogo')));
-    }
+  // --- company profile: ONE card, one draft, one save -------------------
+  // This used to be two cards editing the same public fields (business name,
+  // phone, address, logo) with different file accept lists; saving the first
+  // after changing the logo in the second wrote the stale logo back. Every
+  // public field now lives here, edits one draft, and saves once.
+  const draftPublic = { ...settings.public };
+  const profilePreview = el('div', { class: 'profile-preview' });
+  const renderProfilePreview = () => {
+    clear(profilePreview);
+    profilePreview.appendChild(el('div', { class: 'profile-preview__head' },
+      el('div', { class: 'profile-preview__text' },
+        el('strong', { class: 'profile-preview__name' }, draftPublic.businessName || t('app.name')),
+        draftPublic.activity ? el('span', { class: 'profile-preview__line' }, draftPublic.activity) : null,
+        draftPublic.phone ? el('span', { class: 'profile-preview__line' }, draftPublic.phone) : null,
+        draftPublic.address ? el('span', { class: 'profile-preview__line' }, draftPublic.address) : null),
+      draftPublic.logoDataUrl
+        ? el('img', { class: 'profile-preview__logo', src: draftPublic.logoDataUrl, alt: '' })
+        : el('img', { class: 'profile-preview__logo', src: './assets/logo.png', alt: '' })));
   };
-  renderLogo();
-  const logoInput = el('input', { type: 'file', accept: 'image/*', class: 'visually-hidden', id: 'logo-file-input' });
+  renderProfilePreview();
+  const profileField = (key, labelKey, options = {}) => field({
+    label: t(labelKey),
+    control: options.multiline
+      ? textArea({
+        value: draftPublic[key] || '',
+        onInput: (value) => { draftPublic[key] = value; },
+      })
+      : textInput({
+        value: draftPublic[key] || '',
+        dir: options.ltr ? 'ltr' : null,
+        placeholder: options.placeholder || null,
+        onInput: (value) => {
+          draftPublic[key] = value;
+          if (['businessName', 'activity', 'phone', 'address'].includes(key)) renderProfilePreview();
+        },
+      }),
+    hint: options.hint || null,
+  });
+  const logoInput = el('input', { type: 'file', accept: 'image/png,image/jpeg,image/webp', class: 'visually-hidden', id: 'logo-file-input' });
   const logoFileName = el('span', { class: 'file-picker__name' }, t('settings.noFileChosen'));
   const logoPicker = el('label', { class: 'file-picker', for: 'logo-file-input' },
     el('span', { class: 'file-picker__button' }, t('settings.chooseLogo')),
@@ -59,8 +83,8 @@ export async function render(ctx) {
     // becomes JPEG, and the result is capped well under the sync budget.
     try {
       const prepared = await prepareLogo(file);
-      settings.public.logoDataUrl = prepared.dataUrl;
-      renderLogo();
+      draftPublic.logoDataUrl = prepared.dataUrl;
+      renderProfilePreview();
     } catch (error) {
       const key = error && typeof error.message === 'string' && error.message.startsWith('logo.') ? error.message : 'logo.read';
       toast(t(key), { tone: 'danger' });
@@ -68,39 +92,58 @@ export async function render(ctx) {
   });
 
   body.appendChild(card({
-    title: t('settings.business'),
+    title: t('settings.companyProfile'),
+    subtitle: t('settings.companyProfileHint'),
     children: frag(
       el('div', { class: 'grid-2' },
-        field({ label: t('settings.businessName'), control: nameInput }),
-        field({ label: t('settings.phone'), control: phoneInput })),
-      field({ label: t('settings.address'), control: addressInput }),
+        profileField('businessName', 'settings.businessName'),
+        profileField('activity', 'settings.activity')),
+      el('div', { class: 'grid-2' },
+        profileField('phone', 'settings.phone', { ltr: true }),
+        profileField('whatsapp', 'settings.whatsapp', { ltr: true })),
+      profileField('address', 'settings.address'),
+      el('div', { class: 'grid-2' },
+        profileField('commercialRegister', 'settings.commercialRegister', { ltr: true }),
+        profileField('taxNumber', 'settings.taxNumber', { ltr: true })),
+      el('div', { class: 'grid-2' },
+        profileField('email', 'settings.email', { ltr: true }),
+        profileField('footerNote', 'settings.footerNote')),
+      profileField('invoiceTerms', 'settings.invoiceTerms', { multiline: true }),
+      el('div', { class: 'grid-2' },
+        profileField('signatureReceiver', 'settings.signatureReceiver'),
+        profileField('signatureAccountant', 'settings.signatureAccountant')),
       field({ label: t('settings.logo'), control: frag(logoInput, logoPicker), hint: t('settings.logoHint') }),
-      logoPreview,
       el('div', { class: 'row-actions' },
         button({
           label: t('settings.removeLogo'),
           tone: 'ghost',
           onClick: () => {
-            settings.public.logoDataUrl = '';
+            draftPublic.logoDataUrl = '';
             logoFileName.textContent = t('settings.noFileChosen');
-            renderLogo();
+            renderProfilePreview();
           },
         })),
+      profilePreview,
       el('div', { class: 'grid-2' },
-        field({
-          label: t('settings.homeName'),
-          control: textInput({ value: settings.public.homeName || '', placeholder: t('app.name'), onInput: (value) => { settings.public.homeName = value; } }),
-        }),
-        field({
-          label: t('settings.homeTagline'),
-          control: textInput({ value: settings.public.homeTagline || '', placeholder: t('app.tagline'), onInput: (value) => { settings.public.homeTagline = value; } }),
-        })),
+        profileField('homeName', 'settings.homeName', { placeholder: t('app.name') }),
+        profileField('homeTagline', 'settings.homeTagline', { placeholder: t('app.tagline') })),
       el('p', { class: 'muted' }, t('settings.homeHint')),
+      // The one control that owns «إظهار الرصيد السابق والحالي على الفاتورة»: it is a
+      // property of the printed sheet, so it sits with the company profile and writes
+      // the public row — the same row the print reads (js/docs/documents.js).
+      el('label', { class: 'checkbox' },
+        el('input', {
+          type: 'checkbox',
+          checked: draftPublic.showInvoiceBalances !== false,
+          onChange: (event) => { draftPublic.showInvoiceBalances = event.target.checked; },
+        }),
+        el('span', { class: 'checkbox__label' }, t('settings.invoiceBalances'))),
       el('div', { class: 'row-actions' },
         button({
           label: t('common.save'),
           onClick: async () => {
-            await store.saveSettings('public', settings.public);
+            await store.saveSettings('public', { ...draftPublic });
+            settings = await store.settings();
             toast(t('common.saved'), { tone: 'success' });
             ctx.app.reloadSettings();
             ctx.rerender();
@@ -228,120 +271,6 @@ export async function render(ctx) {
   renderBehaviour();
   body.appendChild(card({ title: t('settings.behaviour'), children: negativeNode }));
 
-  // --- M4 4.1: the company profile printed on every document --------------
-  const profileNode = el('div', { class: 'stack' });
-  const profilePreview = el('div', { class: 'profile-preview' });
-  const renderProfilePreview = () => {
-    clear(profilePreview);
-    const publicSettings = settings.public;
-    profilePreview.appendChild(el('div', { class: 'profile-preview__head' },
-      el('div', { class: 'profile-preview__text' },
-        el('strong', { class: 'profile-preview__name' }, publicSettings.businessName || t('app.name')),
-        publicSettings.activity ? el('span', { class: 'profile-preview__line' }, publicSettings.activity) : null,
-        publicSettings.phone ? el('span', { class: 'profile-preview__line' }, publicSettings.phone) : null,
-        publicSettings.address ? el('span', { class: 'profile-preview__line' }, publicSettings.address) : null),
-      publicSettings.logoDataUrl
-        ? el('img', { class: 'profile-preview__logo', src: publicSettings.logoDataUrl, alt: '' })
-        : el('img', { class: 'profile-preview__logo', src: './assets/logo.png', alt: '' })));
-  };
-  const renderProfile = () => {
-    clear(profileNode);
-    const fieldFor = (key, labelKey, options = {}) => field({
-      label: t(labelKey),
-      control: options.multiline
-        ? textArea({
-          value: settings.public[key] || '',
-          onInput: (value) => { draftPublic[key] = value; },
-        })
-        : textInput({
-          value: settings.public[key] || '',
-          dir: options.ltr ? 'ltr' : null,
-          onInput: (value) => {
-            draftPublic[key] = value;
-            if (key === 'businessName' || key === 'activity') {
-              settings.public[key] = value;
-              renderProfilePreview();
-            }
-          },
-        }),
-    });
-    profileNode.appendChild(el('div', { class: 'grid-2' },
-      fieldFor('businessName', 'settings.businessName'),
-      fieldFor('activity', 'settings.activity')));
-    profileNode.appendChild(el('div', { class: 'grid-2' },
-      fieldFor('phone', 'settings.phone', { ltr: true }),
-      fieldFor('whatsapp', 'settings.whatsapp', { ltr: true })));
-    profileNode.appendChild(fieldFor('address', 'settings.address'));
-    profileNode.appendChild(el('div', { class: 'grid-2' },
-      fieldFor('commercialRegister', 'settings.commercialRegister', { ltr: true }),
-      fieldFor('taxNumber', 'settings.taxNumber', { ltr: true })));
-    profileNode.appendChild(el('div', { class: 'grid-2' },
-      fieldFor('email', 'settings.email', { ltr: true }),
-      fieldFor('footerNote', 'settings.footerNote')));
-    profileNode.appendChild(fieldFor('invoiceTerms', 'settings.invoiceTerms', { multiline: true }));
-    profileNode.appendChild(el('div', { class: 'grid-2' },
-      fieldFor('signatureReceiver', 'settings.signatureReceiver'),
-      fieldFor('signatureAccountant', 'settings.signatureAccountant')));
-    // The one control that owns «إظهار الرصيد السابق والحالي على الفاتورة»: it is a property of
-    // the printed sheet, so it sits with the company profile and writes the public row — the
-    // same row the print reads (js/docs/documents.js). A second copy under «مدة الآجل» wrote the
-    // private row, which nothing read, so the toggle did nothing.
-    profileNode.appendChild(el('label', { class: 'checkbox' },
-      el('input', {
-        type: 'checkbox',
-        checked: settings.public.showInvoiceBalances !== false,
-        onChange: async (event) => {
-          await store.saveSettings('public', { showInvoiceBalances: event.target.checked });
-          settings = await store.settings();
-          toast(t('common.saved'), { tone: 'success' });
-        },
-      }),
-      el('span', { class: 'checkbox__label' }, t('settings.invoiceBalances'))));
-    const logoInput = el('input', {
-      type: 'file',
-      accept: 'image/png,image/jpeg,image/webp',
-      class: 'visually-hidden',
-      onChange: async (event) => {
-        const file = event.target.files && event.target.files[0];
-        if (!file) return;
-        try {
-          const logo = await prepareLogo(file);
-          await store.saveSettings('public', { logoDataUrl: logo.dataUrl });
-          settings = await store.settings();
-          renderProfilePreview();
-          toast(t('logo.saved'), { tone: 'success' });
-        } catch (error) {
-          toast(t(error && error.message ? error.message : 'logo.read'), { tone: 'error' });
-        }
-      },
-    });
-    profileNode.appendChild(field({
-      label: t('settings.logo'),
-      control: frag(
-        logoInput,
-        button({
-          label: t('settings.logo'),
-          tone: 'ghost',
-          onClick: () => logoInput.click(),
-        })),
-      hint: t('settings.logoHint'),
-    }));
-    profileNode.appendChild(profilePreview);
-    profileNode.appendChild(button({
-      label: t('common.save'),
-      onClick: async () => {
-        await store.saveSettings('public', { ...draftPublic });
-        settings = await store.settings();
-        renderProfilePreview();
-        toast(t('common.saved'), { tone: 'success' });
-      },
-    }));
-  };
-  const draftPublic = {};
-  renderProfilePreview();
-  renderProfile();
-  body.appendChild(card({ title: t('settings.companyProfile'), subtitle: t('settings.companyProfileHint'), children: profileNode }));
-
   // --- M3: credit terms, cheque timing, medicines expiry ------------------
   const m3Node = el('div', { class: 'stack' });
   const renderM3 = () => {
@@ -405,11 +334,19 @@ export async function render(ctx) {
       size: 'sm',
       onClick: async () => {
         const input = thresholdsInput;
-        const values = String(input && input.value ? input.value : '')
+        const tokens = String(input && input.value ? input.value : '')
           .split(/[,\s\u060C]+/)
-          .map((value) => Number(toWesternDigits(value).trim()))
-          .filter((value) => Number.isInteger(value) && value > 0 && value <= 3650);
-        if (!values.length) return;
+          .map((value) => toWesternDigits(value).trim())
+          .filter((value) => value !== '');
+        const values = tokens.map((value) => Number(value));
+        // A wrong or empty entry used to be swallowed silently, leaving the old
+        // thresholds in place with no word to the user. Say so and save nothing.
+        if (!values.length
+          || values.some((value) => !Number.isInteger(value) || value <= 0 || value > 3650)) {
+          toast(t('settings.expiryThresholdsInvalid'), { tone: 'error' });
+          input.focus();
+          return;
+        }
         await store.saveSettings('private', { nearExpiryThresholds: values.slice(0, 6) });
         settings = await store.settings();
         toast(t('common.saved'), { tone: 'success' });

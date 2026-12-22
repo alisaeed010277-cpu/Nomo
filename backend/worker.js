@@ -25,7 +25,7 @@
  * Every response carries serverTime so a device can measure its clock offset.
  */
 
-const WORKER_VERSION = '3.3.14';
+const WORKER_VERSION = '3.3.15';
 
 // ===== RULES-DATA BEGIN =====
 export const SYNC_LIMITS = {
@@ -848,6 +848,40 @@ async function clearFailures(env, key) {
   await dbRun(env, 'DELETE FROM login_attempts WHERE key = ?', key);
 }
 
+/* ------------------------------------------------------------ housekeeping */
+
+// Light periodic cleanup, piggybacked on login/push (no cron trigger is
+// configured): at most once an hour per isolate, bounded deletes, and a
+// failure here never fails the request that carried it. push_batches only
+// exist so a retried batch can replay its stored result — 30 days is far
+// beyond any retry. login_attempts rows go only when they are both stale
+// (30 days since the last failure) and no longer locking anyone: deleting
+// a row the moment its lock expires would reset the failure count and
+// weaken the escalating throttle.
+const HOUSEKEEPING_INTERVAL_MS = 60 * 60 * 1000;
+const HOUSEKEEPING_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+let lastHousekeepingAt = 0;
+
+async function housekeeping(env) {
+  const now = Date.now();
+  if (now - lastHousekeepingAt < HOUSEKEEPING_INTERVAL_MS) return;
+  lastHousekeepingAt = now;
+  const cutoff = new Date(now - HOUSEKEEPING_RETENTION_MS).toISOString();
+  try {
+    await env.DB.batch([
+      env.DB.prepare(
+        'DELETE FROM push_batches WHERE id IN (SELECT id FROM push_batches WHERE created_at < ? LIMIT 1000)',
+      ).bind(cutoff),
+      env.DB.prepare(
+        'DELETE FROM login_attempts WHERE key IN (SELECT key FROM login_attempts ' +
+          'WHERE last_at < ? AND (locked_until IS NULL OR locked_until < ?) LIMIT 1000)',
+      ).bind(cutoff, new Date(now).toISOString()),
+    ]);
+  } catch (error) {
+    console.error('nomo-sync housekeeping', error && error.message ? error.message : String(error));
+  }
+}
+
 /* ------------------------------------------------------------------- setup */
 
 function usernameKey(value) {
@@ -936,6 +970,7 @@ async function nextDeviceCode(env, workspaceId) {
 }
 
 async function handleLogin(env, request, cors) {
+  await housekeeping(env);
   const body = await readJson(request);
   const now = Date.now();
   const ip = request.headers.get('CF-Connecting-IP') || request.headers.get('X-Forwarded-For') || 'unknown-ip';
@@ -1196,30 +1231,76 @@ async function refuseOversoldSales(env, workspaceId, writes, existing) {
   const candidates = writes.filter((write) => write.store === 'documents' && write.body
     && (STOCK_EFFECT[write.body.type] || 0) !== 0);
   if (!candidates.length) return;
-  const rows = await dbAll(
-    env,
-    "SELECT store, id, body FROM records WHERE workspace_id = ? AND store IN ('items', 'documents')",
-    workspaceId,
-  );
+  // Only the items this batch can move need a timeline: the candidates' own
+  // lines, plus the lines of the stored version each candidate replaces (an
+  // edit that drops an item still changes that item's timeline). Reading
+  // every item and document in the workspace on every push made the check
+  // linear in the whole book; now the Worker only receives and parses the
+  // affected items and the documents that touch them. No link table and no
+  // migration: bodies are stored by this Worker via JSON.stringify, so a
+  // document that moves item X necessarily contains the exact substring
+  // `"itemId":"X"`, and instr() filters on it inside SQLite. The scan stays
+  // in the database engine; what drops to the affected set is the rows
+  // returned to the Worker and JSON-parsed here — the CPU/memory risk.
+  const affectedItemIds = new Set();
+  const collectItemIds = (body) => {
+    for (const line of (body && body.lines) || []) {
+      if (line && typeof line.itemId === 'string' && line.itemId) affectedItemIds.add(line.itemId);
+    }
+  };
+  for (const write of candidates) {
+    collectItemIds(write.body);
+    const storedRow = existing.get(`documents\u0000${write.body.id}`) || null;
+    if (storedRow) {
+      try { collectItemIds(JSON.parse(storedRow.body)); } catch { /* unparseable stored body: no lines to collect */ }
+    }
+  }
+  const affected = [...affectedItemIds];
   const items = new Map();
   const documents = new Map();
-  for (const row of rows) {
-    let body = null;
-    try { body = JSON.parse(row.body); } catch { body = null; }
-    if (!body) continue;
+  // Chunked so bound parameters stay well under D1's per-query limit.
+  const chunkSize = 50;
+  for (let index = 0; index < affected.length; index += chunkSize) {
+    const slice = affected.slice(index, index + chunkSize);
     // A deleted item stays known for the stock check: an old book can hold a
     // sale whose item was later deleted, and that history must still seed.
-    if (row.store === 'items') items.set(row.id, body);
-    else if (!body.deletedAt) documents.set(row.id, body);
+    const itemRows = await dbAll(
+      env,
+      `SELECT id, body FROM records WHERE workspace_id = ? AND store = 'items' AND id IN (${slice.map(() => '?').join(', ')})`,
+      workspaceId,
+      ...slice,
+    );
+    for (const row of itemRows) {
+      try {
+        const body = JSON.parse(row.body);
+        if (body) items.set(row.id, body);
+      } catch { /* skip an unparseable item body */ }
+    }
+    // Deleted documents are excluded in SQL, not after parsing.
+    const documentRows = await dbAll(
+      env,
+      "SELECT id, body FROM records WHERE workspace_id = ? AND store = 'documents' AND deleted_at IS NULL AND ("
+        + slice.map(() => 'instr(body, ?) > 0').join(' OR ') + ')',
+      workspaceId,
+      ...slice.map((itemId) => `"itemId":${JSON.stringify(itemId)}`),
+    );
+    for (const row of documentRows) {
+      try {
+        const body = JSON.parse(row.body);
+        if (body && !body.deletedAt) documents.set(row.id, body);
+      } catch { /* skip an unparseable document body */ }
+    }
   }
   // The book as it will stand if this whole batch lands: a purchase pushed in
   // the same batch as the sale it covers counts, wherever it sits in the batch
   // (seeding enqueues by store, not by date).
   for (const write of writes) {
-    if (write.store !== 'items' && write.store !== 'documents') continue;
-    if (write.store === 'items') items.set(write.body.id, write.body);
-    else if (write.body.deletedAt) documents.delete(write.body.id);
-    else documents.set(write.body.id, write.body);
+    if (write.store === 'items') {
+      if (affectedItemIds.has(write.body.id)) items.set(write.body.id, write.body);
+    } else if (write.store === 'documents') {
+      if (write.body.deletedAt) documents.delete(write.body.id);
+      else documents.set(write.body.id, write.body);
+    }
   }
   // Worst chronological negative depth per item, in replay order
   // (date, createdAt, id) — the same timeline the app enforces locally. A
@@ -1356,6 +1437,70 @@ async function refuseOversoldSales(env, workspaceId, writes, existing) {
   }
 }
 
+/**
+ * The stored push result. Current rows wrap the results with the counter
+ * value the batch itself reached (`{v:2, counter, results}` with a
+ * `seqOffset` per applied row), because the row is written inside the same
+ * DB.batch as the records — before the assigned seqs can be read back —
+ * and seq = counter - seqOffset reconstructs them exactly. Rows stored by
+ * older builds are a plain results array and replay as they are.
+ */
+function parseStoredPushResult(text) {
+  let parsed = null;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return [];
+  }
+  if (Array.isArray(parsed)) return parsed;
+  if (!parsed || !Array.isArray(parsed.results)) return [];
+  const counter = Number(parsed.counter);
+  return parsed.results.map((row) => {
+    const { seqOffset, ...rest } = row;
+    return {
+      ...rest,
+      seq: seqOffset === null || seqOffset === undefined || !Number.isFinite(counter)
+        ? (rest.seq ?? null)
+        : counter - seqOffset,
+    };
+  });
+}
+
+async function storedPushReplay(env, batchId, deviceId) {
+  const replay = await dbFirst(env, 'SELECT result FROM push_batches WHERE id = ? AND device_id = ?', batchId, deviceId);
+  return replay ? parseStoredPushResult(replay.result) : null;
+}
+
+function isUniqueConstraintError(error) {
+  const message = String((error && error.message) || error || '');
+  return /unique/i.test(message) && /constraint/i.test(message);
+}
+
+/**
+ * Rejects, in place, every write whose document number already belongs to a
+ * different stored document. Returns how many writes were removed.
+ */
+async function rejectDocumentClashes(env, workspaceId, writes) {
+  const candidates = writes
+    .filter((write) => write.docType && write.docNumber && write.division)
+    .map((write) => ({ id: write.body.id, division: write.division, docType: write.docType, docNumber: write.docNumber }));
+  if (!candidates.length) return 0;
+  const clashes = await findDocumentClashes(env, workspaceId, candidates);
+  let removed = 0;
+  for (let index = writes.length - 1; index >= 0; index -= 1) {
+    const write = writes[index];
+    if (!write.docType || !write.docNumber || !write.division) continue;
+    const clash = clashes.get(`${write.division}\u0000${write.docType}\u0000${write.docNumber}`);
+    if (!clash || clash === write.body.id) continue;
+    write.result.status = 'rejected';
+    write.result.reason = 'duplicate-document-number';
+    write.result.seq = null;
+    writes.splice(index, 1);
+    removed += 1;
+  }
+  return removed;
+}
+
 async function handlePush(env, request, actor, cors) {
   const raw = await request.text();
   if (raw.length > SYNC_LIMITS.maxPushBytes) throw new ApiError(413, 'payload-too-large', { maxBytes: SYNC_LIMITS.maxPushBytes });
@@ -1380,16 +1525,12 @@ async function handlePush(env, request, actor, cors) {
     throw new ApiError(413, 'too-many-changes', { maxChanges: SYNC_LIMITS.maxChangesPerPush });
   }
 
+  await housekeeping(env);
+
   // Idempotency: a replayed batch returns the stored result and touches nothing.
-  const replay = await dbFirst(env, 'SELECT result FROM push_batches WHERE id = ? AND device_id = ?', batchId, actor.device.id);
+  const replay = await storedPushReplay(env, batchId, actor.device.id);
   if (replay) {
-    let results = [];
-    try {
-      results = JSON.parse(replay.result);
-    } catch {
-      results = [];
-    }
-    return jsonResponse({ replay: true, results, workspaceId: actor.workspaceId }, 200, cors);
+    return jsonResponse({ replay: true, results: replay, workspaceId: actor.workspaceId }, 200, cors);
   }
 
   const now = Date.now();
@@ -1425,27 +1566,23 @@ async function handlePush(env, request, actor, cors) {
   }
 
   // Document numbers must be unique across the whole workspace, not only in this batch.
-  const documentCandidates = writes
-    .filter((write) => write.docType && write.docNumber && write.division)
-    .map((write) => ({ id: write.body.id, division: write.division, docType: write.docType, docNumber: write.docNumber }));
-  if (documentCandidates.length) {
-    const clashes = await findDocumentClashes(env, actor.workspaceId, documentCandidates);
-    for (let index = writes.length - 1; index >= 0; index -= 1) {
-      const write = writes[index];
-      if (!write.docType || !write.docNumber || !write.division) continue;
-      const clash = clashes.get(`${write.division}\u0000${write.docType}\u0000${write.docNumber}`);
-      if (!clash || clash === write.body.id) continue;
-      write.result.status = 'rejected';
-      write.result.reason = 'duplicate-document-number';
-      write.result.seq = null;
-      writes.splice(index, 1);
-    }
-  }
+  await rejectDocumentClashes(env, actor.workspaceId, writes);
 
   await refuseOversoldSales(env, actor.workspaceId, writes, existing);
 
-  if (writes.length || conflicts.length) {
-    const statements = [];
+  // Records, conflicts and the push_batches replay row land in ONE atomic
+  // DB.batch: a crash or dropped connection can no longer leave the writes
+  // applied but the batch unrecorded (which made a retry reprocess instead
+  // of replay). The stored result references the counter value inside the
+  // same transaction — see parseStoredPushResult.
+  //
+  // A document number claimed by another device between the clash check
+  // above and this batch makes the unique index refuse the whole batch.
+  // That is one row's problem, not a 500: re-check clashes against the book
+  // as it now stands, reject the clashing rows as duplicate-document-number,
+  // re-judge stock without them, and retry the rest.
+  for (let attempt = 0; ; attempt += 1) {
+    const statements = [env.DB.prepare("INSERT OR IGNORE INTO counter (id, value) VALUES ('seq', 0)")];
     if (writes.length) {
       // One counter bump for the whole batch, then each record takes its own value:
       // (counter after bump) - (n - 1 - i) = base + 1 + i, so every seq is unique and
@@ -1493,7 +1630,36 @@ async function handlePush(env, request, actor, cors) {
         nowIso(),
       ));
     }
-    await env.DB.batch(statements);
+    const offsetByResult = new Map(writes.map((write, index) => [write.result, writes.length - 1 - index]));
+    const storedResults = results.map((row) => ({
+      store: row.store,
+      id: row.id,
+      status: row.status,
+      // Applied rows get their seq from counter - seqOffset on replay;
+      // every other row (rejected, conflict-lost) keeps the seq it has now.
+      seq: offsetByResult.has(row) ? null : (row.seq ?? null),
+      seqOffset: offsetByResult.has(row) ? offsetByResult.get(row) : null,
+      reason: row.reason || null,
+      serverVersion: row.serverVersion || null,
+    }));
+    statements.push(env.DB.prepare(
+      'INSERT OR REPLACE INTO push_batches (id, workspace_id, device_id, created_at, result) VALUES (?, ?, ?, ?, '
+        + '\'{"v":2,"counter":\' || (SELECT value FROM counter WHERE id = \'seq\') || \',"results":\' || ? || \'}\')',
+    ).bind(batchId, actor.workspaceId, actor.device.id, nowIso(), JSON.stringify(storedResults)));
+    try {
+      await env.DB.batch(statements);
+      break;
+    } catch (error) {
+      if (!isUniqueConstraintError(error) || attempt >= 3) throw error;
+      // The same batch may have landed from a concurrent retry: replay it.
+      const landed = await storedPushReplay(env, batchId, actor.device.id);
+      if (landed) {
+        return jsonResponse({ replay: true, results: landed, workspaceId: actor.workspaceId }, 200, cors);
+      }
+      const removed = await rejectDocumentClashes(env, actor.workspaceId, writes);
+      if (!removed) throw error;
+      await refuseOversoldSales(env, actor.workspaceId, writes, existing);
+    }
   }
 
   // Read back the seq the server actually assigned to each applied record.
@@ -1506,15 +1672,6 @@ async function handlePush(env, request, actor, cors) {
   }
 
   const compact = results.map((row) => ({ store: row.store, id: row.id, status: row.status, seq: row.seq, reason: row.reason || null, serverVersion: row.serverVersion || null }));
-  await dbRun(
-    env,
-    'INSERT OR REPLACE INTO push_batches (id, workspace_id, device_id, created_at, result) VALUES (?, ?, ?, ?, ?)',
-    batchId,
-    actor.workspaceId,
-    actor.device.id,
-    nowIso(),
-    JSON.stringify(compact),
-  );
   return jsonResponse({ replay: false, results: compact, workspaceId: actor.workspaceId }, 200, cors);
 }
 

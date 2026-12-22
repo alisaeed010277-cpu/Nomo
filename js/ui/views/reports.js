@@ -6,12 +6,12 @@ import {
   slowMovingReport, nearExpiryReport, itemsWithoutCostReport, auditReport,
   chequesReport, incomeStatementReport as buildIncomeStatement, todaySummaryReport,
 } from '../../domain/reports.js';
-import { can } from '../../auth/permissions.js';
+import { can, canAny } from '../../auth/permissions.js';
 import { t } from '../../i18n/ar.js';
 import { buildLinesPlan } from '../../docs/documents.js';
 import { openDocumentPreview } from '../../docs/preview.js';
 import { reportFileName } from '../../docs/files.js';
-import { buildWorkbook } from '../../docs/xlsx.js';
+import { buildWorkbook, excelDate } from '../../docs/xlsx.js';
 import { money, qty, date as fmtDate, dateTime, digits, today, startOfMonth, endOfMonth, monthLabel } from '../format.js';
 import { el, frag, clear, pageHeader, card, button, field, textInput, emptyState, accordion, dataTable, periodRange, segmented, dateInput } from '../components.js';
 import { toast } from '../toast.js';
@@ -53,8 +53,16 @@ export async function render(ctx) {
   const state = { openId: null, period: 'month', from: '', to: '' };
   const bodyNode = el('div', { class: 'stack' });
 
-  const costDivision = division === 'consolidated' ? 'chicks' : division;
-  const canSeeCost = can('viewCostProfit', costDivision);
+  // In المجمّع the cost columns show when the user may see cost in any division,
+  // not only in chicks.
+  const canSeeCost = division === 'consolidated'
+    ? canAny('viewCostProfit')
+    : can('viewCostProfit', division);
+  // userNames lives in meta now; a legacy settings copy still counts underneath it
+  const userNames = {
+    ...(settings.private.userNames || {}),
+    ...((await store.getMeta('userNames', null)) || {}),
+  };
 
   function range() {
     return periodRange(state.period, state.from, state.to);
@@ -130,7 +138,7 @@ export async function render(ctx) {
         return buildIncomeStatement({ documents: dataset.documents, docCosts: derived.stock.docCosts, expenses: dataset.expenses, range: r, division });
       case 'audit':
         return auditReport({
-          auditLog: dataset.auditLog, range: r, division, userNames: settings.private.userNames || {},
+          auditLog: dataset.auditLog, range: r, division, userNames,
         });
       default:
         return { id, columns: [], rows: [], totals: {} };
@@ -197,7 +205,12 @@ export async function render(ctx) {
                 ? el('strong', {}, t('common.total'))
                 : (column.key === 'scope'
                   ? ''
-                  : (report.totals[column.key] !== undefined ? el('strong', {}, formatCell(report.totals[column.key], 'money')) : '')),
+                  : (report.totals[column.key] !== undefined
+                    ? el('strong', {}, formatCell(
+                      report.totals[column.key],
+                      (report.columns.find((entry) => entry.key === column.key) || {}).type || 'money',
+                    ))
+                    : '')),
             }))
             : null,
           renderCell: (row, column) => {
@@ -301,16 +314,32 @@ export async function render(ctx) {
           columns: report.columns.map((column) => ({
             label: t(column.labelKey),
             width: column.type === 'money' || column.type === 'number' || column.type === 'qty' ? 15 : 24,
-            type: column.type === 'money' || column.type === 'number' || column.type === 'qty' ? 'number' : 'text',
+            type: column.type === 'money' || column.type === 'number' || column.type === 'qty' || column.type === 'percent'
+              ? 'number'
+              : (column.type === 'date' || column.type === 'datetime' ? 'date' : 'text'),
           })),
           rows: report.rows.map((row) => report.columns.map((column) => {
             const value = row[column.key];
+            // a null figure (never sold, mixed-unit total) is '—', never 0
+            if (value === null || value === undefined) return { value: '—', type: 'text' };
             // Money is stored in piasters, quantities in thousandths and percent
             // in basis points: Excel gets pounds / units / percent, not raw store.
             if (column.type === 'money') return { value: Number(value || 0) / 100, type: 'number' };
             if (column.type === 'number') return { value: Number(value || 0), type: 'number' };
             if (column.type === 'qty') return { value: Number(value || 0) / 1000, type: 'number' };
             if (column.type === 'percent') return { value: Number(value || 0) / 100, type: 'number' };
+            // a real Excel date, not text that merely looks like one
+            if (column.type === 'date' || column.type === 'datetime') {
+              return { value: value ? excelDate(value) : '', type: 'date' };
+            }
+            if (column.type === 'bool') {
+              return { value: value === null || value === undefined ? '' : t(value ? 'common.yes' : 'common.no'), type: 'text' };
+            }
+            // the person's name, never a raw user id (audit rows already carry the
+            // name from userNames; local-owner is named by exportText)
+            if (column.key === 'user') {
+              return { value: userNames[value] || exportText(column, value, row), type: 'text' };
+            }
             return { value: exportText(column, value, row), type: 'text' };
           })),
           totals: report.totals && Object.keys(report.totals).length
@@ -318,6 +347,7 @@ export async function render(ctx) {
               if (index === 0) return t('common.total');
               if (!column.total) return '';
               const value = report.totals[column.key];
+              if (value === null || value === undefined) return '';
               if (column.type === 'money') return { value: Number(value || 0) / 100, type: 'number' };
               if (column.type === 'qty') return { value: Number(value || 0) / 1000, type: 'number' };
               if (column.type === 'percent') return { value: Number(value || 0) / 100, type: 'number' };
@@ -366,8 +396,15 @@ export async function render(ctx) {
 
   const periodSelector = el('div', { class: 'period-bar' });
   let periodSummaryNode = null;
+  const SNAPSHOT_REPORTS = ['stockValuation', 'itemsWithoutCost', 'cheques'];
+
   function refreshPeriodSummary() {
     if (!periodSummaryNode) return;
+    // an as-of report says «حتى تاريخ …», not a period it does not cover
+    if (state.openId) {
+      periodSummaryNode.textContent = effectivePeriod(state.openId).label;
+      return;
+    }
     const current = range();
     periodSummaryNode.textContent = t('reports.rangeSummary', { from: fmtDate(current.from), to: fmtDate(current.to) });
   }
@@ -377,6 +414,12 @@ export async function render(ctx) {
     clear(periodSelector);
     if (state.openId === 'todaySummary') {
       periodSelector.appendChild(el('p', { class: 'muted' }, t('reports.todayOnly')));
+      return;
+    }
+    // A snapshot report (stock valuation, items without cost, cheques) is a picture
+    // of now: a period selector above it would promise a filter it does not apply.
+    if (SNAPSHOT_REPORTS.includes(state.openId)) {
+      periodSelector.appendChild(el('p', { class: 'muted' }, t('reports.snapshotNow')));
       return;
     }
     periodSelector.appendChild(el('div', { class: 'period-bar__row' },
@@ -427,7 +470,9 @@ export async function render(ctx) {
         })));
     }
     periodSummaryNode = el('p', { class: 'period-bar__summary muted' },
-      t('reports.rangeSummary', { from: fmtDate(current.from), to: fmtDate(current.to) }));
+      state.openId
+        ? effectivePeriod(state.openId).label
+        : t('reports.rangeSummary', { from: fmtDate(current.from), to: fmtDate(current.to) }));
     periodSelector.appendChild(periodSummaryNode);
   }
 
@@ -449,10 +494,12 @@ function exportCsv(report, filename) {
     toast(t('reports.noExport'), { tone: 'warning' });
     return;
   }
-  const header = report.columns.map((column) => t(column.labelKey));
+  const header = report.columns.map((column) => csvText(t(column.labelKey)));
   const lines = [header.join(',')];
   for (const row of report.rows) {
-    lines.push(report.columns.map((column) => csvCell(column, row[column.key], row)).join(','));
+    lines.push(report.columns.map((column) => (column.type === 'bool'
+      ? csvText(row[column.key] === null || row[column.key] === undefined ? '' : t(row[column.key] ? 'common.yes' : 'common.no'))
+      : csvCell(column, row[column.key], row))).join(','));
   }
   // Every report with totals on screen ends its CSV with the same totals row,
   // under the same label as print and Excel.

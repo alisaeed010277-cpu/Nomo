@@ -17,6 +17,7 @@ import { openDocumentPreview } from '../../docs/preview.js';
 import { documentFileName } from '../../docs/files.js';
 import { toast } from '../toast.js';
 import { confirmNegativeTreasury } from '../treasury-warning.js';
+import { visibleDivisions } from '../../auth/permissions.js';
 
 export async function render(ctx) {
   const { store, route, container } = ctx;
@@ -25,9 +26,13 @@ export async function render(ctx) {
   const partyById = new Map(dataset.parties.map((party) => [party.id, party]));
   const payments = dataset.payments
     .filter((payment) => division === 'consolidated' || payment.division === division)
-    .sort((a, b) => (a.date < b.date ? 1 : -1));
+    .sort((a, b) => String(b.date || '').localeCompare(String(a.date || ''))
+      || String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+      || String(b.id || '').localeCompare(String(a.id || '')));
 
-  const newPayment = () => openPaymentSheet(ctx, { division: division === 'consolidated' ? 'chicks' : division });
+  // From المجمّع there is no division to inherit: the sheet asks for one instead
+  // of silently filing the voucher under chicks.
+  const newPayment = () => openPaymentSheet(ctx, { division });
 
   container.appendChild(pageHeader({
     title: t('nav.payments'),
@@ -145,8 +150,9 @@ export async function openPaymentSheet(ctx, { division, partyId, direction }) {
   const settings = await store.settings();
   // the allocation rows must use the same cheque rule as the party balance
   const chequeOptions = { chequeBalanceAt: settings.private.chequeBalanceAt };
+  const needsDivisionChoice = !division || division === 'consolidated';
   const draft = {
-    division,
+    division: needsDivisionChoice ? null : division,
     partyId: partyId || null,
     role: 'customer',
     direction: direction || 'in',
@@ -162,6 +168,32 @@ export async function openPaymentSheet(ctx, { division, partyId, direction }) {
   const body = el('div', { class: 'stack' });
   const allocationsNode = el('div', { class: 'stack' });
   let allocationSummary = null;
+
+  const divisionNode = el('div');
+  const renderDivisionChoice = () => {
+    clear(divisionNode);
+    if (!needsDivisionChoice) return;
+    const divisionName = (id) => (settings.private.divisionNames && settings.private.divisionNames[id])
+      || t(`divisions.${id}`);
+    divisionNode.appendChild(field({
+      label: t('payments.chooseDivision'),
+      control: segmented({
+        options: visibleDivisions().map((id) => ({ value: id, label: divisionName(id) })),
+        value: draft.division,
+        onChange: (value) => {
+          draft.division = value;
+          // the party and its allocations belonged to the previous division
+          draft.partyId = null;
+          draft.allocations = [];
+          allocationTouched = false;
+          renderDivisionChoice();
+          renderParty();
+          renderAllocations();
+        },
+      }),
+      hint: draft.division ? null : t('payments.chooseDivisionHint'),
+    }));
+  };
 
   // A receipt (سند تحصيل) comes from a customer, a payment voucher (سند سداد) goes to a
   // supplier, so the field and its picker follow the direction instead of saying «الطرف».
@@ -349,6 +381,7 @@ export async function openPaymentSheet(ctx, { division, partyId, direction }) {
     renderAllocationSummary();
   }
 
+  body.appendChild(divisionNode);
   body.appendChild(partyFieldNode);
   body.appendChild(field({ label: t('payments.direction'), control: directionNode }));
   body.appendChild(el('div', { class: 'grid-2' },
@@ -378,6 +411,7 @@ export async function openPaymentSheet(ctx, { division, partyId, direction }) {
   }));
   body.appendChild(field({ label: t('common.notes'), control: textArea({ value: draft.note, onInput: (value) => { draft.note = value; } }) }));
   body.appendChild(allocationsNode);
+  renderDivisionChoice();
   renderParty();
   renderDirection();
   renderMethod();
@@ -398,6 +432,7 @@ export async function openPaymentSheet(ctx, { division, partyId, direction }) {
         onClick: async () => {
           try {
             accountError = '';
+            if (!draft.division) throw new Error(t('validation.divisionRequired'));
             if (!draft.partyId) throw new Error(t('validation.partyRequired'));
             const isCheque = draft.method === 'cheque';
             if (!isCheque && !draft.accountId) {

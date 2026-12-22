@@ -8,7 +8,7 @@
 // reads payments accepts `options.chequeBalanceAt` ('receipt' | 'clearing').
 
 import { applyBasisPoints, distributeProportionally, lineTotal, divRoundHalfUp } from './money.js';
-import { chequeCountsForParty, isChequePayment, paymentAccountEffect, normaliseChequeMode } from './cheques.js';
+import { chequeCountsForParty, isChequePayment, isImmediateMethod, paymentAccountEffect, normaliseChequeMode } from './cheques.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -145,7 +145,9 @@ export function computePartyBalances({ parties, openingBalances, documents, paym
 
 /** Aging buckets: not due, 1-7, 8-30, 31-60, 61+ days overdue. */
 export function bucketFor(daysOverdue) {
-  if (daysOverdue <= 0) return 'notDue';
+  // A corrupt dueDate yields NaN, which used to fall through every comparison
+  // into d61plus; an unreadable date is not evidence of old debt.
+  if (!Number.isFinite(daysOverdue) || daysOverdue <= 0) return 'notDue';
   if (daysOverdue <= 7) return 'd1_7';
   if (daysOverdue <= 30) return 'd8_30';
   if (daysOverdue <= 60) return 'd31_60';
@@ -228,7 +230,10 @@ export function autoAllocate(openItems, amount) {
  */
 export function documentRemaining(document, payments, options = {}) {
   const totals = computeDocumentTotals(document);
-  const allocated = allocationsByDocument(payments, options).get(document.id) || 0;
+  // Callers in a loop may pass a ready allocationsByDocument(payments, options)
+  // map instead of rescanning every payment per invoice.
+  const allocatedMap = options.allocatedMap || allocationsByDocument(payments, options);
+  const allocated = allocatedMap.get(document.id) || 0;
   const paidNow = Math.trunc(document.paidNow || 0);
   return { total: totals.total, paidNow, allocated, remaining: totals.total - paidNow - allocated };
 }
@@ -248,7 +253,7 @@ export function documentReturnCredit(document, documents, payments, options = {}
   const returnType = document.type === 'sale' ? 'saleReturn'
     : document.type === 'purchase' ? 'purchaseReturn' : null;
   if (!returnType) return { linked: 0, unallocated: 0 };
-  const allocated = allocationsByDocument(payments, options);
+  const allocated = options.allocatedMap || allocationsByDocument(payments, options);
   let linked = 0;
   let unallocated = 0;
   for (const row of documents || []) {
@@ -312,11 +317,15 @@ export function planAllocationRepair({ partyId, role, documents, payments, openi
       rev: Math.trunc(payment.rev || 0),
       number: payment.number || '',
       date: payment.date || '',
+      createdAt: String(payment.createdAt || ''),
       free,
       existing,
     });
   }
-  money.sort((a, b) => (a.date === b.date ? 0 : a.date < b.date ? -1 : 1));
+  // Chronological like every other ledger reading (date, createdAt), with the
+  // id as the final tiebreak so same-instant vouchers spread deterministically.
+  money.sort((a, b) => compareChronological(a, b)
+    || (String(a.paymentId) < String(b.paymentId) ? -1 : String(a.paymentId) > String(b.paymentId) ? 1 : 0));
   const rows = [];
   let left = 0;
   for (const payment of money) {
@@ -426,14 +435,18 @@ export function computeAging({ partyId, role, documents, payments, openingBalanc
     allocatedOfPayment.set(payment.id, pointed);
   }
   // Every opening row counts: a merge/restore can leave two rows for the same
-  // party and role, and the balance sums them all — aging must too.
-  const openings = (openingBalances || []).filter((row) => row.partyId === partyId && row.role === role);
+  // party and role, and the balance sums them all — aging must too. Except in a
+  // historical reading: an opening struck AFTER asOf did not exist yet then,
+  // exactly like the documents and payments filtered by asOfDate above.
+  const openingDateOf = (row) => String(row.date || row.createdAt || '').slice(0, 10) || asOfDate;
+  const openings = (openingBalances || []).filter((row) => row.partyId === partyId && row.role === role
+    && openingDateOf(row) <= asOfDate);
   for (const opening of openings) {
     if (Math.trunc(opening.amount || 0) <= 0) continue;
     // An opening balance is due from the day it was struck: the day he wrote it down, or the
     // date on the row when one was recorded. Never 1970, which made a month of debt read as
     // twenty thousand days overdue.
-    const openingDate = String(opening.date || opening.createdAt || '').slice(0, 10) || asOf;
+    const openingDate = openingDateOf(opening);
     items.push({
       kind: 'opening',
       documentId: opening.id,
@@ -489,8 +502,13 @@ export function computeAging({ partyId, role, documents, payments, openingBalanc
     if (payment.partyId !== partyId || payment.role !== role) continue;
     if (String(payment.date || '') > asOfDate) continue;
     if (!chequeCountsForParty(payment, mode)) continue;
-    const amount = Math.max(0, Math.trunc(payment.amount || 0) + Math.trunc(payment.discount || 0) - (allocatedOfPayment.get(payment.id) || 0));
     const isCredit = role === 'customer' ? payment.direction === 'in' : payment.direction === 'out';
+    // The settlement discount only settles debt on the credit side (a customer
+    // collection / a supplier payment) — computePartyBalances ignores it on a
+    // refund voucher, so aging must too, or the two totals drift apart.
+    const amount = Math.max(0, Math.trunc(payment.amount || 0)
+      + (isCredit ? Math.trunc(payment.discount || 0) : 0)
+      - (allocatedOfPayment.get(payment.id) || 0));
     credit += isCredit ? amount : -amount;
   }
   // An invoice is settled by money pointed at it, not by leftover credit: the party's
@@ -550,7 +568,13 @@ export function computeAging({ partyId, role, documents, payments, openingBalanc
   const detail = [];
   for (const item of items) {
     if (item.remaining <= 0) continue;
-    const dueTime = new Date(`${item.dueDate}T00:00:00Z`).getTime();
+    let dueTime = new Date(`${item.dueDate}T00:00:00Z`).getTime();
+    if (!Number.isFinite(dueTime)) {
+      // Corrupt dueDate: fall back to the document's own date, then to asOf
+      // (not due) — never NaN into the 61+ bucket.
+      dueTime = new Date(`${String(item.date || '').slice(0, 10)}T00:00:00Z`).getTime();
+      if (!Number.isFinite(dueTime)) dueTime = asOfTime;
+    }
     const daysOverdue = Math.floor((asOfTime - dueTime) / DAY_MS);
     const bucket = bucketFor(daysOverdue);
     buckets[bucket] += item.remaining;
@@ -602,7 +626,7 @@ export function computeSupplierDues({ parties, documents, payments, openingBalan
     for (const item of aging.items) {
       if (item.kind !== 'document') continue;
       const dueTime = new Date(`${item.dueDate}T00:00:00Z`).getTime();
-      const daysLeft = Math.floor((dueTime - asOfTime) / DAY_MS);
+      const daysLeft = Number.isFinite(dueTime) ? Math.floor((dueTime - asOfTime) / DAY_MS) : 0;
       const row = {
         partyId: party.id,
         name: party.name,
@@ -637,9 +661,35 @@ export function computeAccountBalances({ accounts, documents, payments, transfer
     return movements.get(accountId);
   };
   for (const payment of payments || []) {
+    const isCheque = isChequePayment(payment);
+    const cheque = isCheque ? payment.cheque : null;
+    if (cheque && cheque.status === 'bounced' && cheque.wasCleared && cheque.clearedAccountId) {
+      // Bounced AFTER clearing: the money really landed and really left again.
+      // Two movements — arrival on the clearing day, reversal on the bounce
+      // day — so a historical statement keeps both instead of the clearing
+      // vanishing retroactively. Legacy rows may lack clearedDate (it was not
+      // recorded before 3.3.15); then the arrival is dated at the bounce day
+      // too, which at least keeps the pair visible and netting to zero.
+      const amount = Math.trunc(payment.amount || 0);
+      const signed = payment.direction === 'in' ? amount : -amount;
+      const kind = payment.direction === 'in' ? 'chequeIn' : 'chequeOut';
+      const base = {
+        createdAt: String(payment.createdAt || ''),
+        kind,
+        refId: payment.id,
+        partyId: payment.partyId,
+        division: payment.division,
+      };
+      ensure(cheque.clearedAccountId).push({
+        ...base, seq: seq++, date: cheque.clearedDate || cheque.statusDate || payment.date, amount: signed,
+      });
+      ensure(cheque.clearedAccountId).push({
+        ...base, seq: seq++, date: cheque.statusDate || payment.date, amount: -signed, bounced: true,
+      });
+      continue;
+    }
     const effect = paymentAccountEffect(payment);
     if (!effect) continue;
-    const isCheque = isChequePayment(payment);
     ensure(effect.accountId).push({
       date: effect.date,
       createdAt: String(payment.createdAt || ''),
@@ -654,6 +704,10 @@ export function computeAccountBalances({ accounts, documents, payments, transfer
   for (const document of documents || []) {
     const paidNow = Math.trunc(document.paidNow || 0);
     if (!paidNow || !document.paidAccountId) continue;
+    // Same rule as treasury's documentPaidNowFlows: a legacy invoice whose
+    // paidNow method is 'cheque' never put cash in an account, so the account
+    // statement and the day figures must both leave it out.
+    if (!isImmediateMethod(document.paidMethod || 'cash')) continue;
     let signed = 0;
     if (document.type === 'sale') signed = paidNow;
     else if (document.type === 'purchase') signed = -paidNow;

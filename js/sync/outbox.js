@@ -30,15 +30,30 @@ export async function listPending(db) {
     const key = `${row.store}\u0000${row.recordId}`;
     const existing = groups.get(key);
     if (!existing) {
-      groups.set(key, { firstAt: row.at || '', latest: row, firstId: row.id });
+      groups.set(key, { firstAt: row.at || '', latest: row, firstId: row.id, ids: [row.id] });
       continue;
     }
-    if (String(row.at || '') >= String(existing.latest.at || '')) existing.latest = row;
+    existing.ids.push(row.id);
+    // rev first, at only as the tiebreak: two edits inside the same
+    // millisecond share an `at`, and the higher rev is the newer body.
+    const rowRev = Number(row.rev) || 0;
+    const latestRev = Number(existing.latest.rev) || 0;
+    if (rowRev > latestRev
+      || (rowRev === latestRev && String(row.at || '') >= String(existing.latest.at || ''))) {
+      existing.latest = row;
+    }
     if (String(row.at || '') < existing.firstAt) existing.firstAt = row.at || '';
   }
   return [...groups.values()]
     .sort((left, right) => (left.firstAt < right.firstAt ? -1 : left.firstAt > right.firstAt ? 1 : 0))
-    .map((group) => group.latest);
+    .map((group) => {
+      // A queue written before the one-row-per-record rule can hold older
+      // duplicate rows under other keys. Name them on the row that gets
+      // sent so markSent can clear them by key too, without ever reading
+      // the whole queue to find them.
+      const supersededIds = group.ids.filter((id) => id !== group.latest.id);
+      return supersededIds.length ? { ...group.latest, supersededIds } : group.latest;
+    });
 }
 
 export async function listRejected(db) {
@@ -47,41 +62,53 @@ export async function listRejected(db) {
 }
 
 /**
- * Removes the acknowledged rows, and any older row still queued for the same record: the
- * server has just taken the newest body, so an earlier one for that record is obsolete and
- * must never be sent afterwards (a queue written before this rule can hold both).
+ * Removes the acknowledged rows. Each queue row's key is stable
+ * (`${store}\u0000${recordId}`), so only the sent rows are read, by key —
+ * never the whole queue: on a first seed of thousands of records, draining
+ * batch by batch must stay proportional to the batch, not the queue.
  */
 export async function markSent(db, rows) {
-  const sent = (rows || []).filter((row) => row && row.id);
+  const sent = (rows || []).filter((row) => row && (row.id || (row.store && row.recordId)));
   if (!sent.length) return 0;
-  // The queue row for a record keeps a stable id, so an edit made while this
-  // batch was in flight REPLACES the row with a newer rev. Deleting by id
-  // would silently drop that edit from the queue and it would never reach the
-  // server. Only rows at or below the rev actually sent are acknowledged;
-  // a newer rev stays queued for the next round.
+  // An edit made while this batch was in flight REPLACES the row under the
+  // same key with a newer rev. Deleting by key alone would silently drop
+  // that edit from the queue and it would never reach the server. Only a
+  // row at or below the rev actually sent is acknowledged; a newer rev
+  // stays queued for the next round.
   const sentRevByKey = new Map();
   for (const row of sent) {
-    const key = `${row.store}\u0000${row.recordId}`;
-    sentRevByKey.set(key, Math.max(sentRevByKey.get(key) || 0, Number(row.rev) || 0));
+    const rev = Number(row.rev) || 0;
+    if (row.id) sentRevByKey.set(row.id, Math.max(sentRevByKey.get(row.id) || 0, rev));
+    if (row.store && row.recordId) {
+      const key = `${row.store}\u0000${row.recordId}`;
+      sentRevByKey.set(key, Math.max(sentRevByKey.get(key) || 0, rev));
+    }
+    for (const id of row.supersededIds || []) {
+      sentRevByKey.set(id, Math.max(sentRevByKey.get(id) || 0, rev));
+    }
   }
   await db.tx([OUTBOX_STORE], 'readwrite', async (tx) => {
-    const all = await tx.getAll(OUTBOX_STORE);
-    for (const row of all) {
-      if (row.rejected) continue;
-      const sentRev = sentRevByKey.get(`${row.store}\u0000${row.recordId}`);
-      if (sentRev === undefined) continue;
+    for (const [key, sentRev] of sentRevByKey) {
+      const row = await tx.get(OUTBOX_STORE, key);
+      if (!row || row.rejected) continue;
       if ((Number(row.rev) || 0) <= sentRev) await tx.remove(OUTBOX_STORE, row.id);
     }
   });
   return sent.length;
 }
 
-/** Keeps a rejected row, flagged with the server's reason, for the owner to act on. */
+/**
+ * Keeps a rejected row, flagged with the server's reason, for the owner to
+ * act on. Reads only the rejected rows themselves, by their stable key.
+ */
 export async function markRejected(db, rows, reason) {
   const list = Array.isArray(rows) ? rows : [rows];
   await db.tx([OUTBOX_STORE], 'readwrite', async (tx) => {
     for (const row of list) {
-      const existing = await tx.get(OUTBOX_STORE, row.id);
+      if (!row) continue;
+      const key = row.id || (row.store && row.recordId ? `${row.store}\u0000${row.recordId}` : null);
+      if (!key) continue;
+      const existing = await tx.get(OUTBOX_STORE, key);
       if (!existing) continue;
       // Same race as markSent: an edit made while the batch was in flight
       // replaced this row with a newer rev. Flagging it rejected would trap

@@ -8,7 +8,7 @@ import { t } from '../../i18n/ar.js';
 import { money, date as fmtDate, today } from '../format.js';
 import {
   el, frag, clear, pageHeader, card, button, field, textInput, numberInput,
-  searchSelect, emptyState, dataTable, segmented, kpiCard, dateInput, afterSave,
+  searchSelect, emptyState, dataTable, segmented, kpiCard, dateInput, afterSave, chip,
 } from '../components.js';
 import { openSheet, closeTopSheet } from '../sheet.js';
 import { toast } from '../toast.js';
@@ -21,9 +21,20 @@ export async function render(ctx) {
   const division = route.division;
   const dataset = await store.loadDataset();
   const derived = await store.derived();
-  const accounts = dataset.accounts
-    .filter((account) => account.active !== false)
+  const allAccounts = dataset.accounts
+    .slice()
     .sort((a, b) => a.name.localeCompare(b.name, 'ar'));
+  const accounts = allAccounts.filter((account) => account.active !== false);
+  // A disabled account that still holds money is still treasury money (treasury.js):
+  // it stays in the total and stays visible with a badge, so the figure here can be
+  // traced to the account holding it instead of silently vanishing.
+  const balanceOf = (account) => {
+    const entry = derived.accountBalances.accounts.get(account.id);
+    return entry ? entry.balance : Math.trunc(account.openingBalance || 0);
+  };
+  const disabledWithBalance = allAccounts
+    .filter((account) => account.active === false && balanceOf(account) !== 0);
+  const shownAccounts = [...accounts, ...disabledWithBalance];
 
   if (division !== 'consolidated') {
     container.appendChild(pageHeader({ title: t('treasury.title'), subtitle: t('treasury.onlyConsolidated') }));
@@ -34,7 +45,7 @@ export async function render(ctx) {
     return;
   }
 
-  const totals = accountTotals(derived.accountBalances, accounts);
+  const totals = accountTotals(derived.accountBalances, dataset.accounts);
   const figures = todayFigures({ documents: dataset.documents, payments: dataset.payments, asOf: today() });
 
   container.appendChild(pageHeader({
@@ -52,7 +63,7 @@ export async function render(ctx) {
     kpiCard({ label: t('treasury.chequesReceivedToday'), value: money(figures.chequesReceivedToday), hint: t('treasury.movementsHint') }),
     kpiCard({ label: t('treasury.chequesIssuedToday'), value: money(figures.chequesIssuedToday) })));
 
-  if (accounts.length === 0) {
+  if (shownAccounts.length === 0) {
     container.appendChild(emptyState({
       title: t('accounts.emptyTitle'),
       hint: t('accounts.emptyHint'),
@@ -62,13 +73,15 @@ export async function render(ctx) {
     return;
   }
 
-  for (const account of accounts) {
+  for (const account of shownAccounts) {
     const entry = derived.accountBalances.accounts.get(account.id) || { balance: 0, movements: [], opening: 0, inflows: 0, outflows: 0 };
     const recent = entry.movements.slice().reverse().slice(0, 30);
     container.appendChild(card({
       title: account.name,
       subtitle: t(KIND_LABEL[account.kind] || 'accounts.cash'),
-      actions: el('strong', { class: `card__amount${entry.balance < 0 ? ' text-negative' : ''}` }, money(entry.balance)),
+      actions: frag(
+        account.active === false ? chip(t('accounts.disabledBadge'), 'warning') : null,
+        el('strong', { class: `card__amount${entry.balance < 0 ? ' text-negative' : ''}` }, money(entry.balance))),
       children: frag(
         el('div', { class: 'account-summary' },
           el('span', {}, `${t('accounts.opening')}: ${money(entry.opening)}`),

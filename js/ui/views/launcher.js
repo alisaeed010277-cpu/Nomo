@@ -12,38 +12,66 @@ import { today } from '../format.js';
 import { navigate, routeFor } from '../../router.js';
 
 /**
- * What is actually late in one division, counted one per document so the number means
- * «how many things are overdue», not «how many parties are annoyed»: open customer
- * invoices past their due date + open supplier invoices past theirs + pending cheques
- * whose date has passed. Things that are only *due soon* are the dashboard's job.
+ * What is actually late, counted one per document so the number means «how many
+ * things are overdue», not «how many parties are annoyed»: open customer invoices
+ * past their due date + open supplier invoices past theirs + pending cheques whose
+ * date has passed. Things that are only *due soon* are the dashboard's job.
+ *
+ * One pass for every tile: documents, payments and opening balances are grouped
+ * by party once, each party's aging runs on its own rows only, and the
+ * consolidated badge is the sum over all parties — never a second full scan.
+ * (The old shape ran computeAging over the whole book per party, per tile.)
  */
-function overdueInvoices(dataset, parties, role, asOf, options) {
-  let count = 0;
-  for (const party of parties) {
-    if (role === 'supplier' && !party.isSupplier) continue;
-    if (role === 'customer' && !party.isCustomer) continue;
-    const aging = computeAging({
-      partyId: party.id,
-      role,
-      documents: dataset.documents,
-      payments: dataset.payments,
-      openingBalances: dataset.openingBalances,
-      asOf,
-    }, options);
-    count += aging.items.filter((item) => item.kind === 'document' && item.daysOverdue > 0).length;
+export function urgentAlertCounts(dataset, chequeOptions) {
+  const asOf = today();
+  const options = chequeOptions || {};
+  const counts = { consolidated: 0 };
+  for (const division of DIVISION_IDS) counts[division] = 0;
+
+  const groupByParty = (rows) => {
+    const map = new Map();
+    for (const row of rows || []) {
+      if (!row || !row.partyId) continue;
+      if (!map.has(row.partyId)) map.set(row.partyId, []);
+      map.get(row.partyId).push(row);
+    }
+    return map;
+  };
+  const documentsByParty = groupByParty(dataset.documents);
+  const paymentsByParty = groupByParty(dataset.payments);
+  const openingsByParty = groupByParty(dataset.openingBalances);
+
+  for (const party of dataset.parties || []) {
+    let overdue = 0;
+    for (const role of ['customer', 'supplier']) {
+      if (role === 'customer' && !party.isCustomer) continue;
+      if (role === 'supplier' && !party.isSupplier) continue;
+      const aging = computeAging({
+        partyId: party.id,
+        role,
+        documents: documentsByParty.get(party.id) || [],
+        payments: paymentsByParty.get(party.id) || [],
+        openingBalances: openingsByParty.get(party.id) || [],
+        asOf,
+      }, options);
+      overdue += aging.items.filter((item) => item.kind === 'document' && item.daysOverdue > 0).length;
+    }
+    if (overdue) {
+      counts.consolidated += overdue;
+      if (party.division !== 'consolidated' && counts[party.division] !== undefined) counts[party.division] += overdue;
+    }
   }
-  return count;
+
+  const cheques = chequeAlerts(dataset.payments || [], asOf);
+  for (const row of [...cheques.received.overdue, ...cheques.issued.overdue]) {
+    counts.consolidated += 1;
+    if (row.division !== 'consolidated' && counts[row.division] !== undefined) counts[row.division] += 1;
+  }
+  return counts;
 }
 
 export function urgentAlertCount(dataset, division, chequeOptions) {
-  const scope = (row) => division === 'consolidated' || row.division === division;
-  const asOf = today();
-  const parties = dataset.parties.filter(scope);
-  const options = chequeOptions || {};
-  const customers = overdueInvoices(dataset, parties, 'customer', asOf, options);
-  const suppliers = overdueInvoices(dataset, parties, 'supplier', asOf, options);
-  const cheques = chequeAlerts(dataset.payments.filter(scope), asOf);
-  return customers + suppliers + cheques.received.overdue.length + cheques.issued.overdue.length;
+  return urgentAlertCounts(dataset, chequeOptions)[division] || 0;
 }
 
 const TILE_IMAGE = {
@@ -105,16 +133,17 @@ export async function render(ctx) {
   const chequeOptions = settings ? { chequeBalanceAt: settings.private.chequeBalanceAt } : {};
   const divisionName = (id) => (settings && settings.private.divisionNames && settings.private.divisionNames[id])
     || t(`divisions.${id}`);
+  let alertCounts = {};
+  if (dataset) {
+    try {
+      alertCounts = urgentAlertCounts(dataset, chequeOptions);
+    } catch {
+      alertCounts = {};
+    }
+  }
   for (const division of launcherTiles()) {
     const isConsolidated = division === 'consolidated';
-    let badge = 0;
-    if (dataset) {
-      try {
-        badge = urgentAlertCount(dataset, division, chequeOptions);
-      } catch {
-        badge = 0;
-      }
-    }
+    const badge = alertCounts[division] || 0;
     grid.appendChild(el('button', {
       type: 'button',
       class: `tile tile--${division}`,

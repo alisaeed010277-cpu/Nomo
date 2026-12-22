@@ -1,14 +1,21 @@
 // Cheques: the state machine, the party-balance effect and the treasury effect.
 // A cheque lives on the payment record as a nested object:
-//   payment.cheque = { number, bankName, dueDate, status, statusDate, clearedAccountId }
+//   payment.cheque = { number, bankName, dueDate, status, statusDate, clearedAccountId,
+//                      clearedDate, wasCleared }
+// clearedDate/clearedAccountId remember where the money landed when it cleared;
+// they survive a later bounce (with wasCleared) so the account statement can show
+// the money arriving on clearedDate and leaving again on the bounce day, instead
+// of the clearing vanishing retroactively.
 // status is pending | cleared | bounced | cancelled. Nothing is ever deleted.
 //
 // Owner's rules (brief 3.5, open item 1):
 //   a) party balance: the cheque counts from its payment date while pending or cleared;
 //      it stops counting when bounced or cancelled (the debt comes back). With the
 //      setting on 'التحصيل' it counts only once cleared.
-//   b) treasury: a cheque touches an account only when cleared, on statusDate, in
-//      clearedAccountId. Pending, bounced and cancelled never touch any account.
+//   b) treasury: a cheque touches an account only when cleared, on clearedDate, in
+//      clearedAccountId. Pending and cancelled never touch any account. A cheque
+//      that bounced AFTER clearing keeps both movements (in on clearedDate, back
+//      out on the bounce statusDate); see computeAccountBalances in ledger.js.
 //   c) status changes are normal edits (rev bump, audit row, synced).
 //   d) pending -> cleared (تحصيل/صرف) | bounced | cancelled; cleared -> pending (undo) |
 //      bounced (the bounce is recorded in ONE write, so the money never sits in the treasury
@@ -55,8 +62,11 @@ export function paymentAccountEffect(payment) {
     return { accountId: payment.accountId, date: payment.date, amount: signed };
   }
   const cheque = payment.cheque;
+  // A bounced-after-clearing cheque has TWO account movements (arrival +
+  // reversal), which this single-effect helper cannot express; it returns null
+  // and computeAccountBalances generates both. See ledger.js.
   if (cheque.status !== 'cleared' || !cheque.clearedAccountId) return null;
-  return { accountId: cheque.clearedAccountId, date: cheque.statusDate || payment.date, amount: signed };
+  return { accountId: cheque.clearedAccountId, date: cheque.clearedDate || cheque.statusDate || payment.date, amount: signed };
 }
 
 /** True when a payment is money actually received/paid in cash terms (for "today" figures). */
@@ -96,18 +106,35 @@ export function applyChequeAction(payment, { action, date, accountId } = {}) {
     if (!date) return { ok: false, error: 'validation.dateRequired' };
     return {
       ok: true,
-      patch: { cheque: { ...cheque, status: 'cleared', statusDate: date, clearedAccountId: accountId } },
+      patch: { cheque: { ...cheque, status: 'cleared', statusDate: date, clearedDate: date, clearedAccountId: accountId, wasCleared: false } },
     };
   }
   if (action === 'bounce' || action === 'cancel') {
     if (!ALLOWED_TRANSITIONS[current] || !ALLOWED_TRANSITIONS[current].includes(action === 'bounce' ? 'bounced' : 'cancelled')) {
       return { ok: false, error: 'cheque.badTransition' };
     }
+    if (action === 'bounce' && current === 'cleared') {
+      // Money had actually landed: the bounce day is a real account movement,
+      // so it needs its date, and the clearing (date + account) is kept, not
+      // erased — the statement shows the arrival and the reversal.
+      if (!date) return { ok: false, error: 'validation.dateRequired' };
+      return {
+        ok: true,
+        patch: {
+          cheque: {
+            ...cheque,
+            status: 'bounced',
+            statusDate: date,
+            clearedDate: cheque.clearedDate || cheque.statusDate || null,
+            clearedAccountId: cheque.clearedAccountId || null,
+            wasCleared: true,
+          },
+        },
+      };
+    }
     return {
       ok: true,
-      // wasCleared remembers money had actually landed, so the bounce day can
-      // show it leaving again in the day figures.
-      patch: { cheque: { ...cheque, status: action === 'bounce' ? 'bounced' : 'cancelled', statusDate: date || null, clearedAccountId: null, wasCleared: current === 'cleared' } },
+      patch: { cheque: { ...cheque, status: action === 'bounce' ? 'bounced' : 'cancelled', statusDate: date || null, clearedAccountId: null, clearedDate: null, wasCleared: false } },
     };
   }
   if (action === 'undo') {
@@ -118,7 +145,7 @@ export function applyChequeAction(payment, { action, date, accountId } = {}) {
     if (!ALLOWED_TRANSITIONS[current] || !ALLOWED_TRANSITIONS[current].includes('pending')) {
       return { ok: false, error: 'cheque.badTransition' };
     }
-    return { ok: true, patch: { cheque: { ...cheque, status: 'pending', statusDate: null, clearedAccountId: null } } };
+    return { ok: true, patch: { cheque: { ...cheque, status: 'pending', statusDate: null, clearedAccountId: null, clearedDate: null, wasCleared: false } } };
   }
   return { ok: false, error: 'cheque.unknownAction' };
 }

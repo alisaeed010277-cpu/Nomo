@@ -3,7 +3,7 @@
 
 import { DIVISION_IDS, DOCUMENT_TYPE_ROLE, divisionSuffix, itemDisplayName } from '../config/divisions.js';
 import { computeDocumentTotals, computeAging, buildStatement, computePartyBalances, balanceEffect, compareChronological } from './ledger.js';
-import { inRange, computeProfit, incomeStatement } from './profit.js';
+import { inRange, computeProfit, incomeStatement, netSalesByMonth } from './profit.js';
 import { divRoundHalfUp } from './money.js';
 import { costPerBaseUnit, expiryReport as buildExpiryReport } from './stock.js';
 import { todayFigures } from './treasury.js';
@@ -22,6 +22,18 @@ function emptyTotals(columns) {
 
 function sumInto(totals, row) {
   for (const key of Object.keys(totals)) totals[key] += Math.trunc(row[key] || 0);
+  return totals;
+}
+
+/**
+ * A quantity total across mixed units (كتكوت + شيكارة + عبوة in المجمّع) is a
+ * meaningless number: null it so the screen prints «—» instead. Only rows that
+ * actually carry quantity decide; a zero row of another unit changes nothing.
+ */
+function nullMixedUnitQtyTotal(rows, totals) {
+  if (!('qty3' in totals)) return totals;
+  const units = new Set(rows.filter((row) => row.qty3).map((row) => row.unit || ''));
+  if (units.size > 1) totals.qty3 = null;
   return totals;
 }
 
@@ -56,7 +68,10 @@ export function salesAndPurchasesReport({ documents, range, division, type, part
       partyId: document.partyId,
       division: document.division,
       items: docTotals.lines.length,
-      subtotal: docTotals.subtotal,
+      // Gross before every discount, so subtotal - discount = total holds on
+      // the printed row even for legacy invoices with a line discount
+      // (docTotals.subtotal is already net of the line discount).
+      subtotal: docTotals.subtotal + docTotals.lineDiscountTotal,
       discount: docTotals.discountTotal,
       total: docTotals.total,
       paidNow: money(document.paidNow),
@@ -80,7 +95,7 @@ export function itemProfitabilityReport({ items, documents, docCosts, range, div
   const byItem = new Map();
   for (const item of items || []) {
     if (division && division !== 'consolidated' && item.division !== division) continue;
-    byItem.set(item.id, { name: itemDisplayName(item), itemId: item.id, division: item.division, qty3: 0, revenue: 0, cost: 0, profit: 0, margin: 0 });
+    byItem.set(item.id, { name: itemDisplayName(item), itemId: item.id, division: item.division, unit: item.baseUnit, qty3: 0, revenue: 0, cost: 0, profit: 0, margin: 0 });
   }
   for (const document of documents || []) {
     if (division && division !== 'consolidated' && document.division !== division) continue;
@@ -105,7 +120,7 @@ export function itemProfitabilityReport({ items, documents, docCosts, range, div
   rows.sort((a, b) => b.profit - a.profit);
   const totals = emptyTotals(columns);
   rows.forEach((row) => sumInto(totals, row));
-  return { id: 'item-profitability', columns, rows, totals };
+  return { id: 'item-profitability', columns, rows, totals: nullMixedUnitQtyTotal(rows, totals) };
 }
 
 function divRoundUpBp(part, whole) {
@@ -296,7 +311,10 @@ export function partySummaryReport({ parties, documents, payments, openingBalanc
       entry.cashIn += cash;
     } else {
       entry.returns += total;
-      entry.cashOut += cash;
+      // Only a real return hands cash back. A legacy compensation / purchase
+      // credit carrying paidNow never moved the balance (balanceEffect ignores
+      // it), so counting it here broke opening + net - settled = ending.
+      if (document.type === 'saleReturn' || document.type === 'purchaseReturn') entry.cashOut += cash;
     }
   }
 
@@ -358,7 +376,7 @@ export function supplierDuesReport({ parties, documents, payments, openingBalanc
     for (const item of aging.items) {
       if (item.kind !== 'document') continue;
       const dueTime = new Date(`${item.dueDate}T00:00:00Z`).getTime();
-      const days = Math.floor((dueTime - asOfTime) / DAY_MS);
+      const days = Number.isFinite(dueTime) ? Math.floor((dueTime - asOfTime) / DAY_MS) : 0;
       rows.push({ number: item.number, party: party.name, partyId: party.id, division: party.division, dueDate: item.dueDate, days, remaining: item.remaining });
     }
   }
@@ -468,7 +486,7 @@ export function stockValuationReport({ items, itemState, division, includeCost }
   rows.sort((a, b) => (b.value || 0) - (a.value || 0));
   const totals = includeCost ? emptyTotals(columns) : {};
   if (includeCost) rows.forEach((row) => sumInto(totals, row));
-  return { id: 'stock-valuation', columns: includeCost ? columns : columns.slice(0, 2), rows, totals };
+  return { id: 'stock-valuation', columns: includeCost ? columns : columns.slice(0, 2), rows, totals: nullMixedUnitQtyTotal(rows, totals) };
 }
 
 export function slowMovingReport({ items, documents, itemState, division, asOf, days = 60 }) {
@@ -482,7 +500,9 @@ export function slowMovingReport({ items, documents, itemState, division, asOf, 
   const asOfTime = new Date(`${asOf}T00:00:00Z`).getTime();
   const lastSale = new Map();
   for (const document of documents || []) {
-    if (document.type !== 'sale') continue;
+    // A draft (or deleted) sale never sold anything; it must not make a
+    // never-sold item look recently sold.
+    if (document.type !== 'sale' || document.status === 'draft' || document.deletedAt) continue;
     for (const line of document.lines || []) {
       const current = lastSale.get(line.itemId);
       if (!current || document.date > current) lastSale.set(line.itemId, document.date);
@@ -491,17 +511,20 @@ export function slowMovingReport({ items, documents, itemState, division, asOf, 
   const rows = [];
   for (const item of items || []) {
     if (division && division !== 'consolidated' && item.division !== division) continue;
+    if (item.tracksStock === false) continue;
     const state = itemState.get(item.id);
     if (!state || state.qty3 <= 0) continue;
     const date = lastSale.get(item.id) || null;
     const daysIdle = date ? Math.floor((asOfTime - new Date(`${date}T00:00:00Z`).getTime()) / DAY_MS) : null;
     if (date && daysIdle < days) continue;
-    rows.push({ itemId: item.id, name: itemDisplayName(item), division: item.division, qty3: state.qty3, lastSale: date, days: daysIdle === null ? -1 : daysIdle, value: state.valuePiasters });
+    // Never sold: days is null (the table prints «—» beside a «—» last-sale),
+    // not a -1 the reader has to decode.
+    rows.push({ itemId: item.id, name: itemDisplayName(item), division: item.division, unit: item.baseUnit, qty3: state.qty3, lastSale: date, days: daysIdle, value: state.valuePiasters });
   }
-  rows.sort((a, b) => (b.days === -1 ? 9999 : b.days) - (a.days === -1 ? 9999 : a.days));
+  rows.sort((a, b) => (b.days === null ? 999999 : b.days) - (a.days === null ? 999999 : a.days));
   const totals = emptyTotals(columns);
   rows.forEach((row) => sumInto(totals, row));
-  return { id: 'slow-moving', columns, rows, totals };
+  return { id: 'slow-moving', columns, rows, totals: nullMixedUnitQtyTotal(rows, totals) };
 }
 
 /**
@@ -525,12 +548,12 @@ export function nearExpiryReport({ items, expiry, asOf, division, thresholds }) 
   const rows = [
     ...data.near.map((row) => ({ ...row, group: 'reports.expiry.near' })),
     ...data.expired.map((row) => ({ ...row, group: 'reports.expiry.expired' })),
-    ...data.undated.map((row) => ({ itemId: row.itemId, name: row.name, expiry: null, daysLeft: null, qty3: row.qty3, group: 'reports.expiry.undated' })),
-    ...data.unallocated.map((row) => ({ itemId: row.itemId, name: row.name, expiry: null, daysLeft: null, qty3: row.qty3, group: 'reports.expiry.unallocated' })),
+    ...data.undated.map((row) => ({ itemId: row.itemId, name: row.name, expiry: null, daysLeft: null, qty3: row.qty3, unit: row.unit, group: 'reports.expiry.undated' })),
+    ...data.unallocated.map((row) => ({ itemId: row.itemId, name: row.name, expiry: null, daysLeft: null, qty3: row.qty3, unit: row.unit, group: 'reports.expiry.unallocated' })),
   ];
   const totals = emptyTotals(columns);
   rows.forEach((row) => sumInto(totals, row));
-  return { id: 'near-expiry', columns, rows, totals, meta: { thresholds: data.thresholds } };
+  return { id: 'near-expiry', columns, rows, totals: nullMixedUnitQtyTotal(rows, totals), meta: { thresholds: data.thresholds } };
 }
 
 /** Received and issued cheques by status, with due dates. */
@@ -567,30 +590,48 @@ export function chequesReport({ payments, parties, division, direction, status }
   }
   rows.sort((a, b) => (a.dueDate === b.dueDate ? 0 : a.dueDate < b.dueDate ? -1 : 1));
   const totals = emptyTotals(columns);
-  rows.forEach((row) => sumInto(totals, row));
+  // One rule everywhere (cheques screen, Excel, this report): the money total
+  // counts live cheques only. Bounced/cancelled rows still print for the
+  // record, but their amount is not money in hand or owed.
+  for (const row of rows) {
+    if (row.status === 'cheque.status.bounced' || row.status === 'cheque.status.cancelled') continue;
+    sumInto(totals, row);
+  }
   return { id: 'cheques', columns, rows, totals };
 }
 
 /**
  * «المبيعات آخر ١٢ شهراً» — NET sales per month, by the same definition as the dashboard
  * card: gross, less discounts, less sale returns and compensations. It used to plot the
- * sum of totals.total, so December read 2,370.49 under a card reading 2,300.49. Asking
- * computeProfit for each month keeps the last point and the card on one definition.
+ * sum of totals.total, so December read 2,370.49 under a card reading 2,300.49.
+ * netSalesByMonth is that same definition in one pass (a sale contributes its
+ * total — subtotal less invoice discount — which is gross less both discounts;
+ * returns and compensations come off), instead of twelve computeProfit calls
+ * each rescanning every document and expense. Callers may still pass
+ * expenses/docCosts; net sales never read them.
  */
-export function monthlyNetSales({ documents, expenses, docCosts, division, months = 12, asOf }) {
-  const points = [];
+export function monthlyNetSales({ documents, division, months = 12, asOf }) {
   // The caller passes the device's local day; the fallback only keeps the function total.
   const now = new Date(`${asOf || new Date().toISOString().slice(0, 10)}T00:00:00Z`);
+  const keys = [];
   for (let index = months - 1; index >= 0; index -= 1) {
     const date = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - index, 1));
-    const key = date.toISOString().slice(0, 7);
-    const lastDay = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 0)).getUTCDate();
-    const range = { from: `${key}-01`, to: `${key}-${String(lastDay).padStart(2, '0')}` };
-    const profit = computeProfit({ documents, docCosts, expenses, range });
-    const value = division === 'consolidated' ? profit.netSalesTotal : profit.divisions[division].netSales;
-    points.push({ key, value });
+    keys.push(date.toISOString().slice(0, 7));
   }
-  return points;
+  if (!keys.length) return [];
+  const lastKey = keys[keys.length - 1];
+  const lastDay = new Date(Date.UTC(Number(lastKey.slice(0, 4)), Number(lastKey.slice(5, 7)), 0)).getUTCDate();
+  const byMonth = netSalesByMonth(documents, {
+    from: `${keys[0]}-01`,
+    to: `${lastKey}-${String(lastDay).padStart(2, '0')}`,
+  });
+  return keys.map((key) => {
+    const month = byMonth[key] || { chicks: 0, feed: 0, meds: 0 };
+    const value = division === 'consolidated'
+      ? month.chicks + month.feed + month.meds
+      : (month[division] || 0);
+    return { key, value };
+  });
 }
 
 /** Income statement: one division, or the three side by side plus shared and company net. */

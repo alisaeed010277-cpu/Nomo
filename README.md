@@ -70,7 +70,7 @@ python3 tests/m4.statement.py   # كشف حساب + تنزيل Excel من الم
 python3 tests/m4.users.py       # المستخدمون على قاعدة بالمخطط القديم (M2) بلا جدول تدقيق
 ```
 
-نتائج آخر تشغيل موجودة في `tests/qa-report.json` والصور في `tests/qa-shots/`.
+نتائج آخر تشغيل تُولَّد محليًا في `tests/qa-report.json` (غير مرفوعة) والصور في `tests/qa-shots/`.
 
 ## 4. النسخ الاحتياطي والاستعادة
 

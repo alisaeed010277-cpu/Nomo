@@ -11,7 +11,7 @@ import { requestStatsSnapshot } from '../../sync/api.js';
 import { downloadText } from '../../backup.js';
 import { today, date as fmtDate } from '../format.js';
 import * as api from '../../sync/api.js';
-import { apiBase, pairingBase, validateBase, setApiBase } from '../../config/backend.js';
+import { apiBase, validateBase, setApiBase } from '../../config/backend.js';
 import { getSession, clearSession, isSignedIn } from '../../auth/session.js';
 import { openSetupFlow, openDeviceLogin, openPairIssue, openPairRedeem } from './login.js';
 import { toast } from '../toast.js';
@@ -152,7 +152,11 @@ export async function render(ctx) {
   container.appendChild(card({ title: t('sync.deviceCard'), children: deviceRows }));
 
   const actionRows = el('div', { class: 'stack' });
-  if (session.role === 'owner' && isSignedIn() && apiBase() === pairingBase()) {
+  // Pairing works against whatever server this device is actually linked
+  // to: a configured apiBase (custom domain included) must not hide the
+  // button. Only a missing address hides it — there is nowhere to issue
+  // the code from.
+  if (session.role === 'owner' && isSignedIn() && apiBase()) {
     actionRows.appendChild(listRow({ title: t('sync.pairNew'), subtitle: t('sync.pairShowHint'), onClick: () => openPairIssue(session) }));
   }
   actionRows.appendChild(listRow({ title: t('sync.now'), subtitle: t('sync.nowHint'), onClick: async () => { await app.syncNow(); ctx.rerender(); } }));

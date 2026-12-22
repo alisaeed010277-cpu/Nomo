@@ -103,9 +103,11 @@ export async function render(ctx) {
 
   function renderTabs() {
     clear(tabsNode);
-    // A bounced cheque is not money he received or still owes to a supplier: it stays listed
-    // (so it can be seen and traced) but it is not counted in either tab.
-    const counted = cheques.filter((payment) => payment.cheque.status !== 'bounced');
+    // A bounced or cancelled cheque is not money he received or still owes to a
+    // supplier: it stays listed (so it can be seen and traced) but it is not
+    // counted in either tab — the same rule the Excel total below already used,
+    // so the tab count and the exported total can never disagree.
+    const counted = cheques.filter((payment) => !['bounced', 'cancelled'].includes(payment.cheque.status));
     const received = counted.filter((payment) => payment.direction === 'in');
     const issued = counted.filter((payment) => payment.direction === 'out');
     tabsNode.appendChild(tabs({
@@ -128,7 +130,9 @@ export async function render(ctx) {
       .filter((payment) => (state.status ? payment.cheque.status === state.status : true))
       .filter((payment) => (state.from ? payment.date >= state.from : true))
       .filter((payment) => (state.to ? payment.date <= state.to : true))
-      .sort((a, b) => (a.cheque.dueDate < b.cheque.dueDate ? -1 : a.cheque.dueDate > b.cheque.dueDate ? 1 : 0));
+      .sort((a, b) => String(a.cheque.dueDate || '').localeCompare(String(b.cheque.dueDate || ''))
+        || String(a.createdAt || '').localeCompare(String(b.createdAt || ''))
+        || String(a.id || '').localeCompare(String(b.id || '')));
   }
 
   function renderRows() {
@@ -267,23 +271,11 @@ async function saveAction(ctx, payment, action, extra, summary) {
 }
 
 function openClearSheet(ctx, payment) {
-  const dataset = ctx.store.loadDataset();
   const body = el('div', { class: 'stack' });
   const draft = { date: today(), accountId: null };
-  dataset.then((data) => {
-    const accounts = data.accounts.filter((account) => account.active !== false
-      && account.kind !== 'cash'
-      && (account.division === 'shared' || account.division === payment.division));
-    const picker = searchSelect({
-      items: accounts.map((account) => ({ value: account.id, label: account.name, sub: t(`accounts.${account.kind}`) })),
-      value: null,
-      placeholder: t('cheque.clearAccount'),
-      onSelect: (value) => {
-        draft.accountId = value;
-      },
-    });
-    body.insertBefore(field({ label: t('cheque.clearAccount'), control: picker.node }), body.firstChild);
-  });
+  let accountsReady = false;
+  const accountNode = el('div', {}, el('p', { class: 'muted' }, t('common.loading')));
+  body.appendChild(field({ label: t('cheque.clearAccount'), control: accountNode }));
   body.appendChild(field({
     label: t('common.date'),
     control: dateInput({ value: draft.date, onChange: (value) => { draft.date = value || today(); } }),
@@ -298,6 +290,16 @@ function openClearSheet(ctx, payment) {
         primary: true,
         closeOnClick: false,
         onClick: async () => {
+          // The account is checked first: no treasury warning and no password
+          // prompt for a clearing that cannot be saved anyway.
+          if (!accountsReady) {
+            toast(t('cheque.accountsLoading'), { tone: 'warning' });
+            return;
+          }
+          if (!draft.accountId) {
+            toast(t('validation.accountRequired'), { tone: 'error' });
+            return;
+          }
           // Clearing an issued cheque is the moment money actually leaves the account.
           if (payment.direction === 'out'
             && !(await confirmNegativeTreasury(ctx.store, [{ accountId: draft.accountId, amount: payment.amount }]))) return;
@@ -308,19 +310,54 @@ function openClearSheet(ctx, payment) {
       },
     ],
   });
+  // The clear button stays disabled until the account list has actually loaded,
+  // so it cannot be pressed into the half-built sheet.
+  const clearButton = sheet.node.querySelector('.sheet__footer .button--primary');
+  if (clearButton) clearButton.disabled = true;
+  ctx.store.loadDataset().then((data) => {
+    const accounts = data.accounts.filter((account) => account.active !== false
+      && account.kind !== 'cash'
+      && (account.division === 'shared' || account.division === payment.division));
+    const picker = searchSelect({
+      items: accounts.map((account) => ({ value: account.id, label: account.name, sub: t(`accounts.${account.kind}`) })),
+      value: null,
+      placeholder: t('cheque.clearAccount'),
+      onSelect: (value) => {
+        draft.accountId = value;
+      },
+    });
+    accountNode.replaceChildren(picker.node);
+    accountsReady = true;
+    if (clearButton) clearButton.disabled = false;
+  }).catch(() => {
+    accountNode.replaceChildren(el('p', { class: 'inline-error' }, t('common.noData')));
+  });
   return sheet;
 }
 
 async function confirmAction(ctx, payment, action, message) {
+  // The day the bank actually returned (or the cheque was cancelled) is chosen
+  // here, defaulting to today: recording it as today when it happened last week
+  // would move the money in the wrong day's figures.
+  const draft = { date: today() };
   const confirmed = await confirmSheet({
     title: action === 'bounce' ? t('cheque.bounce') : t('cheque.cancel'),
     message,
     confirmLabel: action === 'bounce' ? t('cheque.bounce') : t('cheque.cancel'),
     requirePassword: true,
     tone: 'danger',
+    extraContent: field({
+      label: t(action === 'bounce' ? 'cheque.bounceDate' : 'cheque.cancelDate'),
+      control: dateInput({ value: draft.date, onChange: (value) => { draft.date = value || ''; } }),
+    }),
+    validate: () => {
+      if (draft.date) return true;
+      toast(t('validation.dateRequired'), { tone: 'error' });
+      return false;
+    },
   });
   if (!confirmed) return;
-  await saveAction(ctx, payment, action, { date: today() }, `${t('cheque.title')}: ${action}`);
+  await saveAction(ctx, payment, action, { date: draft.date }, `${t('cheque.title')}: ${action}`);
 }
 
 async function undoAction(ctx, payment) {

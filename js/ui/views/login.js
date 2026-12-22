@@ -14,6 +14,7 @@ import { openBackupDatabase, saveSnapshot, buildBackupFile, downloadText, backup
 import { SYNCED_STORES, SCHEMA_VERSION } from '../../db.js';
 import { seedDevice } from '../../sync/seed.js';
 import { today } from '../format.js';
+import { navigate } from '../../router.js';
 
 export const MILESTONE = 2;
 
@@ -374,7 +375,7 @@ export function openPairIssue(session) {
   overlay.setFooter([cancel]);
   (async () => {
     try {
-      const result = await api.issuePair(session.token, pairingBase());
+      const result = await api.issuePair(session.token, apiBase() || pairingBase());
       if (closed) return;
       if (!/^[0-9]{10}$/.test(result.code || '')) throw new Error('invalid-code');
       hint.replaceChildren(el('strong', { dir: 'ltr', class: 'sync-pair-code', 'aria-label': t('sync.pairCode') }, result.code));
@@ -404,11 +405,12 @@ export function openPairRedeem(store) {
     let redeemed = false;
     try {
       if (!(await store.preparePairing())) { note.appendChild(inlineError(t('sync.pairHasData'))); return; }
-      const base = pairingBase();
+      const base = apiBase() || pairingBase();
       const response = await api.redeemPair(code, base);
       redeemed = true;
       const session = {
-        userId: response.user.id, displayName: response.user.displayName, role: response.user.role,
+        userId: response.user.id, username: response.user.username || '',
+        displayName: response.user.displayName, role: response.user.role,
         deviceId: response.device.id, deviceCode: response.device.code, deviceLabel: response.device.label,
         token: response.token, expiresAt: response.expiresAt, workspaceId: response.workspaceId,
         linkedAt: new Date().toISOString(),
@@ -689,9 +691,47 @@ export function openLockScreen({ db, onUnlock }) {
 /* ------------------------------------------------------------ blocked */
 
 export function showBlockedScreen({ kind, details, onRestoreSource, onSignIn }) {
-  const title = kind === 'revoked' ? t('sync.blockedRevokedTitle') : t('sync.blockedMismatchTitle');
-  const hint = kind === 'revoked' ? t('sync.blockedRevokedHint') : t('sync.blockedMismatchHint');
-  const overlay = createOverlay({ title, subtitle: hint });
+  // Each block kind gets its own words and its own way out. Only a genuine
+  // workspace mismatch may offer the restore-source action: a protocol block
+  // needs an app update and a logo block needs a smaller logo, and neither is
+  // fixed by re-uploading this device over the server.
+  const titles = {
+    revoked: 'sync.blockedRevokedTitle',
+    protocol: 'sync.blockedProtocolTitle',
+    logo: 'sync.blockedLogoTitle',
+    'workspace-mismatch': 'sync.blockedMismatchTitle',
+  };
+  const hints = {
+    revoked: 'sync.blockedRevokedHint',
+    protocol: 'sync.blockedProtocolHint',
+    logo: 'sync.blockedLogoHint',
+    'workspace-mismatch': 'sync.blockedMismatchHint',
+  };
+  const overlay = createOverlay({
+    title: t(titles[kind] || titles['workspace-mismatch']),
+    subtitle: t(hints[kind] || hints['workspace-mismatch']),
+  });
+  if (kind === 'protocol' || kind === 'logo') {
+    overlay.body.appendChild(el('p', { class: 'muted' }, t('sync.blockedDataSafe')));
+    overlay.setFooter([
+      button({ label: t('sync.blockedStay'), tone: 'ghost', onClick: () => overlay.close() }),
+      kind === 'protocol'
+        ? button({
+          label: t('sync.blockedProtocolAction'),
+          tone: 'primary',
+          onClick: () => location.reload(),
+        })
+        : button({
+          label: t('sync.blockedLogoAction'),
+          tone: 'primary',
+          onClick: () => {
+            overlay.close();
+            navigate('consolidated', 'settings');
+          },
+        }),
+    ]);
+    return overlay;
+  }
   if (kind === 'workspace-mismatch') {
     overlay.body.appendChild(el('p', { class: 'muted' }, t('sync.blockedMismatchServer', { id: String((details && details.serverWorkspaceId) || '') })));
     const confirmInput = textInput({ value: '', placeholder: t('sync.restoreWord') });

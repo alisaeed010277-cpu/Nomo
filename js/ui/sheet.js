@@ -190,13 +190,16 @@ export function openSheet(options) {
 }
 
 /** Confirmation sheet with an optional typed confirmation. Resolves true when confirmed. */
-export function confirmSheet({ title, message, confirmLabel, cancelLabel, tone, requireText, expected, expectedLabel, requirePassword, onConfirm }) {
+export function confirmSheet({ title, message, confirmLabel, cancelLabel, tone, requireText, expected, expectedLabel, requirePassword, onConfirm, extraContent, validate }) {
   return new Promise((resolve) => {
     const content = document.createElement('div');
     const text = document.createElement('p');
     text.className = 'sheet__message';
     text.textContent = message || '';
     content.appendChild(text);
+    // Optional caller-built controls (e.g. the date a cheque actually bounced) sit
+    // between the message and the password, so the choice is made before confirming.
+    if (extraContent) content.appendChild(extraContent);
     let input = null;
     if (requireText || requirePassword) {
       const field = document.createElement('label');
@@ -232,6 +235,9 @@ export function confirmSheet({ title, message, confirmLabel, cancelLabel, tone, 
           tone,
           closeOnClick: false,
           onClick: () => {
+            // extra fields are checked before the password, so a missing date is
+            // fixed in place instead of after a correct password was already typed
+            if (typeof validate === 'function' && !validate()) return;
             if (requirePassword && input && !isEditDeletePassword(input.value)) {
               input.classList.add('input--error');
               const error = input.parentElement && input.parentElement.querySelector('.field__error');

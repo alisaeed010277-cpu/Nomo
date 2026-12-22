@@ -70,26 +70,41 @@ export function stockShortages({ documents, items, candidate, original }) {
     && !document.deletedAt && document.status !== 'draft'
     && !(original && document.id === original.id)
     && !(!original && candidate.id && document.id === candidate.id));
+  // One pass over the other documents builds every requested item's timeline;
+  // the old shape rescanned (and re-aggregated) all documents per invoice line.
+  const eventsByItem = new Map();
+  for (const document of others) {
+    const effect = STOCK_EFFECT[document.type] || 0;
+    if (effect === 0) continue;
+    for (const [itemId, qty3] of aggregatedBaseQty3(document, itemMap)) {
+      if (!requested.has(itemId) || !qty3) continue;
+      if (!eventsByItem.has(itemId)) eventsByItem.set(itemId, []);
+      eventsByItem.get(itemId).push({
+        date: String(document.date || ''),
+        createdAt: String(document.createdAt || ''),
+        id: String(document.id),
+        delta: effect * qty3,
+      });
+    }
+  }
+  for (const events of eventsByItem.values()) {
+    events.sort((a, b) => (a.date !== b.date ? (a.date < b.date ? -1 : 1)
+      : a.createdAt !== b.createdAt ? (a.createdAt < b.createdAt ? -1 : 1)
+        : (a.id < b.id ? -1 : 1)));
+  }
+  // The candidate lands at the end of its own day unless it is an edit keeping
+  // its original timestamp, matching replay order (date, createdAt, id) — the
+  // id breaks the tie when two documents share the same millisecond, exactly
+  // as sortDocuments orders them in the replay itself.
+  const candidateCreatedAt = String(candidate.createdAt || (original && original.createdAt) || '9999');
+  const candidateId = String(candidate.id || (original && original.id) || '');
   const shortages = [];
   for (const [itemId, requestedQty3] of requested) {
     const item = itemMap.get(itemId);
     if (!item || item.tracksStock === false) continue;
     if (original && requestedQty3 <= (originalQty.get(itemId) || 0)
       && candidateDate >= String(original.date || '')) continue;
-    // Timeline of this item without the candidate, in replay order.
-    const events = [];
-    for (const document of others) {
-      const effect = STOCK_EFFECT[document.type] || 0;
-      if (effect === 0) continue;
-      const qty3 = aggregatedBaseQty3(document, itemMap).get(itemId) || 0;
-      if (qty3) events.push({ date: String(document.date || ''), createdAt: String(document.createdAt || ''), id: String(document.id), delta: effect * qty3 });
-    }
-    events.sort((a, b) => (a.date !== b.date ? (a.date < b.date ? -1 : 1)
-      : a.createdAt !== b.createdAt ? (a.createdAt < b.createdAt ? -1 : 1)
-        : (a.id < b.id ? -1 : 1)));
-    // The candidate lands at the end of its own day unless it is an edit keeping
-    // its original timestamp, matching replay order (date, createdAt, id).
-    const candidateCreatedAt = String(candidate.createdAt || (original && original.createdAt) || '9999');
+    const events = eventsByItem.get(itemId) || [];
     let baseline = 0;
     let worstWorsening = 0;
     let inserted = false;
@@ -99,7 +114,8 @@ export function stockShortages({ documents, items, candidate, original }) {
     };
     for (const event of events) {
       if (!inserted && (event.date > candidateDate
-        || (event.date === candidateDate && event.createdAt > candidateCreatedAt))) {
+        || (event.date === candidateDate && (event.createdAt > candidateCreatedAt
+          || (event.createdAt === candidateCreatedAt && candidateId && event.id > candidateId))))) {
         checkPoint(baseline, baseline - requestedQty3);
         inserted = true;
       }
@@ -226,6 +242,20 @@ function recomputeCost(state) {
   }
 }
 
+/**
+ * The source-document line a return line links back to. sourceLineIndex may be
+ * absent (undefined) or explicitly null — the sync rules allow both — and
+ * either means "the line of this item", never "no line": comparing
+ * row.index === null matched nothing and the return lost its original cost
+ * and expiry bucket.
+ */
+function findSourceLine(source, line) {
+  if (!source) return null;
+  return source.lines.find((row) => row.itemId === line.itemId
+    && (line.sourceLineIndex === undefined || line.sourceLineIndex === null
+      || row.index === line.sourceLineIndex)) || null;
+}
+
 /** Cost of one line at the moment it is processed. */
 function lineCost(item, state, line, document, baseQty3, context) {
   const effect = STOCK_EFFECT[document.type] || 0;
@@ -233,19 +263,13 @@ function lineCost(item, state, line, document, baseQty3, context) {
     return { costMilli: Math.trunc(item.defaultCost || 0) * 1000, provisional: Math.trunc(item.defaultCost || 0) === 0 };
   }
   if (effect > 0 && document.type === 'saleReturn' && document.sourceDocumentId) {
-    const source = context.documents.get(document.sourceDocumentId);
-    const sourceLine = source
-      ? source.lines.find((row) => row.itemId === line.itemId && (line.sourceLineIndex === undefined || row.index === line.sourceLineIndex))
-      : null;
+    const sourceLine = findSourceLine(context.documents.get(document.sourceDocumentId), line);
     if (sourceLine && sourceLine.costMilli !== undefined) {
       return { costMilli: sourceLine.costMilli, provisional: sourceLine.provisionalCost === true };
     }
   }
   if (effect < 0 && document.type === 'purchaseReturn' && document.sourceDocumentId) {
-    const source = context.documents.get(document.sourceDocumentId);
-    const sourceLine = source
-      ? source.lines.find((row) => row.itemId === line.itemId && (line.sourceLineIndex === undefined || row.index === line.sourceLineIndex))
-      : null;
+    const sourceLine = findSourceLine(context.documents.get(document.sourceDocumentId), line);
     if (sourceLine && sourceLine.costMilli !== undefined) {
       return { costMilli: sourceLine.costMilli, provisional: sourceLine.provisionalCost === true };
     }
@@ -382,9 +406,8 @@ export function replayStock({ documents, items }) {
           addToBucket(expiryState, line.expiry, baseQty3);
         } else if (document.type === 'saleReturn') {
           // Back to the buckets the original sale took from, when the line is linked.
-          const source = document.sourceDocumentId ? context.documents.get(document.sourceDocumentId) : null;
-          const sourceLine = source
-            ? source.lines.find((row) => row.itemId === line.itemId && (line.sourceLineIndex === undefined || row.index === line.sourceLineIndex))
+          const sourceLine = document.sourceDocumentId
+            ? findSourceLine(context.documents.get(document.sourceDocumentId), line)
             : null;
           if (sourceLine && Array.isArray(sourceLine.expiryAllocation)) {
             // Only the returned quantity goes back, taken from the source
@@ -560,17 +583,20 @@ export function expiryReport({ items, expiry, asOf, thresholds = [30, 60, 90] })
     if (item.division !== 'meds') continue;
     for (const row of expiryRows(expiry, item.id)) {
       if (row.qty3 === 0) continue;
+      // Display name carries the pack size (100 مل vs 250 مل are different
+      // medicines on the shelf); the bare name made them read as one.
+      const name = itemDisplayName(item);
       if (row.unallocated) {
-        unallocated.push({ itemId: item.id, name: item.name, qty3: row.qty3 });
+        unallocated.push({ itemId: item.id, name, qty3: row.qty3, unit: item.baseUnit });
         continue;
       }
       if (row.undated) {
-        undated.push({ itemId: item.id, name: item.name, qty3: row.qty3 });
+        undated.push({ itemId: item.id, name, qty3: row.qty3, unit: item.baseUnit });
         continue;
       }
       const expiryTime = new Date(`${row.expiry}T00:00:00Z`).getTime();
       const daysLeft = Math.floor((expiryTime - today) / (24 * 60 * 60 * 1000));
-      const bucket = { itemId: item.id, name: item.name, expiry: row.expiry, qty3: row.qty3, daysLeft, unit: item.baseUnit };
+      const bucket = { itemId: item.id, name, expiry: row.expiry, qty3: row.qty3, daysLeft, unit: item.baseUnit };
       if (daysLeft < 0) {
         expired.push(bucket);
         continue;
@@ -598,7 +624,8 @@ export function stockValue(state) {
 
 /** Last purchase unit price of an item, used by the feed price-change hint. */
 export function lastPurchasePrice(documents, itemId, unitName) {
-  const ordered = sortDocuments(documents || []).filter((document) => document.type === 'purchase');
+  const ordered = sortDocuments(documents || []).filter((document) => document.type === 'purchase'
+    && !document.deletedAt && document.status !== 'draft');
   for (let index = ordered.length - 1; index >= 0; index -= 1) {
     const document = ordered[index];
     const line = (document.lines || []).find((row) => row.itemId === itemId && (!unitName || row.unit === unitName));

@@ -905,7 +905,10 @@ export async function renderDetail(ctx) {
           if (!confirmed) return;
           await store.deleteDocument(document.id, EDIT_DELETE_PASSWORD, { allowNegativeStockTimeline: negative.length > 0 });
           toast(t('documents.deleted', { noun: noun(document.type) }), { tone: 'success' });
-          navigate('sales');
+          // back to the list the document came from, not always to sales
+          navigate(document.type === 'purchase' ? 'purchases'
+            : (document.type === 'saleReturn' || document.type === 'purchaseReturn') ? 'returns'
+              : 'sales');
         },
       }),
     ),
@@ -1038,6 +1041,11 @@ export async function previewDocument(ctx, document, party) {
   const settings = await ctx.store.settings();
   const totals = computeDocumentTotals(document);
   const balance = await documentBalance(ctx, document, party);
+  // userNames lives in meta now; a legacy settings copy still counts underneath it
+  const userNames = {
+    ...(settings.private.userNames || {}),
+    ...((await ctx.store.getMeta('userNames', null)) || {}),
+  };
   const plan = buildInvoicePlan({
     document,
     party,
@@ -1047,7 +1055,7 @@ export async function previewDocument(ctx, document, party) {
     allocated: documentRemaining(document, dataset.payments, { chequeBalanceAt: settings.private.chequeBalanceAt }).allocated,
     returnCredit: documentReturnCredit(document, dataset.documents, dataset.payments,
       { chequeBalanceAt: settings.private.chequeBalanceAt }),
-    creatorName: (settings.private.userNames || {})[document.createdBy] || '',
+    creatorName: userNames[document.createdBy] || '',
   });
   return openDocumentPreview({
     plan,
