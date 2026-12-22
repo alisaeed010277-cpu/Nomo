@@ -464,6 +464,32 @@ test('the server refuses a sale beyond the stock on hand (3.3.6)', async () => {
   assert.equal(returned.body.results[0].status, 'applied');
 });
 
+test('the server converts kilos rationally: a whole sack of kilos sells, one kilo more refuses (3.3.17)', async () => {
+  // 30 kg sack: the decimal kilo factor 0.033 would price 30 kilos at 0.99
+  // sack and let a 31st kilo through; the rational conversion is exact.
+  const item = {
+    id: 'item-kilo', division: 'feed', name: 'علف كيلو', nameNormalized: 'علف كيلو', baseUnit: 'شيكارة',
+    altUnits: [{ name: 'طن', factor: 33.333 }, { name: 'كيلو', factor: 0.03333333333333333 }],
+    defaultSalePrice: 90000, defaultCost: 80000, minStock: 0, tracksStock: true, active: true,
+    attrs: { bagsPerTon: 33.333, packWeightKg: 30 },
+    createdAt: CREATED_AT, updatedAt: stamp(), createdBy: 'user_owner', updatedBy: 'user_owner',
+    deviceId: 'device-a', deletedAt: null, rev: 1,
+  };
+  const kiloLine = (qty3, unit) => [{ itemId: 'item-kilo', index: 0, qty3, unit, unitPrice: 3000, discountType: 'amount', discountValue: 0, lotNo: '', expiry: '' }];
+  const batch = await push(owner.token, [
+    { store: 'items', id: 'item-kilo', baseSeq: 0, deleted: false, body: item },
+    { store: 'documents', id: 'doc-kilo-buy', baseSeq: 0, deleted: false, body: documentBody('doc-kilo-buy', 'FD-P-A-9101', { type: 'purchase', lines: kiloLine(1000, 'شيكارة') }) },
+    { store: 'documents', id: 'doc-kilo-sell', baseSeq: 0, deleted: false, body: documentBody('doc-kilo-sell', 'FD-S-A-9101', { lines: kiloLine(30000, 'كيلو') }) },
+  ]);
+  assert.deepEqual(batch.body.results.map((row) => row.status), ['applied', 'applied', 'applied'],
+    '30 kilos against one 30 kg sack applies');
+  const over = await push(owner.token, [
+    { store: 'documents', id: 'doc-kilo-over', baseSeq: 0, deleted: false, body: documentBody('doc-kilo-over', 'FD-S-A-9102', { lines: kiloLine(1000, 'كيلو') }) },
+  ]);
+  assert.equal(over.body.results[0].status, 'rejected');
+  assert.equal(over.body.results[0].reason, 'insufficient-stock');
+});
+
 test('payload limits: 200 changes and 1 MB per push', async () => {
   const tooMany = [];
   for (let index = 0; index < 201; index += 1) {

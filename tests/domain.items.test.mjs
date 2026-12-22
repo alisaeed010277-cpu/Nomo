@@ -16,16 +16,20 @@ test('chicks have no alternate unit and count as pieces', () => {
 test('feed is counted in sacks and converts tons with the item bags-per-ton', () => {
   const item = { id: 'f', division: 'feed', name: 'علف بادي', baseUnit: 'شيكارة', attrs: { bagsPerTon: 20, packWeightKg: 50 } };
   const units = unitsForItem(item);
-  assert.deepEqual(units.map((unit) => unit.name), ['شيكارة', 'طن']);
+  assert.deepEqual(units.map((unit) => unit.name), ['شيكارة', 'طن', 'كيلو']);
   assert.equal(unitFactor(item, 'طن'), 20);
   assert.equal(toBaseQty3(item, 3000, 'طن'), 60000, '3 tons = 60 sacks in thousandths');
   assert.equal(fromBaseQty3(item, 60000, 'طن'), 3000);
 });
 
-test('a feed item without bags-per-ton offers no ton unit', () => {
+test('a feed item without the unit data still offers ton and kilo, marked missing', () => {
   const item = { id: 'f', division: 'feed', name: 'علف', baseUnit: 'شيكارة', attrs: {} };
-  assert.deepEqual(unitsForItem(item).map((unit) => unit.name), ['شيكارة']);
-  assert.equal(unitFactor(item, 'طن'), 1, 'an unknown unit falls back to 1, never NaN');
+  const units = unitsForItem(item);
+  assert.deepEqual(units.map((unit) => unit.name), ['شيكارة', 'طن', 'كيلو']);
+  assert.equal(units[1].missing, 'bagsPerTon');
+  assert.equal(units[2].missing, 'packWeightKg');
+  assert.equal(unitFactor(item, 'طن'), null, 'no silent conversion at a wrong rate');
+  assert.equal(unitFactor(item, 'وحدة مجهولة'), 1, 'an unknown unit falls back to 1, never NaN');
 });
 
 test('a medicine name is composed from the name, the pack size and the pack unit', () => {

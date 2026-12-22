@@ -239,8 +239,16 @@ export function validateDocument(input, context = {}) {
     if (item.division !== input.division) push(errors, 'validation.itemWrongDivision', 'lines', index);
     if (!Number.isInteger(line.qty3) || line.qty3 <= 0) push(errors, 'validation.qtyRequired', 'lines', index);
     if (!Number.isInteger(line.unitPrice) || line.unitPrice < 0) push(errors, 'validation.priceRequired', 'lines', index);
-    const unitNames = unitsForItem(item).map((unit) => unit.name);
-    if (line.unit && !unitNames.includes(line.unit)) push(errors, 'validation.unitUnknown', 'lines', index);
+    const unitOptions = unitsForItem(item);
+    const chosenUnit = unitOptions.find((unit) => unit.name === line.unit);
+    if (line.unit && !chosenUnit) push(errors, 'validation.unitUnknown', 'lines', index);
+    // طن/كيلو are always offered for feed (3.3.17); without the item datum
+    // behind the unit there is no honest conversion, so saving is refused
+    // with the exact field to fill in instead of converting at a wrong rate.
+    if (chosenUnit && chosenUnit.missing) {
+      push(errors, chosenUnit.missing === 'bagsPerTon'
+        ? 'validation.bagsPerTonMissing' : 'validation.packWeightMissing', 'lines', index);
+    }
     // Medicines expiry is optional (3.3.11): a purchase or purchase-return line
     // may carry an expiry month/year or none; batches without one are tracked
     // as «بدون تاريخ صلاحية» in stock, sales, returns and reports.

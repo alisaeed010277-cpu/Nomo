@@ -25,7 +25,7 @@
  * Every response carries serverTime so a device can measure its clock offset.
  */
 
-const WORKER_VERSION = '3.3.16';
+const WORKER_VERSION = '3.3.17';
 
 // ===== RULES-DATA BEGIN =====
 export const SYNC_LIMITS = {
@@ -1204,17 +1204,31 @@ const STOCK_EFFECT = { purchase: 1, sale: -1, saleReturn: 1, purchaseReturn: -1,
 const STOCK_OUT_TO_CUSTOMER = ['sale', 'compensation', 'purchaseReturn'];
 
 function baseQty3Of(item, line) {
+  const qty3 = Math.trunc(line.qty3 || 0);
+  const sign = qty3 < 0 ? -1 : 1;
+  const roundDiv = (numerator, denominator) => sign
+    * Math.floor((2 * Math.abs(numerator) + denominator) / (2 * denominator));
+  // Feed طن/كيلو convert rationally from the item attrs, exactly as the
+  // client does (domain/qty.js): طن = qty × bagsPerTon, كيلو = qty ÷
+  // packWeightKg. The decimal factor would round 1/30 to 0.033 and the two
+  // sides would disagree on whether the last kilos are in stock.
+  const attrs = (item && item.attrs) || {};
+  if (item && item.division === 'feed' && line.unit === 'طن' && Number(attrs.bagsPerTon) > 0) {
+    return roundDiv(qty3 * Math.round(Number(attrs.bagsPerTon) * 1000), 1000);
+  }
+  if (item && item.division === 'feed' && line.unit === 'كيلو' && Number(attrs.packWeightKg) > 0) {
+    return roundDiv(qty3 * 1000, Math.round(Number(attrs.packWeightKg) * 1000));
+  }
   let factor = 1;
   if (line.unit && item && line.unit !== item.baseUnit) {
     const units = Array.isArray(item.altUnits) ? item.altUnits : [];
     const found = units.find((unit) => unit && unit.name === line.unit);
     if (found && Number(found.factor) > 0) factor = Number(found.factor);
-    else if (line.unit === 'طن' && item.attrs && Number(item.attrs.bagsPerTon) > 0) factor = Number(item.attrs.bagsPerTon);
+    else if (line.unit === 'طن' && Number(attrs.bagsPerTon) > 0) factor = Number(attrs.bagsPerTon);
+    else if (line.unit === 'كيلو' && Number(attrs.packWeightKg) > 0) factor = 1 / Number(attrs.packWeightKg);
   }
-  const factorMilli = Math.round(factor * 1000);
-  const qty3 = Math.trunc(line.qty3 || 0);
-  const sign = qty3 < 0 ? -1 : 1;
-  return sign * Math.floor((2 * Math.abs(qty3) * factorMilli + 1000) / 2000);
+  const factorMicro = Math.round(factor * 1000000);
+  return roundDiv(qty3 * factorMicro, 1000000);
 }
 
 function aggregatedBaseQty3(document, itemMap) {

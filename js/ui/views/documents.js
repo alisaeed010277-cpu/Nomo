@@ -1,11 +1,11 @@
 // Sales, purchases, returns, compensations: list, editor sheet, detail, print.
 
-import { DIVISIONS, PURCHASE_TYPES, DIVISION_IDS, itemDisplayName } from '../../config/divisions.js';
+import { PURCHASE_TYPES, DIVISION_IDS, itemDisplayName } from '../../config/divisions.js';
 import { computeDocumentTotals, allocationsByDocument, documentRemaining, documentReturnCredit, movementHistoricalBalance } from '../../domain/ledger.js';
 import { exportExcel } from '../../docs/exports.js';
 import { reportFileName } from '../../docs/files.js';
 import { saleExpiryHint, replayStock, negativeStockAfter, saleReturnExcess } from '../../domain/stock.js';
-import { unitsForItem } from '../../domain/qty.js';
+import { unitsForItem, toBaseQty3 } from '../../domain/qty.js';
 import { creditDaysFor, dueDateFor } from '../../domain/credit.js';
 import { can } from '../../auth/permissions.js';
 import { t } from '../../i18n/ar.js';
@@ -476,7 +476,11 @@ export async function openEditor(ctx, { type, existing, division }) {
         })));
       const units = item ? unitsForItem(item) : [{ name: line.unit || '', factor: 1 }];
       const unitPicker = searchSelect({
-        items: units.map((unit) => ({ value: unit.name, label: unit.name, sub: `× ${digits(unit.factor)}` })),
+        items: units.map((unit) => ({
+          value: unit.name,
+          label: unit.name,
+          sub: unit.factor > 0 ? `× ${digits(unit.factor)}` : t('documents.unitNotSet'),
+        })),
         value: line.unit,
         placeholder: t('documents.unit'),
         title: t('documents.unit'),
@@ -485,7 +489,7 @@ export async function openEditor(ctx, { type, existing, division }) {
           // factor ratio, or a ton would sell at one sack's price.
           const from = units.find((unit) => unit.name === line.unit);
           const to = units.find((unit) => unit.name === value);
-          if (from && to && from.factor > 0 && line.unitPrice) {
+          if (from && to && from.factor > 0 && to.factor > 0 && line.unitPrice) {
             line.unitPrice = Math.round(line.unitPrice * to.factor / from.factor);
             if (autoPriced.has(line)) autoPriced.set(line, line.unitPrice);
           }
@@ -551,13 +555,24 @@ export async function openEditor(ctx, { type, existing, division }) {
         }
       }
       if (draft.division === 'feed' && item) {
-        const tonName = (DIVISIONS.feed.altUnits[0] || {}).name;
-        const factor = unitsForItem(item).find((unit) => unit.name === line.unit);
-        if (factor && factor.name === tonName) {
+        // طن/كيلو always offered (3.3.17): with the item datum recorded show
+        // the sack equivalent, without it say exactly which field to fill in.
+        const chosen = unitsForItem(item).find((unit) => unit.name === line.unit);
+        if (chosen && chosen.missing) {
+          lineCard.appendChild(el('p', { class: 'inline-error line-card__hint' },
+            t(chosen.missing === 'bagsPerTon'
+              ? 'documents.bagsPerTonMissing' : 'documents.packWeightMissing')));
+        } else if (chosen && chosen.source === 'bagsPerTon') {
           lineCard.appendChild(el('p', { class: 'muted line-card__hint' },
             t('documents.tonsHint', {
               tons: qtyPlain(line.qty3 || 0),
-              bags: qtyPlain(Math.round((line.qty3 || 0) * factor.factor)),
+              bags: qtyPlain(toBaseQty3(item, line.qty3 || 0, line.unit)),
+            })));
+        } else if (chosen && chosen.source === 'packWeightKg') {
+          lineCard.appendChild(el('p', { class: 'muted line-card__hint' },
+            t('documents.kilosHint', {
+              kilos: qtyPlain(line.qty3 || 0),
+              bags: qtyPlain(toBaseQty3(item, line.qty3 || 0, line.unit)),
             })));
         }
       }

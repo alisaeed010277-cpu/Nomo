@@ -91,7 +91,7 @@ test('unit factors and base quantities', () => {
   assert.equal(unitFactor(feedItem, 'شيكارة'), 50);
   assert.equal(unitFactor(feedItem, 'طن'), 1000);
   assert.equal(toBaseQty3(feedItem, 2000, 'شيكارة'), 100000); // 2 sacks = 100 kg
-  assert.deepEqual(unitsForItem(feedItem).map((unit) => unit.name), ['كيلو', 'شيكارة', 'طن']);
+  assert.deepEqual(unitsForItem(feedItem).map((unit) => unit.name), ['كيلو', 'طن', 'شيكارة']);
   assert.equal(formatQty(2500, { unit: 'كيلو' }), '2.5 كيلو');
   assert.equal(formatQty(1000), '1');
 });

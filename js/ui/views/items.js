@@ -1,6 +1,6 @@
 // Items, stock on hand, stock card and lots.
 
-import { DIVISIONS, DIVISION_IDS, itemAltUnits, itemDisplayName, itemIdentityKey } from '../../config/divisions.js';
+import { DIVISIONS, DIVISION_IDS, itemAltUnits, itemUnitOptions, itemDisplayName, itemIdentityKey } from '../../config/divisions.js';
 import { normalizeArabic } from '../../domain/search.js';
 import { can } from '../../auth/permissions.js';
 import { unitsForItem } from '../../domain/qty.js';
@@ -235,14 +235,19 @@ export async function openEditor(ctx, { division, item }) {
   const unitsNode = el('div', { class: 'stack' });
   const renderUnits = () => {
     clear(unitsNode);
-    const units = itemAltUnits(draft.division, draft.attrs);
-    draft.altUnits = units;
+    // Stored altUnits keep only usable factors; the display lists every
+    // configured unit (feed: طن and كيلو always) and names the missing datum.
+    draft.altUnits = itemAltUnits(draft.division, draft.attrs);
+    const units = itemUnitOptions(draft.division, draft.attrs);
     if (units.length === 0) {
       unitsNode.appendChild(el('p', { class: 'muted' }, t('items.noAltUnits')));
       return;
     }
     for (const unit of units) {
-      unitsNode.appendChild(el('p', { class: 'muted' }, `${unit.name} = ${digits(unit.factor)} × ${draft.baseUnit}`));
+      unitsNode.appendChild(el('p', { class: unit.missing ? 'inline-error' : 'muted' },
+        unit.missing
+          ? t(unit.missing === 'bagsPerTon' ? 'documents.bagsPerTonMissing' : 'documents.packWeightMissing')
+          : `${unit.name} = ${digits(unit.factor)} × ${draft.baseUnit}`));
     }
   };
 

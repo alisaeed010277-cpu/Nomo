@@ -3,8 +3,11 @@
 //
 // M3 rules (owner's brief + addendum):
 //   chicks  base unit 'كتكوت' (count), no alternate units, optional free-text 'السلالة'.
-//   feed    base unit 'شيكارة' ALWAYS; optional 'طن' unit whose factor is the item's
-//           'عدد الشكاير في الطن' (bagsPerTon); optional 'وزن الشيكارة (كجم)' and 'المرحلة'.
+//   feed    base unit 'شيكارة' ALWAYS; 'طن' unit whose factor is the item's
+//           'عدد الشكاير في الطن' (bagsPerTon) and 'كيلو' unit whose factor is
+//           1 / 'وزن الشيكارة (كجم)' (packWeightKg). Both units are always
+//           offered (3.3.17, client request); when the attr behind one is not
+//           recorded the UI asks for it instead of hiding the unit.
 //   meds    base unit 'عبوة'; each pack size is a separate item; packSize + packUnit
 //           compose the displayed name; expiry month/year only, no lots.
 
@@ -72,7 +75,14 @@ export const DIVISIONS = {
     prefix: 'FD',
     baseUnitAr: 'شيكارة',
     // 'طن' factor is per item: item.attrs.bagsPerTon (number of sacks in a ton).
-    altUnits: [{ name: 'طن', factorFrom: 'bagsPerTon' }],
+    // 'كيلو' factor is the inverse of item.attrs.packWeightKg (sack weight in kg):
+    // one kilo is 1/weight of a sack. Conversion uses the attrs rationally
+    // (see domain/qty.js), never the rounded decimal factor, so 30 kilos of a
+    // 30 kg sack are exactly one sack.
+    altUnits: [
+      { name: 'طن', factorFrom: 'bagsPerTon' },
+      { name: 'كيلو', factorFrom: 'packWeightKg', inverse: true },
+    ],
     defaultTracksStock: true,
     lotRequiredOnPurchase: false,
     expiryRequiredOnPurchase: false,
@@ -137,22 +147,37 @@ export function divisionNameAr(id) {
   return cfg ? cfg.nameAr : String(id);
 }
 
-/** Alt units for one item: static factors plus per-item factors (feed tons). */
-export function itemAltUnits(divisionId, attrs) {
+/**
+ * Every alt unit configured for a division, for one item's attrs. A unit whose
+ * per-item factor source is not recorded comes back with factor null and
+ * `missing` naming the attr to fill in, so the UI can offer the unit and ask
+ * for the missing datum instead of the unit silently disappearing (3.3.17).
+ */
+export function itemUnitOptions(divisionId, attrs) {
   const cfg = DIVISIONS[divisionId];
   if (!cfg) return [];
   const out = [];
   for (const unit of cfg.altUnits) {
     let factor = unit.factor;
     if (unit.factorFrom) {
-      const raw = attrs ? attrs[unit.factorFrom] : null;
-      factor = Number(raw);
-      if (!Number.isFinite(factor) || factor <= 0) continue;
+      const raw = Number(attrs ? attrs[unit.factorFrom] : null);
+      if (!Number.isFinite(raw) || raw <= 0) {
+        out.push({ name: unit.name, factor: null, missing: unit.factorFrom, source: unit.factorFrom });
+        continue;
+      }
+      factor = unit.inverse ? 1 / raw : raw;
     }
     if (!Number.isFinite(factor) || factor <= 0) continue;
-    out.push({ name: unit.name, factor });
+    out.push({ name: unit.name, factor, ...(unit.factorFrom ? { source: unit.factorFrom } : {}) });
   }
   return out;
+}
+
+/** Alt units with a usable factor only — the shape stored on the item record. */
+export function itemAltUnits(divisionId, attrs) {
+  return itemUnitOptions(divisionId, attrs)
+    .filter((unit) => unit.factor > 0)
+    .map((unit) => ({ name: unit.name, factor: unit.factor }));
 }
 
 /**
