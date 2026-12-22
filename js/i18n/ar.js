@@ -1155,6 +1155,7 @@ export const messages = {
     linesRequired: 'أضف سطراً واحداً على الأقل',
     itemRequired: 'اختر الصنف',
     itemWrongDivision: 'الصنف من قسم آخر',
+    duplicateItemLine: 'الصنف «{item}» مكرر في نفس الفاتورة — كل صنف يظهر مرة واحدة بس، ولو الصلاحية مختلفة اعملها في فاتورة منفصلة. لم تُحفظ الفاتورة.',
     qtyRequired: 'السطر {line}: الكمية يجب أن تكون أكبر من صفر',
     priceRequired: 'السعر غير صحيح',
     unitUnknown: 'الوحدة غير معروفة لهذا الصنف',

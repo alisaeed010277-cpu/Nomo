@@ -268,10 +268,12 @@ test('conflict restore: an oversold losing sale is refused with no trace, a cove
   assert.equal(derived.partyBalances.get(customer.id).customer, 5250, 'customer balance untouched');
   assert.equal(derived.accountBalances.accounts.get(cash.id).balance, 4200, 'treasury untouched');
 
-  // A losing version within the available quantity (exactly 5, split lines) passes as before.
+  // A losing version within the available quantity (exactly 5) passes as before.
+  // (One line since 3.3.20: the same item may never repeat in one document,
+  // so a split-line restore is now refused by the duplicate-line guard.)
   const losingOk = {
     ...current.record,
-    lines: [{ ...sackLine(2000), index: 0 }, { ...sackLine(3000), index: 1 }],
+    lines: [{ ...sackLine(5000), index: 0 }],
     paidNow: 5250,
   };
   const restored = await store.restoreConflictVersion('documents', current.record.id, losingOk);

@@ -230,11 +230,22 @@ export function validateDocument(input, context = {}) {
   const lines = Array.isArray(input.lines) ? input.lines : [];
   if (lines.length === 0 && input.type !== 'purchaseCredit') push(errors, 'validation.linesRequired', 'lines');
   const divisionConfig = DIVISIONS[input.division];
+  // One item, one line per document (owner's decision, 2026-12-22): the same
+  // item may never repeat inside a single invoice — not even with a different
+  // expiry/lot; the other expiry goes on a separate invoice. This applies to
+  // every document type with item lines (sale, purchase, both returns,
+  // compensation, purchase credit), on create and on edit alike.
+  const seenItemIds = new Set();
   lines.forEach((line, index) => {
     const item = items.find((row) => row.id === line.itemId);
     if (!item) {
       push(errors, 'validation.itemRequired', 'lines', index);
       return;
+    }
+    if (seenItemIds.has(line.itemId)) {
+      push(errors, 'validation.duplicateItemLine', 'lines', index, { item: item.name });
+    } else {
+      seenItemIds.add(line.itemId);
     }
     if (item.division !== input.division) push(errors, 'validation.itemWrongDivision', 'lines', index);
     if (!Number.isInteger(line.qty3) || line.qty3 <= 0) push(errors, 'validation.qtyRequired', 'lines', index);
@@ -435,6 +446,44 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
   }
 
   /**
+   * Commit-time duplicate-line re-check (3.3.20), run INSIDE the write
+   * transaction on every document save path — editor create/edit, the generic
+   * create/update, and conflict-version restore — so no path through this
+   * store can persist the same item twice in one document, even if a caller
+   * skipped validateDocument. Throwing aborts the transaction: nothing is
+   * saved, no number is consumed, no outbox or audit row is written.
+   * Historical documents already stored with a repeated item are untouched
+   * (reading, printing, deleting them still works); only a new save that
+   * still carries the repeat is refused, naming the item, until the lines
+   * are merged or split into a separate invoice.
+   */
+  async function assertNoDuplicateItemLinesInsideTx(tx, candidate) {
+    if (!candidate || !Array.isArray(candidate.lines)) return;
+    const seen = new Set();
+    const duplicateIndexes = [];
+    candidate.lines.forEach((line, index) => {
+      if (!line || !line.itemId) return;
+      if (seen.has(line.itemId)) duplicateIndexes.push(index);
+      else seen.add(line.itemId);
+    });
+    if (!duplicateIndexes.length) return;
+    const items = await tx.getAll('items');
+    throw new StoreError('validation.documentInvalid', {
+      ok: false,
+      warnings: [],
+      errors: duplicateIndexes.map((index) => {
+        const item = items.find((row) => row.id === candidate.lines[index].itemId);
+        return {
+          code: 'validation.duplicateItemLine',
+          field: 'lines',
+          index,
+          params: { item: item ? item.name : candidate.lines[index].itemId },
+        };
+      }),
+    });
+  }
+
+  /**
    * Commit-time stock re-check, run INSIDE the write transaction so two tabs (or a
    * tab and a sync pull) cannot both pass a stale pre-check and oversell together.
    * Throwing here aborts the transaction: no document, no number consumed, no outbox
@@ -546,7 +595,10 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
       ? [storeName, 'outbox', 'auditLog', 'items']
       : [storeName, 'outbox', 'auditLog'];
     await db.tx(txStores, 'readwrite', async (tx) => {
-      if (storeName === 'documents') await assertStockInsideTx(tx, record, null);
+      if (storeName === 'documents') {
+        await assertStockInsideTx(tx, record, null);
+        await assertNoDuplicateItemLinesInsideTx(tx, record);
+      }
       await tx.put(storeName, record);
       await tx.put('outbox', outboxRow(storeName, record, 'put'));
       await auditInside(tx, {
@@ -576,6 +628,7 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     await db.tx(txStores, 'readwrite', async (tx) => {
       if (storeName === 'documents') {
         await assertStockInsideTx(tx, merged, existing);
+        await assertNoDuplicateItemLinesInsideTx(tx, merged);
         await assertTimelineInsideTx(tx, merged, existing, options.allowNegativeStockTimeline === true);
       }
       await tx.put(storeName, merged);
@@ -668,6 +721,7 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     if (!validation.ok) throw new StoreError('validation.documentInvalid', validation);
     const record = await db.tx(['documents', 'outbox', 'auditLog', 'meta', 'items'], 'readwrite', async (tx) => {
       await assertStockInsideTx(tx, payload, null);
+      await assertNoDuplicateItemLinesInsideTx(tx, payload);
       const number = await nextNumberInTx(tx, payload.division, payload.type);
       const created = stampCreate({
         ...payload,
@@ -719,6 +773,7 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     if (!validation.ok) throw new StoreError('validation.documentInvalid', validation);
     const record = await db.tx(['documents', 'outbox', 'auditLog', 'items'], 'readwrite', async (tx) => {
       await assertStockInsideTx(tx, merged, existing);
+      await assertNoDuplicateItemLinesInsideTx(tx, merged);
       await assertTimelineInsideTx(tx, merged, existing, options.allowNegativeStockTimeline === true);
       const updated = stampUpdate(existing, clean);
       await tx.put('documents', updated);
@@ -799,6 +854,7 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
       };
       if (storeName === 'documents') {
         await assertStockInsideTx(tx, restored, existing && !existing.deletedAt ? existing : null);
+        await assertNoDuplicateItemLinesInsideTx(tx, restored);
       }
       await tx.put(storeName, restored);
       // `restore` tells the Worker this is a deliberate resurrection: a plain edit cannot
