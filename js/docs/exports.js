@@ -34,7 +34,7 @@ export function exportExcel({ fileName, title, period, columns, rows, totals, se
   const sheet = {
     name: (title || t('reports.document')).slice(0, 31),
     titleBlock: {
-      company: (settings && settings.public && settings.public.businessName) || t('app.name'),
+      company: (settings && settings.public && settings.public.businessName) || 'المستقبل للدواجن والأعلاف',
       title,
       period,
       generated: new Date().toLocaleDateString('en-GB'),

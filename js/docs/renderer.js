@@ -224,16 +224,21 @@ export function createLayout({ measure = approximateMeasure, page = PAGE, divisi
       ensure(62 + minRowHeight);
       drawHeader();
       rows.forEach((row, rowIndex) => {
+        // Detail rows (an invoice's items under it in a statement) read as a
+        // quieter sub-line: smaller, muted, tighter, never zebra-striped.
+        const rowSize = row.detail ? Math.max(20, size - 5) : size;
+        const rowFont = row.detail ? fontString(400, rowSize) : font;
+        const rowMinHeight = row.detail ? Math.round(minRowHeight * 0.78) : minRowHeight;
         const cells = columns.map((column, index) => {
           const value = column.render ? column.render(row) : row[column.key];
           return {
             text: value === null || value === undefined ? '' : String(value),
-            lines: wrapText(value === null || value === undefined ? '' : String(value), widths[index] - padding * 2, font, measure),
+            lines: wrapText(value === null || value === undefined ? '' : String(value), widths[index] - padding * 2, rowFont, measure),
           };
         });
-        const height = Math.max(minRowHeight, ...cells.map((cell) => cell.lines.length * Math.round(size * 1.45) + padding * 1.2));
+        const height = Math.max(rowMinHeight, ...cells.map((cell) => cell.lines.length * Math.round(rowSize * 1.45) + padding * 1.2));
         if (ensure(height)) drawHeader();
-        if (rowIndex % 2 === 1) {
+        if (!row.detail && rowIndex % 2 === 1) {
           current.ops.push({ type: 'rect', x: page.margin, y, width: contentWidth, height, fill: ZEBRA, radius: 0 });
         }
         cells.forEach((cell, index) => {
@@ -242,11 +247,11 @@ export function createLayout({ measure = approximateMeasure, page = PAGE, divisi
             current.ops.push({
               type: 'text',
               x: column.align === 'left' ? xs[index] + padding : xs[index] + widths[index] - padding,
-              y: y + padding * 0.9 + Math.round(size * 1.45) * (lineIndex + 0.75),
+              y: y + padding * 0.9 + Math.round(rowSize * 1.45) * (lineIndex + 0.75),
               text: line,
-              font,
-              size,
-              color: INK,
+              font: rowFont,
+              size: rowSize,
+              color: row.detail ? '#5f6f6a' : INK,
               align: column.align === 'left' ? 'left' : 'right',
             });
           });
@@ -308,7 +313,7 @@ export function createLayout({ measure = approximateMeasure, page = PAGE, divisi
       y += height;
       return api;
     },
-    finish({ footerNote, brand = 'نمو', pageLabel = 'صفحة' }) {
+    finish({ footerNote, brand = 'المستقبل للدواجن والأعلاف', pageLabel = 'صفحة' }) {
       const total = pages.length;
       pages.forEach((sheet, index) => {
         const footY = page.height - page.margin - 10;
@@ -320,7 +325,7 @@ export function createLayout({ measure = approximateMeasure, page = PAGE, divisi
           type: 'text', x: page.margin, y: footY, text: `${pageLabel} ${toWesternDigits(index + 1)} من ${toWesternDigits(total)}`, font: fontString(400, 25), size: 25, color: MUTED, align: 'left',
         });
         sheet.ops.push({
-          type: 'text', x: page.margin + contentWidth / 2, y: footY, text: brand, font: fontString(700, 26), size: 26, color: accent, align: 'center',
+          type: 'text', x: page.margin + contentWidth / 2, y: footY, text: brand, font: fontString(700, 32), size: 32, color: accent, align: 'center',
         });
         // the accent line at the very top of the page
         sheet.ops.unshift({ type: 'rect', x: 0, y: 0, width: page.width, height: 10, fill: accent, radius: 0 });

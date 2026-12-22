@@ -210,13 +210,19 @@ export function buildWorkbook({ sheets, title = 'تقرير', rightToLeft = true
       }).join('')}</row>`
       : '';
     const lastColumn = columnName(Math.max(columns.length - 1, 0));
-    const lastRow = sheet.rows.length + offset + 1 + (sheet.totals && sheet.totals.length ? 1 : 0);
+    const noteRowNumber = totalsRowNumber + 1;
+    const noteRow = sheet.note
+      ? `<row r="${noteRowNumber}" ht="20" customHeight="1">${cellXml(`A${noteRowNumber}`, { value: sheet.note, style: STYLE.subtitle })}</row>`
+      : '';
+    const mergeCells = sheet.note && columns.length > 1
+      ? `<mergeCells count="1"><mergeCell ref="A${noteRowNumber}:${lastColumn}${noteRowNumber}"/></mergeCells>`
+      : '';
     return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
 <sheetViews><sheetView${rightToLeft ? ' rightToLeft="1"' : ''} workbookViewId="0"><pane ySplit="${offset + 1}" topLeftCell="A${offset + 2}" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>
 <sheetFormatPr defaultRowHeight="20"/>
 <cols>${widths}</cols>
-<sheetData>${titleRows.join('')}${header}${body}${totalRow}</sheetData>
+<sheetData>${titleRows.join('')}${header}${body}${totalRow}${noteRow}</sheetData>${mergeCells}
 <autoFilter ref="A${offset + 1}:${lastColumn}${Math.max(sheet.rows.length + offset + 1, 1)}"/>
 <pageMargins left="0.4" right="0.4" top="0.5" bottom="0.5" header="0.3" footer="0.3"/>
 <pageSetup orientation="landscape" paperSize="9" fitToWidth="1" fitToHeight="0"/>
@@ -254,8 +260,8 @@ ${sheets.map((sheet, index) => `<Override PartName="/xl/worksheets/sheet${index 
   const docPropsCore = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
 <dc:title>${escapeXml(title)}</dc:title>
-<dc:creator>${escapeXml(sheets[0] && sheets[0].titleBlock ? sheets[0].titleBlock.company || 'Nomo' : 'Nomo')}</dc:creator>
-<cp:lastModifiedBy>${escapeXml(sheets[0] && sheets[0].titleBlock ? sheets[0].titleBlock.company || 'Nomo' : 'Nomo')}</cp:lastModifiedBy>
+<dc:creator>${escapeXml(sheets[0] && sheets[0].titleBlock ? sheets[0].titleBlock.company || 'المستقبل للدواجن والأعلاف' : 'المستقبل للدواجن والأعلاف')}</dc:creator>
+<cp:lastModifiedBy>${escapeXml(sheets[0] && sheets[0].titleBlock ? sheets[0].titleBlock.company || 'المستقبل للدواجن والأعلاف' : 'المستقبل للدواجن والأعلاف')}</cp:lastModifiedBy>
 <dcterms:created xsi:type="dcterms:W3CDTF">${new Date().toISOString().slice(0, 19)}Z</dcterms:created>
 </cp:coreProperties>`;
 
@@ -273,15 +279,37 @@ ${sheets.map((sheet, index) => `<Override PartName="/xl/worksheets/sheet${index 
 
 /** A statement sheet ready for Excel: one row per movement with a running balance. */
 export function statementSheet({ party, movements = [], opening = 0, closing = 0, digits = 'western', totals = null }) {
-  const rows = movements.map((movement, index) => ([
-    { value: index + 1, type: 'number' },
-    { value: excelDate(movement.date), type: 'date' },
-    movement.label || '',
-    movement.reference || '',
-    { value: (movement.debit || 0) / 100, type: 'number' },
-    { value: (movement.credit || 0) / 100, type: 'number' },
-    { value: (movement.balance || 0) / 100, type: 'number' },
-  ]));
+  // 3.3.16: each invoice's items detailed under it, exactly as on paper.
+  // Detail rows are display only: their net sits in its own detail column,
+  // never in debit/credit, so summing either money column by hand still
+  // equals the printed totals row. A note under the totals says so too.
+  const rows = [];
+  movements.forEach((movement, index) => {
+    rows.push([
+      { value: index + 1, type: 'number' },
+      { value: excelDate(movement.date), type: 'date' },
+      movement.label || '',
+      movement.reference || '',
+      { value: (movement.debit || 0) / 100, type: 'number' },
+      { value: (movement.credit || 0) / 100, type: 'number' },
+      { value: (movement.balance || 0) / 100, type: 'number' },
+      '',
+    ]);
+    for (const detail of movement.details || []) {
+      const qty = (Math.trunc(detail.qty3 || 0) / 1000).toString();
+      const discount = detail.discount ? ` · خصم ${(detail.discount / 100).toFixed(2)}` : '';
+      rows.push([
+        '',
+        '',
+        `↳ ${detail.name} — ${qty} ${detail.unit || ''} × ${(detail.unitPrice / 100).toFixed(2)}${discount}`,
+        '',
+        '',
+        '',
+        '',
+        { value: detail.net / 100, type: 'number' },
+      ]);
+    }
+  });
   return {
     name: 'كشف حساب',
     columns: [
@@ -292,6 +320,7 @@ export function statementSheet({ party, movements = [], opening = 0, closing = 0
       { label: 'مدين', width: 14, type: 'number' },
       { label: 'دائن', width: 14, type: 'number' },
       { label: 'الرصيد', width: 16, type: 'number' },
+      { label: 'إجمالي الصنف (تفصيل فقط)', width: 20, type: 'number' },
     ],
     rows,
     totals: [
@@ -299,6 +328,8 @@ export function statementSheet({ party, movements = [], opening = 0, closing = 0
       { value: (totals ? totals.debit : movements.reduce((sum, movement) => sum + (movement.debit || 0), 0)) / 100, type: 'number' },
       { value: (totals ? totals.credit : movements.reduce((sum, movement) => sum + (movement.credit || 0), 0)) / 100, type: 'number' },
       { value: closing / 100, type: 'number' },
+      '',
     ],
+    note: 'سطور الأصناف تحت كل فاتورة تفصيل لها فقط، ولا تدخل في الإجماليات.',
   };
 }

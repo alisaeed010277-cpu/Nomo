@@ -71,7 +71,7 @@ function drawHeader(layout, { profile, title, subtitle, division }) {
     layout.image(logo, { x: page.margin + contentWidth - logoSize, y: top, width: logoSize, height: logoSize });
   }
   const nameSize = 46;
-  layout.textAt(profile.businessName || 'نمو', {
+  layout.textAt(profile.businessName || 'المستقبل للدواجن والأعلاف', {
     x: page.margin, y: top + 6, width: textWidth, size: nameSize, weight: 700, color: '#082820',
   });
   let cursor = top + nameSize * 1.6;
@@ -304,20 +304,41 @@ export function buildStatementPlan({
   ]);
   layout.space(6);
 
-  const rows = movements.map((movement, index) => ({
-    index,
-    date: formatDate(movement.date),
-    label: movement.label || '',
-    reference: movement.reference || '',
-    debit: movement.debit ? moneyText(movement.debit, digits) : '',
-    credit: movement.credit ? moneyText(movement.credit, digits) : '',
-    balance: movement.balance === null || movement.balance === undefined ? '' : moneyText(movement.balance, digits),
-  }));
+  // 3.3.16: under every invoice, its items detailed (name, quantity and unit,
+  // unit price, discount, line net on the invoice's own side). Detail rows
+  // carry no date, reference or running balance and are excluded from the
+  // totals box below, which is computed from the movements alone.
+  const rows = [];
+  let movementIndex = 0;
+  for (const movement of movements) {
+    rows.push({
+      index: movementIndex++,
+      date: formatDate(movement.date),
+      label: movement.label || '',
+      reference: movement.reference || '',
+      debit: movement.debit ? moneyText(movement.debit, digits) : '',
+      credit: movement.credit ? moneyText(movement.credit, digits) : '',
+      balance: movement.balance === null || movement.balance === undefined ? '' : moneyText(movement.balance, digits),
+    });
+    for (const detail of movement.details || []) {
+      const discount = detail.discount ? ` · خصم ${moneyText(detail.discount, digits)}` : '';
+      rows.push({
+        detail: true,
+        index: '',
+        date: '',
+        label: `↳ ${detail.name} — ${toWesternDigits(qtyText(detail.qty3))} ${detail.unit || ''} × ${moneyText(detail.unitPrice, digits)}${discount}`,
+        reference: '',
+        debit: movement.debit ? moneyText(detail.net, digits) : '',
+        credit: movement.debit ? '' : moneyText(detail.net, digits),
+        balance: '',
+      });
+    }
+  }
 
   if (rows.length) {
     layout.table({
       columns: [
-        { key: 'index', label: 'م', width: 0.5, render: (row) => toWesternDigits(row.index + 1) },
+        { key: 'index', label: 'م', width: 0.5, render: (row) => (row.index === '' ? '' : toWesternDigits(row.index + 1)) },
         { key: 'date', label: 'التاريخ', width: 1.5, render: (row) => row.date },
         { key: 'label', label: 'البيان', width: 3.4, align: 'left', render: (row) => row.label },
         { key: 'reference', label: 'المرجع', width: 1.5, render: (row) => row.reference },
@@ -331,6 +352,10 @@ export function buildStatementPlan({
     layout.text('لا توجد حركات في هذه الفترة.', { size: 29, color: '#6b7a75' });
   }
 
+  if (movements.some((movement) => (movement.details || []).length)) {
+    layout.space(8);
+    layout.text('سطور الأصناف تحت كل فاتورة تفصيل لها فقط، ولا تدخل في الإجماليات.', { size: 24, color: '#6b7a75' });
+  }
   layout.space(14);
   const totalDebit = totals ? totals.debit : movements.reduce((sum, movement) => sum + (movement.debit || 0), 0);
   const totalCredit = totals ? totals.credit : movements.reduce((sum, movement) => sum + (movement.credit || 0), 0);

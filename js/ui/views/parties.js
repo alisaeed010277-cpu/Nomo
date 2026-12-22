@@ -1,6 +1,6 @@
 // Customers and suppliers: one set of components parameterised by role.
 
-import { computePartyBalances, computeAging, computeDocumentTotals, planAllocationRepair } from '../../domain/ledger.js';
+import { computePartyBalances, computeAging, computeDocumentTotals, planAllocationRepair, statementLineDetails } from '../../domain/ledger.js';
 import { chequeCountsForParty, normaliseChequeMode } from '../../domain/cheques.js';
 import { creditDaysFor, DEFAULT_CREDIT_DAYS } from '../../domain/credit.js';
 import { can } from '../../auth/permissions.js';
@@ -557,6 +557,7 @@ export function statementMovements({ party, role, documents, payments, dataset, 
     });
   }
   const entries = [];
+  const itemById = new Map(((dataset && dataset.items) || []).map((item) => [item.id, item]));
   let seq = 0;
   const wantedTypes = role === 'supplier'
     ? ['purchase', 'purchaseReturn', 'purchaseCredit']
@@ -575,6 +576,9 @@ export function statementMovements({ party, role, documents, payments, dataset, 
       reference: document.number || '',
       debit: isDebit ? totals.total : 0,
       credit: isDebit ? 0 : totals.total,
+      // 3.3.16: the invoice's items detailed under it, display only — the
+      // totals and running balance below never read these lines.
+      details: statementLineDetails(document, totals, itemById),
     });
     // Money handed over with the invoice itself is a movement like any other. Without this
     // row the statement's closing balance drifts from the party balance by exactly the amount
@@ -688,7 +692,7 @@ export async function openStatement(ctx, party, role, documents, payments, datas
     xlsx: () => {
       const sheet = statementSheet({ party, movements: rows, opening, closing, totals });
       sheet.titleBlock = {
-        company: settings.public.businessName || t('app.name'),
+        company: settings.public.businessName || t('app.printBrand'),
         title: `${t('parties.statement')} · ${name}`,
         period,
         generated: fmtDate(today()),

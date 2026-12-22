@@ -108,7 +108,7 @@ export function buildPdf(pages, options = {}) {
     ? `D:${createdAt.toISOString().replace(/[-:T]/g, '').slice(0, 14)}Z`
     : 'D:19700101000000Z';
   startObject(infoId);
-  push(`<< /Title ${literal(options.title || 'Nomo document')} /Author ${literal(options.author || 'Nomo')} `
+  push(`<< /Title ${literal(options.title || 'Nomo document')} /Author ${literal(options.author || 'المستقبل للدواجن والأعلاف')} `
     + `/Subject ${literal(options.subject || '')} /Producer ${literal('Nomo 4.0')} /CreationDate (${stamp}) >>\n`);
   endObject();
 

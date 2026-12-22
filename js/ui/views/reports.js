@@ -300,13 +300,13 @@ export async function render(ctx) {
       fileName: reportFileName(id, period.from, period.to, 'pdf'),
       xlsxName: reportFileName(id, period.from, period.to, 'xlsx'),
       title,
-      pdfOptions: { title, author: settings.public.businessName || 'Nomo' },
+      pdfOptions: { title, author: settings.public.businessName || t('app.printBrand') },
       shareText: `${title} · ${period.label}`,
       xlsx: () => {
         const sheet = {
           name: (title || t('reports.document')).slice(0, 31),
           titleBlock: {
-            company: settings.public.businessName || t('app.name'),
+            company: settings.public.businessName || t('app.printBrand'),
             title,
             period: period.label,
             generated: fmtDate(today()),

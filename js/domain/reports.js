@@ -762,8 +762,8 @@ export function auditReport({ auditLog, range, division, userNames }) {
   return { id: 'audit', columns, rows, totals: {} };
 }
 
-export function statementReport({ partyId, role, documents, payments, openingBalances, options }) {
-  const rows = buildStatement({ partyId, role, documents, payments, openingBalances }, options || {});
+export function statementReport({ partyId, role, documents, payments, openingBalances, items, options }) {
+  const rows = buildStatement({ partyId, role, documents, payments, openingBalances, items }, options || {});
   const columns = [
     { key: 'date', labelKey: 'reports.columns.date', type: 'date' },
     { key: 'number', labelKey: 'reports.columns.number', type: 'text' },

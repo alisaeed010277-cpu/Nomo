@@ -766,8 +766,41 @@ export function computeAccountBalances({ accounts, documents, payments, transfer
   return { accounts: result, treasuryTotal };
 }
 
+
+/**
+ * Display-only invoice lines for a detailed party statement (3.3.16, client
+ * request): item, quantity in its entered unit, unit price, discount and the
+ * line net after every discount. The nets sum to the document total exactly
+ * (computeDocumentTotals distributes the invoice discount over the lines),
+ * but they never enter any balance or statement total — the document row
+ * above them stays the only movement.
+ */
+export function statementLineDetails(document, totals, itemById) {
+  const priced = totals || computeDocumentTotals(document);
+  return priced.lines.map((line) => {
+    const item = itemById ? itemById.get(line.itemId) : null;
+    let name = item ? item.name : '—';
+    if (item && item.division === 'meds') {
+      const attrs = item.attrs || {};
+      const size = Number(attrs.packSize);
+      if (Number.isFinite(size) && size > 0 && attrs.packUnit) name = `${item.name} ${size} ${attrs.packUnit}`;
+    }
+    return {
+      itemId: line.itemId,
+      name,
+      qty3: Math.trunc(line.qty3 || 0),
+      unit: line.unit || (item ? item.baseUnit || '' : ''),
+      unitPrice: Math.trunc(line.unitPrice || 0),
+      gross: line.gross,
+      discount: line.discountAmount + line.allocatedInvoiceDiscount,
+      net: line.netAfterInvoiceDiscount,
+    };
+  });
+}
+
 /** Statement rows for one party and role, oldest first, with a running balance. */
-export function buildStatement({ partyId, role, documents, payments, openingBalances }, options = {}) {
+export function buildStatement({ partyId, role, documents, payments, openingBalances, items }, options = {}) {
+  const itemById = new Map((items || []).map((item) => [item.id, item]));
   const mode = normaliseChequeMode(options.chequeBalanceAt);
   const rows = [];
   let seq = 0;
@@ -790,20 +823,21 @@ export function buildStatement({ partyId, role, documents, payments, openingBala
   for (const document of documents || []) {
     if (document.partyId !== partyId || !wanted.includes(document.type)) continue;
     const totals = computeDocumentTotals(document);
+    const details = statementLineDetails(document, totals, itemById);
     const paidNow = Math.trunc(document.paidNow || 0);
     if (role === 'customer') {
       if (document.type === 'sale') {
-        push({ date: document.date, kind: 'document', refId: document.id, number: document.number, documentType: document.type, label: 'sale', debit: totals.total, credit: 0 }, document);
+        push({ date: document.date, kind: 'document', refId: document.id, number: document.number, documentType: document.type, label: 'sale', debit: totals.total, credit: 0, details }, document);
         if (paidNow) push({ date: document.date, kind: 'paidNow', refId: document.id, number: document.number, label: 'paidNow', debit: 0, credit: paidNow }, document);
       } else {
-        push({ date: document.date, kind: 'document', refId: document.id, number: document.number, documentType: document.type, label: document.type, debit: 0, credit: totals.total }, document);
+        push({ date: document.date, kind: 'document', refId: document.id, number: document.number, documentType: document.type, label: document.type, debit: 0, credit: totals.total, details }, document);
         if (paidNow) push({ date: document.date, kind: 'paidNow', refId: document.id, number: document.number, label: 'refundPaid', debit: paidNow, credit: 0 }, document);
       }
     } else if (document.type === 'purchase') {
-      push({ date: document.date, kind: 'document', refId: document.id, number: document.number, documentType: document.type, label: 'purchase', debit: 0, credit: totals.total }, document);
+      push({ date: document.date, kind: 'document', refId: document.id, number: document.number, documentType: document.type, label: 'purchase', debit: 0, credit: totals.total, details }, document);
       if (paidNow) push({ date: document.date, kind: 'paidNow', refId: document.id, number: document.number, label: 'paidNow', debit: paidNow, credit: 0 }, document);
     } else {
-      push({ date: document.date, kind: 'document', refId: document.id, number: document.number, documentType: document.type, label: document.type, debit: totals.total, credit: 0 }, document);
+      push({ date: document.date, kind: 'document', refId: document.id, number: document.number, documentType: document.type, label: document.type, debit: totals.total, credit: 0, details }, document);
       if (paidNow) push({ date: document.date, kind: 'paidNow', refId: document.id, number: document.number, label: 'refundReceived', debit: 0, credit: paidNow }, document);
     }
   }

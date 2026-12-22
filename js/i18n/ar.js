@@ -6,6 +6,7 @@ export const messages = {
   app: {
     name: 'نمو',
     tagline: 'الكتاكيت والعلف والأدوية',
+    printBrand: 'المستقبل للدواجن والأعلاف',
   },
   launcher: {
     hint: 'اختر البند للدخول إلى حساباته',
