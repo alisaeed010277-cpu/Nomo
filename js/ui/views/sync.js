@@ -68,7 +68,13 @@ export async function render(ctx) {
         onClick: async () => {
           clear(note);
           const result = await persistAddress(store, addressState.base);
-          if (result.ok) toast(t('sync.serverSaved'), { tone: 'success' });
+          if (result.ok) {
+            // Show the normalized address that was actually saved, so a
+            // trailing slash in the field never looks like a saved error.
+            addressState.base = result.value;
+            input.value = result.value;
+            toast(t('sync.serverSaved'), { tone: 'success' });
+          }
           else note.appendChild(inlineError(t('sync.serverInvalid')));
         },
       }),
@@ -84,6 +90,8 @@ export async function render(ctx) {
           }
           note.appendChild(el('p', { class: 'muted' }, t('sync.checking')));
           try {
+            addressState.base = valid.value;
+            input.value = valid.value;
             setApiBase(valid.value);
             const result = await api.health();
             clear(note);

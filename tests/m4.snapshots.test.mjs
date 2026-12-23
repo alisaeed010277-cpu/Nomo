@@ -83,11 +83,14 @@ const CASES = {
 };
 
 function signature(plan) {
+  // The statement stamps today's date; normalize it so the snapshot does
+  // not become a time bomb that fails the day after it was written.
+  const norm = (text) => String(text).replace(/تاريخ الكشف: \d{4}-\d{2}-\d{2}/, 'تاريخ الكشف: <today>');
   return {
     pages: plan.pages.length,
     ops: plan.pages.map((page) => page.ops.length),
-    text: plan.pages.map((page) => page.ops.filter((op) => op.type === 'text').map((op) => op.text)),
-    positions: plan.pages.map((page) => page.ops.filter((op) => op.type === 'text').map((op) => [op.text, Math.round(op.y)])),
+    text: plan.pages.map((page) => page.ops.filter((op) => op.type === 'text').map((op) => norm(op.text))),
+    positions: plan.pages.map((page) => page.ops.filter((op) => op.type === 'text').map((op) => [norm(op.text), Math.round(op.y)])),
   };
 }
 
@@ -102,7 +105,7 @@ for (const [name, build] of Object.entries(CASES)) {
       assert.ok(true, `wrote ${name}.json`);
       return;
     }
-    const expected = JSON.parse(readFileSync(path, 'utf8'));
+    const expected = JSON.parse(readFileSync(path, 'utf8').replace(/تاريخ الكشف: \d{4}-\d{2}-\d{2}/g, 'تاريخ الكشف: <today>'));
     assert.equal(actual.pages, expected.pages, 'page count');
     assert.deepEqual(actual.ops, expected.ops, 'ops per page');
     assert.deepEqual(actual.text, expected.text, 'text on each page');

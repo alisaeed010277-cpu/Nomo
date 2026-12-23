@@ -199,8 +199,10 @@ export function openSetupFlow({ db, store, engine, session, onDone }) {
         const health = await api.health();
         if (!health || !health.ok) throw new api.SyncHttpError(0, 'unhealthy');
         await snapshotBeforeSetup(db);
-        const exported = await exportBackupNow(db).catch(() => null);
-        if (exported) toast(t('sync.backupDone', { file: exported }), { tone: 'success' });
+        // No automatic backup download here: on iOS Safari a programmatic
+        // blob download opens the file preview over the app and the setup
+        // fetch that follows dies as a network error. The internal snapshot
+        // above is the safety copy; the manual export stays available.
         const response = await api.setup({
           protocolVersion: PROTOCOL_VERSION,
           setupKey: state.setupKey.trim(),
@@ -292,6 +294,7 @@ function describeError(error) {
     if (error.code === 'device-revoked') return t('sync.errorRevoked');
     if (error.code === 'wrong-pin') return t('sync.wrongPin');
     if (error.code === 'pin-unchanged') return t('sync.pinUnchanged');
+    if (error.code === 'timeout') return t('sync.errorTimeout');
     if (error.isNetwork) return t('sync.errorNetwork');
     return t('sync.errorServer', { code: error.code });
   }
