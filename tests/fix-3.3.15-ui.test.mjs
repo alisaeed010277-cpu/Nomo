@@ -207,7 +207,7 @@ test('4.6 reports: CSV header escaped, Excel date/bool/user, totals type, canAny
   assert.doesNotMatch(reports, /formatCell\(report\.totals\[column\.key\], 'money'\)/);
   assert.match(reports, /canAny\('viewCostProfit'\)/);
   assert.doesNotMatch(reports, /consolidated' \? 'chicks' : division/);
-  assert.match(reports, /SNAPSHOT_REPORTS = \['stockValuation', 'itemsWithoutCost', 'cheques'\]/);
+  assert.match(reports, /SNAPSHOT_REPORTS = \['stockValuation', 'itemsWithoutCost', 'cheques', 'itemHistory'\]/);
   assert.match(reports, /effectivePeriod\(state\.openId\)\.label/);
 });
 

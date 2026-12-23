@@ -312,14 +312,14 @@ export function listRow({ title, subtitle, trailing, onClick, tone, badge }) {
   trailing ? el('span', { class: 'list-row__trailing' }, trailing) : null);
 }
 
-export function dataTable({ columns, rows, renderCell, onRowClick, empty, compact, footer, grid }) {
+export function dataTable({ columns, rows, renderCell, onRowClick, empty, compact, footer, grid, tableClass }) {
   if (!rows || rows.length === 0) return empty || emptyState({ title: t('common.noData'), hint: t('common.noDataHint') });
   if (grid) return splitTable({ columns, rows, renderCell, footer });
-  const table = el('table', { class: `table${compact ? ' table--compact' : ''}` });
+  const table = el('table', { class: `table${compact ? ' table--compact' : ''}${tableClass ? ` ${tableClass}` : ''}` });
   const head = el('thead');
   const headRow = el('tr');
   for (const column of columns) {
-    headRow.appendChild(el('th', { class: column.align ? `align-${column.align}` : null, scope: 'col' }, column.label));
+    headRow.appendChild(el('th', { class: `${column.align ? `align-${column.align} ` : ''}col-${column.key}`, scope: 'col' }, column.label));
   }
   head.appendChild(headRow);
   table.appendChild(head);
@@ -328,7 +328,7 @@ export function dataTable({ columns, rows, renderCell, onRowClick, empty, compac
     const tr = el('tr', { onClick: onRowClick ? () => onRowClick(row) : null, class: onRowClick ? 'table__row--clickable' : null });
     for (const column of columns) {
       const content = renderCell ? renderCell(row, column) : row[column.key];
-      tr.appendChild(el('td', { class: column.align ? `align-${column.align}` : null, 'data-label': column.label }, content === null || content === undefined ? '' : content));
+      tr.appendChild(el('td', { class: `${column.align ? `align-${column.align} ` : ''}col-${column.key}`, 'data-label': column.label }, content === null || content === undefined ? '' : content));
     }
     body.appendChild(tr);
   }

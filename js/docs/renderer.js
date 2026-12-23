@@ -56,6 +56,21 @@ export function moneyText(piasters, digits = 'western') {
   return text;
 }
 
+/**
+ * Real canvas measuring for the browser: approximateMeasure overestimates
+ * Arabic (0.55em per character), which wrapped «مصنع الأعلاف الوطني» onto a
+ * second line in a column it actually fits. Falls back to the approximation
+ * outside a browser (node tests keep their deterministic measurer).
+ */
+let measureCtx = null;
+export function canvasMeasure(text, font) {
+  if (typeof document === 'undefined') return approximateMeasure(text, font);
+  if (!measureCtx) measureCtx = document.createElement('canvas').getContext('2d');
+  if (!measureCtx) return approximateMeasure(text, font);
+  measureCtx.font = font;
+  return measureCtx.measureText(String(text || '')).width;
+}
+
 /** Splits text into lines that fit maxWidth, never breaking a word. */
 export function wrapText(text, maxWidth, font, measure) {
   const value = String(text === null || text === undefined ? '' : text);

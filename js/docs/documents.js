@@ -3,7 +3,7 @@
 
 import { DIVISIONS, PURCHASE_TYPES, divisionNameAr } from '../config/divisions.js';
 import { computeDocumentTotals, isOpenInvoiceType } from '../domain/ledger.js';
-import { createLayout, DIVISION_COLOR, DOC_BLUE, DOC_TITLE, PAGE, moneyText } from './renderer.js';
+import { createLayout, canvasMeasure, DIVISION_COLOR, DOC_BLUE, DOC_TITLE, PAGE, moneyText } from './renderer.js';
 import { amountInWords } from './amount-words.js';
 import { toWesternDigits } from '../domain/money.js';
 import { chequeStatusLabelKey } from '../domain/cheques.js';
@@ -443,9 +443,9 @@ export function buildSummaryPlan({
  * Any 3.8 report as a document: the same lines the screen shows, label and amount,
  * so «ملخص اليوم» and every report can be printed, sent and shared.
  */
-export function buildLinesPlan({ settings, title, subtitle = '', rows = [], columns = null, totals = null, digits = 'western', notes = [] }) {
+export function buildLinesPlan({ settings, title, subtitle = '', rows = [], columns = null, totals = null, digits = 'western', notes = [], tableOptions = null }) {
   const profile = settings.public || {};
-  const layout = createLayout({ division: 'consolidated', digits }).start();
+  const layout = createLayout({ division: 'consolidated', digits, measure: canvasMeasure }).start();
   drawHeader(layout, { profile, title, meta: subtitle ? `${title} · ${subtitle}` : title });
 
   if (columns && columns.length) {
@@ -458,8 +458,9 @@ export function buildLinesPlan({ settings, title, subtitle = '', rows = [], colu
       return cells;
     });
     layout.table({
+      ...(tableOptions || {}),
       columns: [
-        { key: 'index', label: 'م', width: 0.5, render: (row) => row.index },
+        { key: 'index', label: 'م', width: (tableOptions && tableOptions.indexWidth) || 0.5, render: (row) => row.index },
         ...columns.map((column) => ({
           key: column.key,
           label: column.label || column.labelKey || '',

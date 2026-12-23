@@ -4,16 +4,18 @@ import {
   salesAndPurchasesReport, itemProfitabilityReport, partyProfitabilityReport, agingReport, partySummaryReport,
   supplierDuesReport, treasuryMovementReport, expensesByCategoryReport, stockValuationReport,
   slowMovingReport, nearExpiryReport, itemsWithoutCostReport, auditReport,
-  chequesReport, incomeStatementReport as buildIncomeStatement, todaySummaryReport,
+  chequesReport, incomeStatementReport as buildIncomeStatement, todaySummaryReport, itemHistoryReport,
 } from '../../domain/reports.js';
 import { can, canAny } from '../../auth/permissions.js';
 import { t } from '../../i18n/ar.js';
 import { buildLinesPlan } from '../../docs/documents.js';
 import { openDocumentPreview } from '../../docs/preview.js';
+import { ensureDocumentFonts } from '../../docs/canvas.js';
 import { reportFileName } from '../../docs/files.js';
 import { buildWorkbook, excelDate } from '../../docs/xlsx.js';
 import { money, qty, date as fmtDate, dateTime, digits, today, startOfMonth, endOfMonth, monthLabel } from '../format.js';
-import { el, frag, clear, pageHeader, card, button, field, textInput, emptyState, accordion, dataTable, periodRange, segmented, dateInput } from '../components.js';
+import { el, frag, clear, pageHeader, card, button, field, textInput, emptyState, accordion, dataTable, periodRange, segmented, dateInput, selectInput } from '../components.js';
+import { itemDisplayName, divisionSuffix } from '../../config/divisions.js';
 import { toast } from '../toast.js';
 import { navigate } from '../../router.js';
 import { csvCell, csvText, exportText } from '../../docs/csv.js';
@@ -25,6 +27,7 @@ const REPORT_LIST = [
   { id: 'sales', titleKey: 'reports.titles.sales', needsCost: false },
   { id: 'purchases', titleKey: 'reports.titles.purchases', needsCost: false },
   { id: 'itemProfitability', titleKey: 'reports.titles.itemProfitability', needsCost: true },
+  { id: 'itemHistory', titleKey: 'reports.titles.itemHistory', needsCost: false },
   { id: 'customerProfitability', titleKey: 'reports.titles.customerProfitability', needsCost: true },
   { id: 'supplierProfitability', titleKey: 'reports.titles.supplierProfitability', needsCost: true },
   { id: 'customerSummary', titleKey: 'reports.titles.customerSummary', needsCost: false },
@@ -50,7 +53,7 @@ export async function render(ctx) {
   const derived = await store.derived();
   const settings = await store.settings();
   const chequeOptions = { chequeBalanceAt: settings.private.chequeBalanceAt };
-  const state = { openId: null, period: 'month', from: '', to: '' };
+  const state = { openId: null, period: 'month', from: '', to: '', itemHistoryItemId: '' };
   const bodyNode = el('div', { class: 'stack' });
 
   // In المجمّع the cost columns show when the user may see cost in any division,
@@ -77,6 +80,9 @@ export async function render(ctx) {
       const asOf = r.to && r.to < today() ? r.to : today();
       return { from: r.from, to: asOf, label: t('reports.asOfSummary', { to: fmtDate(asOf) }) };
     }
+    if (id === 'itemHistory') {
+      return { from: '', to: today(), label: t('reports.itemHistoryAll') };
+    }
     if (['stockValuation', 'itemsWithoutCost', 'cheques'].includes(id)) {
       return { from: r.from, to: r.to, label: t('reports.snapshotNow') };
     }
@@ -96,6 +102,11 @@ export async function render(ctx) {
         return salesAndPurchasesReport({ documents: dataset.documents, range: r, division, type: 'purchase', parties: dataset.parties, mixedDivisions: division === 'consolidated' });
       case 'itemProfitability':
         return itemProfitabilityReport({ items: dataset.items, documents: dataset.documents, docCosts: derived.stock.docCosts, range: r, division });
+      case 'itemHistory': {
+        const pool = dataset.items.filter((item) => division === 'consolidated' || item.division === division);
+        const item = pool.find((entry) => entry.id === state.itemHistoryItemId) || pool[0] || null;
+        return itemHistoryReport({ item, documents: dataset.documents, parties: dataset.parties });
+      }
       case 'customerProfitability':
         return partyProfitabilityReport({ parties: dataset.parties, documents: dataset.documents, docCosts: derived.stock.docCosts, range: r, division, role: 'customer' });
       case 'supplierProfitability':
@@ -171,6 +182,28 @@ export async function render(ctx) {
   function renderReportBody(id) {
     const report = buildReport(id);
     const wrapper = el('div', { class: 'stack' });
+    if (id === 'itemHistory') {
+      const pool = dataset.items
+        .filter((item) => division === 'consolidated' || item.division === division)
+        .slice()
+        .sort((a, b) => itemDisplayName(a).localeCompare(itemDisplayName(b)));
+      if (pool.length) {
+        const current = pool.find((entry) => entry.id === state.itemHistoryItemId) || pool[0];
+        wrapper.appendChild(field({
+          label: t('reports.itemHistoryPick'),
+          control: selectInput({
+            options: pool.map((item) => ({
+              value: item.id,
+              label: division === 'consolidated'
+                ? `${itemDisplayName(item)}${divisionSuffix(item.division)}`
+                : itemDisplayName(item),
+            })),
+            value: current.id,
+            onChange: (value) => { state.itemHistoryItemId = value; renderBody(); },
+          }),
+        }));
+      }
+    }
     if (report.meta && report.meta.basis) {
       wrapper.appendChild(el('p', { class: 'muted' }, t(`reports.basis.${report.meta.basis}`)));
     }
@@ -198,6 +231,8 @@ export async function render(ctx) {
           columns,
           rows,
           grid,
+          compact: id === 'itemHistory',
+          tableClass: id === 'itemHistory' ? 'table--item-history' : null,
           footer: totalsAsRow
             ? columns.map((column, index) => ({
               key: column.key,
@@ -235,11 +270,23 @@ export async function render(ctx) {
         wrapper.appendChild(totalsRow);
       }
     }
+    if (report.meta && report.meta.summary && report.meta.summary.length) {
+      const summaryBox = el('div', { class: 'totals-summary' });
+      for (const line of report.meta.summary) {
+        summaryBox.appendChild(el('div', { class: 'summary-row' },
+          el('span', {}, t(line.labelKey)),
+          el('strong', {}, line.money === null || line.money === undefined
+            ? qty(line.qty3, line.unit)
+            : `${qty(line.qty3, line.unit)} · ${money(line.money)}`)));
+      }
+      wrapper.appendChild(summaryBox);
+    }
     wrapper.appendChild(el('div', { class: 'row-actions' },
       button({
         label: t('reports.exportCsv'),
         tone: 'ghost',
-        onClick: () => exportCsv(report, `${id}-${effectivePeriod(id).from}-${effectivePeriod(id).to}.csv`),
+        onClick: () => exportCsv(report, `${id}-${effectivePeriod(id).from}-${effectivePeriod(id).to}.csv`,
+          report.meta && report.meta.itemName ? `${t(`reports.titles.${id}`)} — ${report.meta.itemName}` : ''),
       }),
       button({
         label: t('reports.document'),
@@ -253,7 +300,10 @@ export async function render(ctx) {
    * Any report as a document: the same lines the screen shows, on A4, ready to print,
    * share or send on WhatsApp. Values are formatted exactly as the table formats them.
    */
-  function openReportDocument(id, report) {
+  async function openReportDocument(id, report) {
+    // The plan measures text with the real Cairo font; building it before the
+    // font loads would measure with a fallback and wrap/overlap wrongly.
+    await ensureDocumentFonts().catch(() => {});
     const title = t(`reports.titles.${id === 'incomeStatement' ? 'incomeStatement' : id}`);
     const columns = report.columns.map((column) => ({
       key: column.key,
@@ -261,7 +311,7 @@ export async function render(ctx) {
       // shorter label there without changing what the screen shows
       label: t(column.printLabelKey || column.labelKey),
       width: column.printWidth || (column.type === 'money' || column.type === 'number' || column.type === 'qty' ? 1.6 : 2.4),
-      align: column.type === 'text' ? 'left' : 'right',
+      align: column.printAlign || (column.type === 'text' ? 'left' : 'right'),
     }));
     const rows = report.rows.map((row) => {
       const cells = {};
@@ -283,14 +333,32 @@ export async function render(ctx) {
     }
     const period = effectivePeriod(id);
     const notes = [];
+    // Item history's subtitle (item + division + «كل الحركات…») is too long for
+    // the header meta box and would run under the company name: the item and
+    // division stay in the subtitle, the scope line moves to the notes.
+    if (id === 'itemHistory') notes.push(period.label);
     if (report.meta && report.meta.basis) notes.push(t(`reports.basis.${report.meta.basis}`));
     if (report.meta && report.meta.opening !== undefined) {
       notes.push(t('reports.treasuryOpeningClosing', { opening: money(report.meta.opening), closing: money(report.meta.closing) }));
     }
+    if (report.meta && report.meta.summary) {
+      for (const line of report.meta.summary) {
+        notes.push(`${t(line.labelKey)}: ${qty(line.qty3, line.unit)}`
+          + (line.money === null || line.money === undefined ? '' : ` · ${money(line.money)}`));
+      }
+    }
     const plan = buildLinesPlan({
       settings,
+      // «تاريخ الصنف» carries nine columns: a slightly smaller print font and
+      // tighter padding keep every column — expiry and stock balance last —
+      // on the transaction's single line, inside the row.
+      tableOptions: id === 'itemHistory'
+        ? { size: 23, headerSize: 23, padding: 10, minRowHeight: 52, indexWidth: 0.4 }
+        : null,
       title,
-      subtitle: `${division === 'consolidated' ? t('common.allDivisions') : t(`divisions.${division}`)} · ${period.label}`,
+      subtitle: id === 'itemHistory'
+        ? `${report.meta && report.meta.itemName ? `${report.meta.itemName} · ` : ''}${division === 'consolidated' ? t('common.allDivisions') : t(`divisions.${division}`)}`
+        : `${report.meta && report.meta.itemName ? `${report.meta.itemName} · ` : ''}${division === 'consolidated' ? t('common.allDivisions') : t(`divisions.${division}`)} · ${period.label}`,
       columns,
       rows,
       notes,
@@ -307,7 +375,7 @@ export async function render(ctx) {
           name: (title || t('reports.document')).slice(0, 31),
           titleBlock: {
             company: settings.public.businessName || t('app.printBrand'),
-            title,
+            title: report.meta && report.meta.itemName ? `${title} — ${report.meta.itemName}` : title,
             period: period.label,
             generated: fmtDate(today()),
           },
@@ -326,7 +394,15 @@ export async function render(ctx) {
             // in basis points: Excel gets pounds / units / percent, not raw store.
             if (column.type === 'money') return { value: Number(value || 0) / 100, type: 'number' };
             if (column.type === 'number') return { value: Number(value || 0), type: 'number' };
-            if (column.type === 'qty') return { value: Number(value || 0) / 1000, type: 'number' };
+            if (column.type === 'qty') {
+              // Item history mixes طن/كيلو/شيكارة in one column and the balance
+              // is a running figure: both print as text with their unit, so a
+              // hand sum of the column can never mix units or double-count.
+              if (report.id === 'item-history') {
+                return { value: qty(value, column.unitKey ? row[column.unitKey] : row.unit), type: 'text' };
+              }
+              return { value: Number(value || 0) / 1000, type: 'number' };
+            }
             if (column.type === 'percent') return { value: Number(value || 0) / 100, type: 'number' };
             // a real Excel date, not text that merely looks like one
             if (column.type === 'date' || column.type === 'datetime') {
@@ -355,6 +431,25 @@ export async function render(ctx) {
             })
             : null,
         };
+        // Item-history summary under the rows: label, base-unit quantity with
+        // its unit in the quantity column, money in the total column — both as
+        // text, so summing either column by hand counts the transactions only
+        // and never double-counts the summary lines.
+        if (report.meta && report.meta.summary) {
+          const qtyIndex = report.columns.findIndex((column) => column.key === 'qty3');
+          const totalIndex = report.columns.findIndex((column) => column.key === 'total');
+          for (const line of report.meta.summary) {
+            const cells = report.columns.map(() => '');
+            // The label sits in the date column: force text, or the workbook
+            // writes it as a date serial and Excel cannot open the file.
+            cells[0] = { value: t(line.labelKey), type: 'text' };
+            if (qtyIndex >= 0) cells[qtyIndex] = { value: qty(line.qty3, line.unit), type: 'text' };
+            if (totalIndex >= 0 && line.money !== null && line.money !== undefined) {
+              cells[totalIndex] = { value: money(line.money), type: 'text' };
+            }
+            sheet.rows.push(cells);
+          }
+        }
         return buildWorkbook({ sheets: [sheet], title });
       },
     });
@@ -366,7 +461,7 @@ export async function render(ctx) {
       case 'money':
         return money(value);
       case 'qty':
-        return qty(value, row && row.unit);
+        return qty(value, row && (column && column.unitKey ? row[column.unitKey] : row.unit));
       case 'date':
         return fmtDate(value);
       case 'datetime':
@@ -380,7 +475,7 @@ export async function render(ctx) {
       case 'month':
         return value ? digits(`${String(value).slice(5, 7)}/${String(value).slice(0, 4)}`) : '—';
       default:
-        if (column && (column.key === 'status' || column.key === 'group' || column.key === 'label') && String(value).indexOf('.') !== -1) {
+        if (column && ['status', 'group', 'label', 'docType'].includes(column.key) && String(value).indexOf('.') !== -1) {
           return t(String(value));
         }
         if (column && column.key === 'user') {
@@ -396,7 +491,7 @@ export async function render(ctx) {
 
   const periodSelector = el('div', { class: 'period-bar' });
   let periodSummaryNode = null;
-  const SNAPSHOT_REPORTS = ['stockValuation', 'itemsWithoutCost', 'cheques'];
+  const SNAPSHOT_REPORTS = ['stockValuation', 'itemsWithoutCost', 'cheques', 'itemHistory'];
 
   function refreshPeriodSummary() {
     if (!periodSummaryNode) return;
@@ -419,7 +514,8 @@ export async function render(ctx) {
     // A snapshot report (stock valuation, items without cost, cheques) is a picture
     // of now: a period selector above it would promise a filter it does not apply.
     if (SNAPSHOT_REPORTS.includes(state.openId)) {
-      periodSelector.appendChild(el('p', { class: 'muted' }, t('reports.snapshotNow')));
+      periodSelector.appendChild(el('p', { class: 'muted' },
+        state.openId === 'itemHistory' ? t('reports.itemHistoryAll') : t('reports.snapshotNow')));
       return;
     }
     periodSelector.appendChild(el('div', { class: 'period-bar__row' },
@@ -489,17 +585,25 @@ export async function render(ctx) {
   renderBody();
 }
 
-function exportCsv(report, filename) {
+function exportCsv(report, filename, heading = '') {
   if (!report.columns || !report.rows) {
     toast(t('reports.noExport'), { tone: 'warning' });
     return;
   }
   const header = report.columns.map((column) => csvText(t(column.labelKey)));
-  const lines = [header.join(',')];
+  const lines = heading ? [csvText(heading), header.join(',')] : [header.join(',')];
   for (const row of report.rows) {
-    lines.push(report.columns.map((column) => (column.type === 'bool'
-      ? csvText(row[column.key] === null || row[column.key] === undefined ? '' : t(row[column.key] ? 'common.yes' : 'common.no'))
-      : csvCell(column, row[column.key], row))).join(','));
+    lines.push(report.columns.map((column) => {
+      // Item history: quantity and stock balance carry their unit as text
+      // (طن/كيلو/شيكارة), exactly as on screen and in Excel.
+      if (report.id === 'item-history' && column.type === 'qty'
+        && row[column.key] !== null && row[column.key] !== undefined) {
+        return csvText(qty(row[column.key], column.unitKey ? row[column.unitKey] : row.unit));
+      }
+      return column.type === 'bool'
+        ? csvText(row[column.key] === null || row[column.key] === undefined ? '' : t(row[column.key] ? 'common.yes' : 'common.no'))
+        : csvCell(column, row[column.key], row);
+    }).join(','));
   }
   // Every report with totals on screen ends its CSV with the same totals row,
   // under the same label as print and Excel.
@@ -509,6 +613,21 @@ function exportCsv(report, filename) {
       if (!column.total) return '';
       return csvCell(column, report.totals[column.key]);
     }).join(','));
+  }
+  if (report.meta && report.meta.summary) {
+    const qtyIndex = report.columns.findIndex((column) => column.key === 'qty3');
+    const totalIndex = report.columns.findIndex((column) => column.key === 'total');
+    for (const line of report.meta.summary) {
+      const cells = report.columns.map(() => '');
+      cells[0] = csvText(t(line.labelKey));
+      // Summary lines are text with the unit, like Excel: a hand sum of the
+      // quantity or total column counts transactions only, never double.
+      if (qtyIndex >= 0) cells[qtyIndex] = csvText(qty(line.qty3, line.unit));
+      if (totalIndex >= 0 && line.money !== null && line.money !== undefined) {
+        cells[totalIndex] = csvText(money(line.money));
+      }
+      lines.push(cells.join(','));
+    }
   }
   const csv = `\uFEFF${lines.join('\r\n')}`;
   const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });

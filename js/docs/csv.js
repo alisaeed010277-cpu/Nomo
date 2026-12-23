@@ -15,7 +15,7 @@ export function exportText(column, value, row) {
   if (value === null || value === undefined) return '';
   if (column && column.key === 'kind' && value) return t(`accounts.kinds.${value}`);
   if (column && column.key === 'scope' && value) return t(`divisions.${value}`);
-  if (column && ['status', 'group', 'label'].includes(column.key) && String(value).includes('.')) {
+  if (column && ['status', 'group', 'label', 'docType'].includes(column.key) && String(value).includes('.')) {
     return t(String(value));
   }
   if (column && column.key === 'user' && value === 'local-owner') return t('users.owner');

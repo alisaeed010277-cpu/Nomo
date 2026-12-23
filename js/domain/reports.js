@@ -5,7 +5,8 @@ import { DIVISION_IDS, DOCUMENT_TYPE_ROLE, divisionSuffix, itemDisplayName } fro
 import { computeDocumentTotals, computeAging, buildStatement, computePartyBalances, balanceEffect, compareChronological } from './ledger.js';
 import { inRange, computeProfit, incomeStatement, netSalesByMonth } from './profit.js';
 import { divRoundHalfUp } from './money.js';
-import { costPerBaseUnit, expiryReport as buildExpiryReport } from './stock.js';
+import { costPerBaseUnit, expiryReport as buildExpiryReport, STOCK_EFFECT, sortDocuments } from './stock.js';
+import { toBaseQty3 } from './qty.js';
 import { todayFigures } from './treasury.js';
 import { chequeAlerts, isChequePayment, chequeCountsForParty, normaliseChequeMode } from './cheques.js';
 import { auditActionLabel, auditEntityLabel, auditSummaryLabel } from '../audit.js';
@@ -44,7 +45,7 @@ export function salesAndPurchasesReport({ documents, range, division, type, part
   const partyById = new Map((parties || []).map((party) => [party.id, party]));
   const columns = [
     { key: 'date', labelKey: 'reports.columns.date', type: 'date' },
-    { key: 'number', labelKey: 'reports.columns.number', type: 'text' },
+    { key: 'number', printAlign: 'right', labelKey: 'reports.columns.number', type: 'text' },
     { key: 'party', labelKey: 'reports.columns.party', type: 'text' },
     { key: 'items', labelKey: 'reports.columns.items', type: 'number' },
     { key: 'subtotal', labelKey: 'reports.columns.subtotal', type: 'money', total: true },
@@ -250,7 +251,7 @@ export function partySummaryReport({ parties, documents, payments, openingBalanc
 
   const columns = supplier
     ? [
-      { key: 'name', labelKey: 'reports.columns.party', type: 'text', printWidth: 2 },
+      { key: 'name', labelKey: 'reports.columns.party', type: 'text', printWidth: 1.7 },
       { key: 'scope', labelKey: 'reports.columns.scope', type: 'text', printWidth: 1.1 },
       // The supplier row carries its opening balance first, exactly like the customer row,
       // so a supplier with an old balance ties on screen: opening + net - paid = ending.
@@ -540,7 +541,7 @@ export function nearExpiryReport({ items, expiry, asOf, division, thresholds }) 
   const data = buildExpiryReport({ items, expiry, asOf, thresholds });
   const columns = [
     { key: 'name', labelKey: 'reports.columns.item', type: 'text' },
-    { key: 'expiry', labelKey: 'reports.columns.expiryMonth', type: 'month' },
+    { key: 'expiry', printAlign: 'right', labelKey: 'reports.columns.expiryMonth', type: 'month' },
     { key: 'daysLeft', labelKey: 'reports.columns.daysLeft', type: 'number' },
     { key: 'qty3', labelKey: 'reports.columns.onHand', type: 'qty', total: true },
     { key: 'group', labelKey: 'reports.columns.group', type: 'text' },
@@ -792,6 +793,107 @@ export function integrityReport({ documents, parties, items }) {
     }
   }
   return { id: 'integrity', columns: [], rows, totals: {} };
+}
+
+/**
+ * «تاريخ الصنف»: every transaction that ever touched one item, from its first
+ * movement, one row per document (historical duplicate lines of the same item
+ * in one invoice aggregate into that document's single row). Quantity and unit
+ * print as transacted (طن/كيلو/شيكارة), signed by the stock effect; the
+ * running balance is always in the base unit so it ties to stock valuation.
+ * Expiry months on the lines print on the same row. Totals in meta.summary:
+ * purchases, sales and what remains, quantity in base unit plus money.
+ */
+export function itemHistoryReport({ item, documents, parties }) {
+  // Print widths are sized (with the smaller item-history print font in
+  // reports.js) so every numeric column — above all the last two, expiry and
+  // stock balance — fits on the transaction's single line inside the row:
+  // «1,000 شيكارة» and the «رصيد المخزون» header both fit the balance column.
+  const columns = [
+    { key: 'date', labelKey: 'reports.columns.date', type: 'date', printWidth: 1.4 },
+    { key: 'docType', printAlign: 'center', labelKey: 'reports.columns.type', type: 'text', printWidth: 1.3 },
+    { key: 'number', labelKey: 'reports.columns.number', type: 'text', printWidth: 1.75 },
+    { key: 'party', labelKey: 'reports.columns.party', type: 'text', printWidth: 2.6 },
+    { key: 'qty3', labelKey: 'reports.columns.qty', type: 'qty', printWidth: 1.7 },
+    { key: 'price', labelKey: 'reports.columns.price', type: 'money', printWidth: 1.15 },
+    { key: 'total', labelKey: 'reports.columns.total', type: 'money', printWidth: 1.35 },
+    { key: 'expiry', printAlign: 'center', labelKey: 'reports.columns.expiryMonth', type: 'text', printWidth: 1.1 },
+    { key: 'balanceAfter3', labelKey: 'reports.columns.stockBalance', type: 'qty', unitKey: 'baseUnit', printWidth: 1.71 },
+  ];
+  if (!item) return { id: 'item-history', columns, rows: [], totals: {}, meta: { summary: [] } };
+  const partyById = new Map((parties || []).map((party) => [party.id, party]));
+  const rows = [];
+  let balance3 = 0;
+  const sums = {
+    purchase: { qty3: 0, money: 0 },
+    sale: { qty3: 0, money: 0 },
+    saleReturn: { qty3: 0, money: 0 },
+    purchaseReturn: { qty3: 0, money: 0 },
+    compensation: { qty3: 0, money: 0 },
+  };
+  const ordered = sortDocuments((documents || []).filter((document) => document
+    && !document.deletedAt && document.status !== 'draft'));
+  for (const document of ordered) {
+    const totals = computeDocumentTotals(document);
+    const lines = totals.lines.filter((line) => line.itemId === item.id);
+    if (!lines.length) continue;
+    const effect = STOCK_EFFECT[document.type] || 0;
+    const baseQty3 = lines.reduce((sum, line) => sum + toBaseQty3(item, line.qty3 || 0, line.unit), 0);
+    const total = lines.reduce((sum, line) => sum + line.netAfterInvoiceDiscount, 0);
+    const sameUnit = lines.every((line) => line.unit === lines[0].unit);
+    const enteredQty3 = sameUnit
+      ? lines.reduce((sum, line) => sum + Math.trunc(line.qty3 || 0), 0)
+      : baseQty3;
+    const unit = sameUnit ? (lines[0].unit || item.baseUnit) : item.baseUnit;
+    // purchaseCredit (إشعار خصم) never moves stock: its quantity prints as
+    // «—» and its money is negative (a discount off the supplier), never a
+    // positive quantity that looks like stock coming in.
+    const sign = effect === 0 ? -1 : effect;
+    balance3 += effect * baseQty3;
+    if (sums[document.type]) {
+      sums[document.type].qty3 += baseQty3;
+      sums[document.type].money += total;
+    }
+    const expiries = [...new Set(lines.map((line) => line.expiry).filter(Boolean))]
+      .map((expiry) => `${String(expiry).slice(5, 7)}/${String(expiry).slice(0, 4)}`);
+    const party = partyById.get(document.partyId);
+    rows.push({
+      date: document.date,
+      docType: `reports.itemHistory.types.${document.type}`,
+      number: document.number,
+      party: party ? party.name : '',
+      partyId: document.partyId,
+      division: document.division,
+      qty3: effect === 0 ? null : sign * enteredQty3,
+      unit,
+      price: enteredQty3 ? divRoundHalfUp(total * 1000, enteredQty3) : 0,
+      total: sign * total,
+      expiry: expiries.join('، '),
+      balanceAfter3: balance3,
+      baseUnit: item.baseUnit,
+    });
+  }
+  const summary = [
+    { labelKey: 'reports.itemHistory.purchases', qty3: sums.purchase.qty3, unit: item.baseUnit, money: sums.purchase.money },
+    { labelKey: 'reports.itemHistory.sales', qty3: sums.sale.qty3, unit: item.baseUnit, money: sums.sale.money },
+  ];
+  if (sums.saleReturn.qty3 || sums.saleReturn.money) {
+    summary.push({ labelKey: 'reports.itemHistory.saleReturns', qty3: sums.saleReturn.qty3, unit: item.baseUnit, money: sums.saleReturn.money });
+  }
+  if (sums.purchaseReturn.qty3 || sums.purchaseReturn.money) {
+    summary.push({ labelKey: 'reports.itemHistory.purchaseReturns', qty3: sums.purchaseReturn.qty3, unit: item.baseUnit, money: sums.purchaseReturn.money });
+  }
+  if (sums.compensation.qty3 || sums.compensation.money) {
+    summary.push({ labelKey: 'reports.itemHistory.compensations', qty3: sums.compensation.qty3, unit: item.baseUnit, money: sums.compensation.money });
+  }
+  summary.push({ labelKey: 'reports.itemHistory.remaining', qty3: balance3, unit: item.baseUnit, money: null });
+  return {
+    id: 'item-history',
+    columns,
+    rows,
+    totals: {},
+    meta: { itemId: item.id, itemName: itemDisplayName(item), summary },
+  };
 }
 
 export const REPORT_TYPES = [
