@@ -799,6 +799,10 @@ function buildNavigation() {
   }
   // tablet rail and desktop sidebar: every section the user may open, no «المزيد»
   for (const item of list) nav.appendChild(navButton(item, route));
+  // The release number sits at the very bottom of the sidebar so it is known
+  // at a glance, without opening settings (owner request).
+  nav.appendChild(el('div', { class: 'app-nav__version' },
+    t('settings.aboutVersion', { version: digits(APP_VERSION) })));
   return nav;
 }
 
@@ -844,6 +848,10 @@ function openMoreMenu(items) {
       onClick: () => goFromSheet(route.division, 'backup'),
     }, el('span', { class: 'list-row__glyph' }, '⤓'), el('span', { class: 'list-row__main' }, el('span', { class: 'list-row__title' }, t('nav.backup')))));
   }
+  // Mobile equivalent of the sidebar footer: the release number at the
+  // bottom of the «المزيد» sheet, since the phone bar has no room for it.
+  content.appendChild(el('p', { class: 'more-menu__version' },
+    t('settings.aboutVersion', { version: digits(APP_VERSION) })));
   openSheet({ title: t('nav.more'), content });
 }
 function highlightNav(route) {

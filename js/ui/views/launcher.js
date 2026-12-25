@@ -3,12 +3,13 @@
 // tile opens the consolidated area.
 
 import { DIVISION_IDS, DOCUMENT_TYPE_ROLE } from '../../config/divisions.js';
+import { APP_VERSION } from '../../config/version.js';
 import { can, visibleDivisions } from '../../auth/permissions.js';
 import { computeAging, effectiveAllocations } from '../../domain/ledger.js';
 import { chequeAlerts, chequeCountsForParty, chequeStatus, isChequePayment, normaliseChequeMode } from '../../domain/cheques.js';
 import { t } from '../../i18n/ar.js';
 import { el } from '../components.js';
-import { today } from '../format.js';
+import { digits, today } from '../format.js';
 import { navigate, routeFor } from '../../router.js';
 
 /**
@@ -334,5 +335,10 @@ export async function render(ctx) {
   }
   wrapper.appendChild(grid);
   wrapper.appendChild(el('p', { class: 'launcher__hint' }, t('launcher.hint')));
+  // First page after login: the release number at the bottom, on phone and
+  // desktop alike (the sidebar is hidden on the launcher), so it is known
+  // without opening settings (owner request).
+  wrapper.appendChild(el('p', { class: 'launcher__version' },
+    t('settings.aboutVersion', { version: digits(APP_VERSION) })));
   container.appendChild(wrapper);
 }

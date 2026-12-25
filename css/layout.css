@@ -226,6 +226,25 @@
   white-space: nowrap;
 }
 
+/* Release number pinned to the bottom of the sidebar / rail. */
+.app-nav__version {
+  margin-block-start: auto;
+  padding: var(--space-2) var(--space-1);
+  color: var(--color-muted);
+  font-size: var(--font-size-xs);
+  text-align: center;
+  white-space: nowrap;
+}
+
+/* Mobile equivalent inside the «المزيد» sheet, and on the launcher. */
+.more-menu__version,
+.launcher__version {
+  margin: var(--space-3) 0 0;
+  color: var(--color-muted);
+  font-size: var(--font-size-xs);
+  text-align: center;
+}
+
 .app-nav__fab {
   flex: 0 0 auto;
   width: 56px;
@@ -590,6 +609,12 @@
 
   body.nav-collapsed .app-nav__label {
     display: none;
+  }
+
+  body.nav-collapsed .app-nav__version {
+    font-size: 10px;
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
 
   .view {
