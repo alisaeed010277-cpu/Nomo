@@ -2,6 +2,7 @@
 
 import { PAGE, paintPages } from './renderer.js';
 import { buildPdf } from './pdf.js';
+import { toWesternDigits } from '../domain/money.js';
 
 export const JPEG_QUALITY = 0.85;
 
@@ -30,6 +31,11 @@ function loadImageSource(source) {
     image.src = source;
   });
   imageCache.set(source, promise);
+  // A transient failure must not poison the session: evict the rejected
+  // promise so the next document retries the load.
+  promise.catch(() => {
+    if (imageCache.get(source) === promise) imageCache.delete(source);
+  });
   return promise;
 }
 
@@ -152,17 +158,35 @@ export function printPageImages(images, { title } = {}) {
   }
   host.appendChild(wrapper);
   document.body.classList.add('printing');
+  // iOS Safari may never fire afterprint, freezing the app on the print
+  // sheet: also listen to the print media query flipping back, and arm a
+  // fallback timer. done() is idempotent and disarms everything.
+  const printQuery = typeof window.matchMedia === 'function' ? window.matchMedia('print') : null;
+  let fallback = null;
   const done = () => {
     document.body.classList.remove('printing');
     window.removeEventListener('afterprint', done);
+    if (printQuery) {
+      if (printQuery.removeEventListener) printQuery.removeEventListener('change', onPrintChange);
+      else if (printQuery.removeListener) printQuery.removeListener(onPrintChange);
+    }
+    if (fallback !== null) clearTimeout(fallback);
   };
+  const onPrintChange = (event) => { if (!event.matches) done(); };
   window.addEventListener('afterprint', done);
+  if (printQuery) {
+    if (printQuery.addEventListener) printQuery.addEventListener('change', onPrintChange);
+    else if (printQuery.addListener) printQuery.addListener(onPrintChange);
+  }
+  fallback = setTimeout(done, 30000);
   setTimeout(() => window.print(), 120);
 }
 
 /** Egyptian numbers to international form for wa.me: 01012345678 -> 201012345678. */
 export function waNumber(raw) {
-  let digits = String(raw || '').replace(/[^\d+]/g, '').replace(/^\+/, '');
+  // Arabic-Indic (٠١٠٠…) and Persian (۰۱۰۰…) digits first: \d matches
+  // neither, so a number typed that way used to vanish entirely.
+  let digits = toWesternDigits(String(raw || '')).replace(/[^\d+]/g, '').replace(/^\+/, '');
   if (!digits) return '';
   if (digits.startsWith('00')) digits = digits.slice(2);
   if (digits.startsWith('20')) return digits;

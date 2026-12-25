@@ -71,11 +71,34 @@ export function canvasMeasure(text, font) {
   return measureCtx.measureText(String(text || '')).width;
 }
 
-/** Splits text into lines that fit maxWidth, never breaking a word. */
+/**
+ * Splits text into lines that fit maxWidth. Words stay whole while they
+ * fit; a spaceless word wider than the column (a long reference, a URL)
+ * breaks by character instead of painting over the neighbouring column.
+ */
 export function wrapText(text, maxWidth, font, measure) {
   const value = String(text === null || text === undefined ? '' : text);
   if (!value) return [''];
-  const words = value.split(/\s+/);
+  const breakLongWord = (word) => {
+    if (measure(word, font) <= maxWidth) return [word];
+    // Numbers, dates and amounts are never split: «2026-12-0 / 1» and
+    // «125,000. / 00» are worse than a slight overflow, and their columns
+    // are sized for them. Only letter-bearing words break.
+    if (!/\p{L}/u.test(word)) return [word];
+    const chunks = [];
+    let chunk = '';
+    for (const char of word) {
+      if (chunk && measure(chunk + char, font) > maxWidth) {
+        chunks.push(chunk);
+        chunk = char;
+      } else {
+        chunk += char;
+      }
+    }
+    if (chunk) chunks.push(chunk);
+    return chunks.length ? chunks : [word];
+  };
+  const words = value.split(/\s+/).flatMap(breakLongWord);
   const lines = [];
   let current = '';
   for (const word of words) {
@@ -234,13 +257,15 @@ export function createLayout({ measure = approximateMeasure, page = PAGE, divisi
         columns.forEach((column, index) => {
           current.ops.push({
             type: 'text',
-            x: column.align === 'left' ? xs[index] + padding : xs[index] + widths[index] - padding,
+            x: column.align === 'left' ? xs[index] + padding
+              : column.align === 'center' ? xs[index] + widths[index] / 2
+                : xs[index] + widths[index] - padding,
             y: y + height * 0.66,
             text: column.label,
             font: headerFont,
             size: headerSize,
             color: INK,
-            align: column.align === 'left' ? 'left' : 'right',
+            align: column.align === 'left' || column.align === 'center' ? column.align : 'right',
           });
         });
         current.ops.push({ type: 'line', x1: page.margin, x2: page.margin + contentWidth, y: y + height, color: DOC_BLUE, width: 4 });
@@ -293,13 +318,15 @@ export function createLayout({ measure = approximateMeasure, page = PAGE, divisi
           cell.lines.forEach((line, lineIndex) => {
             current.ops.push({
               type: 'text',
-              x: column.align === 'left' ? xs[index] + padding : xs[index] + widths[index] - padding,
+              x: column.align === 'left' ? xs[index] + padding
+                : column.align === 'center' ? xs[index] + widths[index] / 2
+                  : xs[index] + widths[index] - padding,
               y: y + padding * 0.9 + Math.round(size * 1.45) * (lineIndex + 0.75),
               text: line,
               font,
               size,
               color,
-              align: column.align === 'left' ? 'left' : 'right',
+              align: column.align === 'left' || column.align === 'center' ? column.align : 'right',
             });
           });
         });

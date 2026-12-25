@@ -1,7 +1,7 @@
 // Quantities are integer thousandths (qty3 = qty * 1000) of the line's chosen unit.
 // Conversion to the base unit happens only when a stock movement is written.
 
-import { parseScaled, divRoundHalfUp, groupThousands, toArabicDigits } from './money.js';
+import { parseScaled, mulDivRoundHalfUp, groupThousands, toArabicDigits } from './money.js';
 import { itemUnitOptions } from '../config/divisions.js';
 
 export function parseQty3(input) {
@@ -62,11 +62,18 @@ export function unitFactor(item, unitName) {
 function feedRational(item, unitName) {
   if (!item || item.division !== 'feed') return null;
   const attrs = item.attrs || {};
+  // Micro-attrs: exact for the three decimals the UI accepts, and a legacy
+  // positive value below a thousandth (0.0004) still yields a non-zero
+  // denominator instead of rounding to 0 and dividing by it. A value so
+  // small it rounds to zero even here is not a usable datum: fall back to
+  // the stored factor rather than crash the replay.
   if (unitName === 'طن' && Number(attrs.bagsPerTon) > 0) {
-    return { numerator: Math.round(Number(attrs.bagsPerTon) * 1000), denominator: 1000 };
+    const numerator = Math.round(Number(attrs.bagsPerTon) * 1000000);
+    return numerator > 0 ? { numerator, denominator: 1000000 } : null;
   }
   if (unitName === 'كيلو' && Number(attrs.packWeightKg) > 0) {
-    return { numerator: 1000, denominator: Math.round(Number(attrs.packWeightKg) * 1000) };
+    const denominator = Math.round(Number(attrs.packWeightKg) * 1000000);
+    return denominator > 0 ? { numerator: 1000000, denominator } : null;
   }
   return null;
 }
@@ -79,25 +86,27 @@ function feedRational(item, unitName) {
  */
 function factorMicro(item, unitName) {
   const factor = unitFactor(item, unitName);
-  return Math.round((factor > 0 ? factor : 1) * 1000000);
+  // A positive factor below half a millionth would round to 0 and divide
+  // by zero on the way back; clamp to the smallest representable step.
+  return Math.max(1, Math.round((factor > 0 ? factor : 1) * 1000000));
 }
 
 /** Line quantity converted to base units, in thousandths. */
 export function toBaseQty3(item, qty3, unitName) {
   const rational = feedRational(item, unitName);
   if (rational) {
-    return divRoundHalfUp(Math.trunc(qty3) * rational.numerator, rational.denominator);
+    return mulDivRoundHalfUp(qty3, rational.numerator, rational.denominator);
   }
-  return divRoundHalfUp(Math.trunc(qty3) * factorMicro(item, unitName), 1000000);
+  return mulDivRoundHalfUp(qty3, factorMicro(item, unitName), 1000000);
 }
 
 /** Base quantity back to a display unit. */
 export function fromBaseQty3(item, baseQty3, unitName) {
   const rational = feedRational(item, unitName);
   if (rational) {
-    return divRoundHalfUp(Math.trunc(baseQty3) * rational.denominator, rational.numerator);
+    return mulDivRoundHalfUp(baseQty3, rational.denominator, rational.numerator);
   }
-  return divRoundHalfUp(Math.trunc(baseQty3) * 1000000, factorMicro(item, unitName));
+  return mulDivRoundHalfUp(baseQty3, 1000000, factorMicro(item, unitName));
 }
 
 /** qty3 -> plain string with up to three decimals, trailing zeros trimmed. */

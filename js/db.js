@@ -123,6 +123,11 @@ export const MIGRATIONS = [
   },
 ];
 
+// Migrations always run oldest-first, whatever order they were appended
+// in above (v5 was written before v4): a later transform may rely on an
+// earlier one's shape. Sorting here, once, keeps every consumer honest.
+MIGRATIONS.sort((a, b) => a.version - b.version);
+
 /** Applies every migration newer than fromVersion to one record. Pure; used by tests. */
 export function migrateRecord(store, record, fromVersion, ctx) {
   let current = record;
@@ -230,7 +235,9 @@ function ensureStores(db, transaction) {
 }
 
 function runDataMigrations(db, transaction, oldVersion) {
-  const steps = MIGRATIONS.filter((step) => step.version > oldVersion);
+  const steps = MIGRATIONS
+    .filter((step) => step.version > oldVersion)
+    .sort((a, b) => a.version - b.version);
   if (steps.length === 0) return;
   const partiesRequest = transaction.objectStore('parties').getAll();
   partiesRequest.onsuccess = () => {

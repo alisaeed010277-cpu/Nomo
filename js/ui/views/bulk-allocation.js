@@ -137,6 +137,10 @@ export async function openBulkDistribution(ctx, plan) {
  */
 export async function commitAllocations(ctx, previewPlan) {
   const store = ctx.store;
+  // This commit writes straight into IndexedDB, bypassing the store's
+  // write paths, so it must honour the licence lock itself — before the
+  // transaction opens, exactly like every store write.
+  await store.assertWritable();
   const asOf = (previewPlan && previewPlan.asOf) || today();
   const previewPrint = planFingerprint(previewPlan);
   // An empty plan is what the card shows as «nothing to do»: there is no button to press, and

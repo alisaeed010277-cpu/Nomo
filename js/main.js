@@ -749,10 +749,11 @@ function navItems() {
     { view: 'sales', label: t('nav.sales'), glyph: '↗' },
     { view: 'purchases', label: t('nav.purchases'), glyph: '↘' },
     { view: 'returns', label: t('nav.returns'), glyph: '↩' },
-    // Compensations stay hidden until their accounting policy is decided
-    // (three reports currently disagree on their profit). Existing records
-    // still calculate and appear in reports exactly as before 3.3.7; only the
-    // menu entry is withheld. Returns above stay visible.
+    // Compensations stay hidden until Ali approves the proposed accounting
+    // policy (F-09: free goods out charge cost only, -cost, unified across
+    // division profit and item/party profitability). Existing records
+    // calculate under that proposed policy; only the menu entry is withheld
+    // pending اعتماد علي. Returns above stay visible.
     { view: 'payments', label: t('nav.payments'), glyph: '⇄' },
     { view: 'customers', label: t('nav.customers'), glyph: '☺' },
     { view: 'suppliers', label: t('nav.suppliers'), glyph: '⚑' },
@@ -772,18 +773,23 @@ function buildNavigation() {
     // phone: four destinations with the add button in the middle of the bar.
     // The button lives inside the bar, never floating over the list, so no figure
     // can ever sit behind it.
-    const slots = ['dashboard', 'sales', 'purchases'];
+    // Consolidated has no sales/purchases: its bar used to collapse to
+    // dashboard + add + more. Balance it with its own daily destinations
+    // (F-22); a division keeps dashboard/sales/purchases.
+    const slots = route.division === 'consolidated'
+      ? ['dashboard', 'accounts', 'reports']
+      : ['dashboard', 'sales', 'purchases'];
     const shown = list.filter((item) => slots.includes(item.view));
     const moreItems = list.filter((item) => !slots.includes(item.view));
     nav.appendChild(navButton(shown.find((item) => item.view === 'dashboard') || list[0], route));
-    if (shown.some((item) => item.view === 'sales')) nav.appendChild(navButton(shown.find((item) => item.view === 'sales'), route));
+    if (shown.some((item) => item.view === slots[1])) nav.appendChild(navButton(shown.find((item) => item.view === slots[1]), route));
     nav.appendChild(el('button', {
       type: 'button',
       class: 'app-nav__item app-nav__fab',
       'aria-label': t('documents.newInvoice'),
       onClick: () => openQuickAdd(),
     }, el('span', { class: 'app-nav__fab-glyph', 'aria-hidden': 'true' }, '+'), el('span', { class: 'app-nav__label' }, t('common.add'))));
-    if (shown.some((item) => item.view === 'purchases')) nav.appendChild(navButton(shown.find((item) => item.view === 'purchases'), route));
+    if (shown.some((item) => item.view === slots[2])) nav.appendChild(navButton(shown.find((item) => item.view === slots[2]), route));
     nav.appendChild(el('button', {
       type: 'button',
       class: 'app-nav__item app-nav__item--more',
@@ -828,7 +834,7 @@ function openMoreMenu(items) {
     content.appendChild(el('button', {
       type: 'button',
       class: 'list-row',
-      onClick: () => goFromSheet(route.division, item.view),
+      onClick: () => goFromSheet(item.launcher ? 'launcher' : route.division, item.view),
     }, el('span', { class: 'list-row__glyph' }, item.glyph), el('span', { class: 'list-row__main' }, el('span', { class: 'list-row__title' }, item.label))));
   }
   if (can('exportData')) {
@@ -906,7 +912,13 @@ function observeChrome() {
 }
 
 let resizeTimer = null;
+let lastInnerWidth = typeof window !== 'undefined' ? window.innerWidth : 0;
 window.addEventListener('resize', () => {
+  // Height-only resizes are the phone keyboard opening/closing: rebuilding
+  // the nav then tore the bar down under the user's thumb (F-18). Only a
+  // width change can cross the phone/tablet/desktop layout breakpoints.
+  if (window.innerWidth === lastInnerWidth) return;
+  lastInnerWidth = window.innerWidth;
   clearTimeout(resizeTimer);
   resizeTimer = setTimeout(() => {
     highlightNav(parseRoute(location.hash));
@@ -1270,7 +1282,10 @@ function registerServiceWorker() {
 }
 
 document.addEventListener('keydown', (event) => {
-  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+  // Behind the lock/login overlay the shortcuts must not open search or a
+  // new invoice over (or under) the lock screen (F-23).
+  const overlayOpen = typeof document !== 'undefined' && document.querySelector('.sync-overlay');
+  if (!overlayOpen && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
     event.preventDefault();
     openGlobalSearch();
   }
@@ -1278,7 +1293,7 @@ document.addEventListener('keydown', (event) => {
     event.preventDefault();
     closeTopSheet();
   }
-  if (event.key.toLowerCase() === 'n' && !event.ctrlKey && !event.metaKey && !/input|textarea|select/i.test(document.activeElement.tagName) && sheetDepth() === 0) {
+  if (!overlayOpen && event.key.toLowerCase() === 'n' && !event.ctrlKey && !event.metaKey && !/input|textarea|select/i.test(document.activeElement?.tagName || '') && sheetDepth() === 0) {
     const route = parseRoute(location.hash);
     if (can('createSales', route.division === 'consolidated' ? visibleDivisions()[0] : route.division)) {
       event.preventDefault();

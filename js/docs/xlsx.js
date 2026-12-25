@@ -85,6 +85,9 @@ export function zipStore(files) {
 
 function escapeXml(value) {
   return String(value === null || value === undefined ? '' : value)
+    // XML 1.0 forbids these control characters outright; one pasted into a
+    // note made Excel refuse/repair the whole file.
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffe\uffff]/g, '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -110,6 +113,41 @@ export function excelDate(iso) {
   return Math.round((utc - Date.UTC(1899, 11, 30)) / 86400000);
 }
 
+/**
+ * Excel serial for a timestamp, in the DEVICE's local time: the audit log
+ * on screen reads local, so its export must too — taking the UTC date of
+ * a 00:30 local entry printed the previous day and dropped the time.
+ * A bare yyyy-mm-dd stays a plain date serial.
+ */
+export function excelDateTime(iso) {
+  const text = String(iso || '');
+  if (!text) return null;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(text)) return excelDate(text);
+  const at = new Date(text);
+  if (!Number.isFinite(at.getTime())) return excelDate(text);
+  const localDay = `${at.getFullYear()}-${String(at.getMonth() + 1).padStart(2, '0')}-${String(at.getDate()).padStart(2, '0')}`;
+  const fraction = (at.getHours() * 3600 + at.getMinutes() * 60 + at.getSeconds()
+    + at.getMilliseconds() / 1000) / 86400;
+  return excelDate(localDay) + fraction;
+}
+
+/**
+ * A sheet name Excel accepts: none of \ / ? * [ ] :, no control characters,
+ * at most 31 characters, never empty, never starting/ending with an
+ * apostrophe. Uniqueness across the workbook is the caller's dedupe.
+ */
+export function sanitizeSheetName(name, fallback = 'ورقة') {
+  const cleaned = String(name === null || name === undefined ? '' : name)
+    .replace(/[\\/?*[\]:]/g, ' ')
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^'+|'+$/g, '')
+    .trim();
+  const capped = [...cleaned].slice(0, 31).join('').trim();
+  return capped || fallback;
+}
+
 const STYLE = {
   header: 1,
   text: 2,
@@ -120,12 +158,13 @@ const STYLE = {
   subtitle: 7,
   zebraText: 8,
   zebraMoney: 9,
+  datetime: 10,
 };
 
 function stylesXml() {
   return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
-<numFmts count="2"><numFmt numFmtId="164" formatCode="#,##0.00"/><numFmt numFmtId="165" formatCode="dd/mm/yyyy"/></numFmts>
+<numFmts count="3"><numFmt numFmtId="164" formatCode="#,##0.00"/><numFmt numFmtId="165" formatCode="dd/mm/yyyy"/><numFmt numFmtId="166" formatCode="dd/mm/yyyy hh:mm"/></numFmts>
 <fonts count="5">
 <font><sz val="12"/><name val="Arial"/></font>
 <font><b/><sz val="13"/><name val="Arial"/></font>
@@ -139,7 +178,7 @@ function stylesXml() {
 <borders count="2"><border><left/><right/><top/><bottom/><diagonal/></border>
 <border><left style="thin"><color rgb="FFDDE6E2"/></left><right style="thin"><color rgb="FFDDE6E2"/></right><top style="thin"><color rgb="FFDDE6E2"/></top><bottom style="thin"><color rgb="FFDDE6E2"/></bottom><diagonal/></border></borders>
 <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
-<cellXfs count="10">
+<cellXfs count="11">
 <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
 <xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>
 <xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1"/>
@@ -150,6 +189,7 @@ function stylesXml() {
 <xf numFmtId="0" fontId="4" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>
 <xf numFmtId="0" fontId="0" fillId="3" borderId="1" xfId="0" applyFill="1" applyBorder="1"/>
 <xf numFmtId="164" fontId="0" fillId="3" borderId="1" xfId="0" applyNumberFormat="1" applyFill="1" applyBorder="1"/>
+<xf numFmtId="166" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyBorder="1"/>
 </cellXfs>
 <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
 </styleSheet>`;
@@ -161,7 +201,7 @@ function cellXml(reference, cell) {
   if (cell.type === 'number') {
     return empty ? `<c r="${reference}"${style}/>` : `<c r="${reference}"${style}><v>${Number(cell.value) || 0}</v></c>`;
   }
-  if (cell.type === 'date') {
+  if (cell.type === 'date' || cell.type === 'datetime') {
     return empty ? `<c r="${reference}"${style}/>` : `<c r="${reference}"${style}><v>${cell.value}</v></c>`;
   }
   if (empty) return `<c r="${reference}"${style}/>`;
@@ -177,10 +217,23 @@ export function buildWorkbook({ sheets, title = 'تقرير', rightToLeft = true
     const titleRows = [];
     if (sheet.titleBlock) {
       const { company, title, period, generated } = sheet.titleBlock;
-      if (company) titleRows.push(`<row r="1" ht="26" customHeight="1">${cellXml('A1', { value: company, style: STYLE.title })}</row>`);
-      if (title) titleRows.push(`<row r="2" ht="22" customHeight="1">${cellXml('A2', { value: title, style: STYLE.subtitle })}</row>`);
+      // Numbered as they are emitted: a missing company/title must not
+      // leave the meta row claiming r="3" over a header at r="2" (Excel
+      // repair prompt), nor collide with it.
+      let rowNum = 0;
+      if (company) {
+        rowNum += 1;
+        titleRows.push(`<row r="${rowNum}" ht="26" customHeight="1">${cellXml(`A${rowNum}`, { value: company, style: STYLE.title })}</row>`);
+      }
+      if (title) {
+        rowNum += 1;
+        titleRows.push(`<row r="${rowNum}" ht="22" customHeight="1">${cellXml(`A${rowNum}`, { value: title, style: STYLE.subtitle })}</row>`);
+      }
       const meta = [period, generated].filter(Boolean).join('  ·  ');
-      if (meta) titleRows.push(`<row r="3" ht="18" customHeight="1">${cellXml('A3', { value: meta, style: STYLE.subtitle })}</row>`);
+      if (meta) {
+        rowNum += 1;
+        titleRows.push(`<row r="${rowNum}" ht="18" customHeight="1">${cellXml(`A${rowNum}`, { value: meta, style: STYLE.subtitle })}</row>`);
+      }
     }
     const offset = titleRows.length;
     const columns = sheet.columns || [];
@@ -193,10 +246,13 @@ export function buildWorkbook({ sheets, title = 'تقرير', rightToLeft = true
       const cells = row.map((cell, index) => {
         const value = cell && typeof cell === 'object' && 'value' in cell ? cell : { value: cell };
         const type = value.type || (columns[index] && columns[index].type) || 'text';
-        const base = type === 'number' ? STYLE.money : type === 'date' ? STYLE.date : STYLE.text;
+        const base = type === 'number' ? STYLE.money : type === 'date' ? STYLE.date
+          : type === 'datetime' ? STYLE.datetime : STYLE.text;
         // a date cell must keep the date style on every row: the zebra text style is
         // General, which shows the raw serial number (46370 instead of 14/12/2026)
-        const style = value.style || (type === 'date' ? STYLE.date : zebra ? (type === 'number' ? STYLE.zebraMoney : STYLE.zebraText) : base);
+        const style = value.style || (type === 'date' ? STYLE.date
+          : type === 'datetime' ? STYLE.datetime
+            : zebra ? (type === 'number' ? STYLE.zebraMoney : STYLE.zebraText) : base);
         return cellXml(`${columnName(index)}${number}`, { ...value, type, style });
       }).join('');
       return `<row r="${number}" ht="20" customHeight="1">${cells}</row>`;
@@ -217,22 +273,40 @@ export function buildWorkbook({ sheets, title = 'تقرير', rightToLeft = true
     const mergeCells = sheet.note && columns.length > 1
       ? `<mergeCells count="1"><mergeCell ref="A${noteRowNumber}:${lastColumn}${noteRowNumber}"/></mergeCells>`
       : '';
+    // OOXML child order is strict: sheetPr first, then sheetViews,
+    // sheetFormatPr, cols, sheetData, autoFilter, mergeCells, pageMargins,
+    // pageSetup. Out of order, Excel offers to repair the file.
     return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>
 <sheetViews><sheetView${rightToLeft ? ' rightToLeft="1"' : ''} workbookViewId="0"><pane ySplit="${offset + 1}" topLeftCell="A${offset + 2}" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>
 <sheetFormatPr defaultRowHeight="20"/>
 <cols>${widths}</cols>
-<sheetData>${titleRows.join('')}${header}${body}${totalRow}${noteRow}</sheetData>${mergeCells}
-<autoFilter ref="A${offset + 1}:${lastColumn}${Math.max(sheet.rows.length + offset + 1, 1)}"/>
+<sheetData>${titleRows.join('')}${header}${body}${totalRow}${noteRow}</sheetData>
+<autoFilter ref="A${offset + 1}:${lastColumn}${Math.max(sheet.rows.length + offset + 1, 1)}"/>${mergeCells}
 <pageMargins left="0.4" right="0.4" top="0.5" bottom="0.5" header="0.3" footer="0.3"/>
 <pageSetup orientation="landscape" paperSize="9" fitToWidth="1" fitToHeight="0"/>
-<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>
 </worksheet>`;
   });
 
+  const usedSheetNames = new Set();
+  const sheetNames = sheets.map((sheet, index) => {
+    let name = sanitizeSheetName(sheet.name, `ورقة${index + 1}`);
+    if (usedSheetNames.has(name.toLowerCase())) {
+      let suffix = 2;
+      let candidate = `${[...name].slice(0, 31 - String(suffix).length - 1).join('')} ${suffix}`;
+      while (usedSheetNames.has(candidate.toLowerCase())) {
+        suffix += 1;
+        candidate = `${[...name].slice(0, 31 - String(suffix).length - 1).join('')} ${suffix}`;
+      }
+      name = candidate;
+    }
+    usedSheetNames.add(name.toLowerCase());
+    return name;
+  });
   const workbook = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
-<sheets>${sheets.map((sheet, index) => `<sheet name="${escapeXml(sheet.name || `ورقة${index + 1}`)}" sheetId="${index + 1}" r:id="rId${index + 1}"/>`).join('')}</sheets>
+<sheets>${sheetNames.map((name, index) => `<sheet name="${escapeXml(name)}" sheetId="${index + 1}" r:id="rId${index + 1}"/>`).join('')}</sheets>
 </workbook>`;
 
   const workbookRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>

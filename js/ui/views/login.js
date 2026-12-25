@@ -10,8 +10,10 @@ import * as api from '../../sync/api.js';
 import { validateBase, setApiBase, apiBase, pairingBase, PROTOCOL_VERSION } from '../../config/backend.js';
 import {
   getSession, readQuickUnlock, verifyQuickUnlock, derivePinHash,
+  readQuickUnlockAttempts, writeQuickUnlockAttempts, clearQuickUnlockAttempts,
+  nextQuickUnlockLock,
   pendingSessionFromLogin, loginLanding, commitPendingLogin, commitSetupSession,
-  rememberPendingLoginDevice, pendingLoginDeviceId,
+  rememberPendingLoginDevice, pendingLoginDeviceId, SESSION_KEY,
 } from '../../auth/session.js';
 import { toast } from '../toast.js';
 import { openBackupDatabase, saveSnapshot, buildBackupFile, downloadText, backupFileName, validateBackupFile, checksumOf } from '../../backup.js';
@@ -23,6 +25,29 @@ import { today, digits } from '../format.js';
 import { navigate } from '../../router.js';
 
 export const MILESTONE = 2;
+
+/**
+ * The seed tail: hasSyncedBefore is earned only while this device is
+ * still linked to the workspace that was just seeded — the persisted
+ * session is read and the flag written in ONE meta transaction, so an
+ * unlink (or re-link to a new workspace) in another tab during the
+ * upload/verify cannot have the flag resurrect over the unlinked book
+ * or land in the new one. Returns whether it applied; a refusal means
+ * the seed's link is gone and the flow stops silently.
+ */
+async function markSeedSyncedIfLinked(db, workspaceId) {
+  if (!workspaceId) return false;
+  const current = getSession();
+  if (current && current.workspaceId !== workspaceId) return false;
+  let applied = false;
+  await db.tx(['meta'], 'readwrite', async (tx) => {
+    const row = await tx.get('meta', SESSION_KEY);
+    if (row && (!row.value || row.value.workspaceId !== workspaceId)) return;
+    applied = true;
+    await tx.put('meta', { key: 'hasSyncedBefore', value: true });
+  });
+  return applied;
+}
 
 export class LoginNotAvailableError extends Error {
   constructor(what) {
@@ -58,8 +83,8 @@ function createOverlay({ title, subtitle, dismissible = false }) {
   };
 }
 
-function passwordInput({ value, onInput, id }) {
-  return textInput({ value, type: 'password', onInput, id });
+function passwordInput({ value, onInput, id, onEnter }) {
+  return textInput({ value, type: 'password', onInput, id, onEnter });
 }
 
 /** Exported for the settings view, which sets the same local PIN. */
@@ -255,11 +280,12 @@ export function openSetupFlow({ db, store, engine, session, onDone, onCancel }) 
         overlay.close();
         const panel = openPullPanel({ title: t('sync.uploadTitle'), subtitle: t('sync.uploadSubtitle') });
         try {
+          const seedSession = getSession();
           const result = await seedDevice({
             db,
             store,
             engine,
-            session: getSession(),
+            session: seedSession,
             onProgress: (progress) => {
               if (progress && progress.phase === 'push') {
                 panel.setMessage(t('sync.uploading', { done: String(progress.sent || 0), total: String(progress.total || 0) }));
@@ -274,7 +300,10 @@ export function openSetupFlow({ db, store, engine, session, onDone, onCancel }) 
             showSeedFailure({ db, store, engine, result, onDone, onCancel });
             return;
           }
-          await store.setMeta('hasSyncedBefore', true);
+          if (!(await markSeedSyncedIfLinked(db, seedSession && seedSession.workspaceId))) {
+            panel.close();
+            return;
+          }
           panel.close();
           if (engine) {
             engine.start();
@@ -361,10 +390,11 @@ function showSeedFailure({ db, store, engine, result, onDone, onCancel }) {
         overlay.close();
         const panel = openPullPanel({ title: t('sync.uploadTitle'), subtitle: t('sync.uploadSubtitle') });
         try {
-          const again = await seedDevice({ db, store, engine, session: getSession(), retry: true });
+          const seedSession = getSession();
+          const again = await seedDevice({ db, store, engine, session: seedSession, retry: true });
           panel.close();
           if (again.verification.ok) {
-            await store.setMeta('hasSyncedBefore', true);
+            if (!(await markSeedSyncedIfLinked(db, seedSession && seedSession.workspaceId))) return;
             if (engine) {
               engine.start();
               await engine.publish();
@@ -802,32 +832,74 @@ export async function needsQuickUnlock(db) {
 /** The local lock screen. Unlocking is local only: it never needs the network. */
 export function openLockScreen({ db, onUnlock }) {
   const overlay = createOverlay({ title: t('sync.lockTitle'), subtitle: t('sync.lockHint') });
-  const state = { pin: '', attempts: 0, lockedUntil: 0 };
+  const state = { pin: '', attempts: 0, lockedUntil: 0, loaded: false };
   const errorNode = el('div', {});
-  const input = passwordInput({ value: '', onInput: (value) => { state.pin = value; } });
+  let countdown = null;
+  const showError = (message) => {
+    clear(errorNode);
+    if (message) errorNode.appendChild(inlineError(message));
+  };
+  const waitSeconds = () => Math.max(0, Math.ceil((state.lockedUntil - Date.now()) / 1000));
+  const paintWait = () => {
+    if (waitSeconds() > 0) {
+      showError(t('sync.lockWait', { seconds: digits(waitSeconds()) }));
+      if (!countdown) {
+        countdown = setInterval(() => {
+          if (waitSeconds() > 0) showError(t('sync.lockWait', { seconds: digits(waitSeconds()) }));
+          else {
+            clearInterval(countdown);
+            countdown = null;
+            showError('');
+          }
+        }, 500);
+      }
+      return true;
+    }
+    return false;
+  };
+  const submit = async () => {
+    if (!state.loaded) return;
+    if (paintWait()) return;
+    const ok = await verifyQuickUnlock(db, state.pin);
+    if (!ok) {
+      const next = nextQuickUnlockLock(state.attempts + 1);
+      state.attempts = next.attempts;
+      state.lockedUntil = next.lockedUntil;
+      // Persist BEFORE showing the error: a reload from here keeps the count.
+      await writeQuickUnlockAttempts(db, next).catch(() => {});
+      if (!paintWait()) showError(t('sync.wrongPin'));
+      return;
+    }
+    if (countdown) clearInterval(countdown);
+    await clearQuickUnlockAttempts(db).catch(() => {});
+    overlay.close();
+    if (onUnlock) onUnlock();
+  };
+  const input = passwordInput({
+    value: '',
+    onInput: (value) => { state.pin = value; },
+    onEnter: () => { submit(); },
+  });
   overlay.body.appendChild(field({ label: t('sync.lockPin'), control: input }));
   overlay.body.appendChild(errorNode);
-  const submit = button({
+  const submitButton = button({
     label: t('sync.unlock'),
     tone: 'primary',
-    onClick: async () => {
-      if (Date.now() < state.lockedUntil) return;
-      const ok = await verifyQuickUnlock(db, state.pin);
-      if (!ok) {
-        state.attempts += 1;
-        // Slow brute force down: a growing pause after every few wrong PINs.
-        if (state.attempts % 3 === 0) {
-          state.lockedUntil = Date.now() + Math.min(60000, 5000 * (state.attempts / 3));
-        }
-        clear(errorNode);
-        errorNode.appendChild(inlineError(t('sync.wrongPin')));
-        return;
-      }
-      overlay.close();
-      if (onUnlock) onUnlock();
-    },
+    onClick: submit,
   });
-  overlay.setFooter([submit]);
+  submitButton.disabled = true;
+  overlay.setFooter([submitButton]);
+  // Restore the persisted throttle: reload does not reset it (F-23).
+  readQuickUnlockAttempts(db).then((saved) => {
+    state.attempts = saved.attempts;
+    state.lockedUntil = saved.lockedUntil;
+    state.loaded = true;
+    submitButton.disabled = false;
+    paintWait();
+  }).catch(() => {
+    state.loaded = true;
+    submitButton.disabled = false;
+  });
   setTimeout(() => input.focus(), 60);
   return overlay;
 }

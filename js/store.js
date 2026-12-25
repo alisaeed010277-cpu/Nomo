@@ -12,6 +12,7 @@ import { makeAuditRow } from './audit.js';
 import { unitsForItem, conversionChangeLocked } from './domain/qty.js';
 import { CHEQUE_STATUSES, PAYMENT_METHODS } from './domain/cheques.js';
 import { normalizeLegacyBody, storeRule } from './sync/rules.js';
+import { SESSION_KEY } from './auth/session.js';
 
 // Fixed password guarding every delete and every edit of an existing record
 // (3.3.11, owner's decision). Typed masked (stars) in the UI; Arabic-Indic
@@ -155,6 +156,13 @@ const STORE_VALIDATORS = {
       const value = attrs[key];
       if (value !== undefined && value !== null && value !== ''
         && (typeof value !== 'number' || !Number.isFinite(value) || value < 0)) {
+        throw new StoreError('validation.itemAttrInvalid');
+      }
+      // A positive conversion datum below a thousandth cannot be entered
+      // (three decimals) and would round its conversion denominator to
+      // zero; refuse it here with a clear validation message instead.
+      if ((key === 'bagsPerTon' || key === 'packWeightKg')
+        && typeof value === 'number' && value > 0 && value < 0.001) {
         throw new StoreError('validation.itemAttrInvalid');
       }
     }
@@ -703,7 +711,11 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
    */
   let licenseLockedCache = null;
   async function licenseLocked() {
-    if (licenseLockedCache === null) licenseLockedCache = Boolean(await getMeta('licenseLocked', false));
+    // Read through to meta every time: unlinking (clearSession) and
+    // another tab can change the lock under this store instance, and a
+    // stale cached «locked» would keep an unlinked device read-only
+    // until reload. One meta read per write check is negligible.
+    licenseLockedCache = Boolean(await getMeta('licenseLocked', false));
     return licenseLockedCache;
   }
   async function setLicenseLocked(locked) {
@@ -716,6 +728,40 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
       document.dispatchEvent(new CustomEvent('pt:license', { detail: { locked: next } }));
     }
     return previous;
+  }
+  /**
+   * The licence answer of a sync request, written ONLY while this device is
+   * still linked to that request's workspace — checked and written in ONE
+   * meta transaction. Checking first and writing after (setLicenseLocked)
+   * left a window another tab's unlink could commit inside: clearSession
+   * cleared the lock, then the landing answer wrote it back over the
+   * unlinked book. IndexedDB serialises overlapping readwrite transactions,
+   * so here the unlink either commits first (the session row read below
+   * already says so, and nothing is written) or after (its own clear
+   * overwrites this write). A missing session row is not an unlink — a
+   * session handed to the engine without persisting — matching the
+   * engine's stillLinkedTo. Returns whether the answer was applied.
+   */
+  async function setLicenseLockedIfLinked(workspaceId, locked) {
+    if (!workspaceId) return false;
+    const next = Boolean(locked);
+    let applied = false;
+    let previous = null;
+    await db.tx(['meta'], 'readwrite', async (tx) => {
+      const sessionRow = await tx.get('meta', SESSION_KEY);
+      if (sessionRow && (!sessionRow.value || sessionRow.value.workspaceId !== workspaceId)) return;
+      const lockRow = await tx.get('meta', 'licenseLocked');
+      previous = Boolean(lockRow && lockRow.value);
+      applied = true;
+      if (previous !== next) await tx.put('meta', { key: 'licenseLocked', value: next });
+    });
+    if (applied) {
+      licenseLockedCache = next;
+      if (previous !== next && typeof document !== 'undefined') {
+        document.dispatchEvent(new CustomEvent('pt:license', { detail: { locked: next } }));
+      }
+    }
+    return applied;
   }
   async function assertWritable() {
     if (await licenseLocked()) throw new StoreError('validation.licenseReadOnly');
@@ -901,8 +947,15 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
   // Item names are stored with single spaces: a double space typed by mistake
   // used to make the saved name differ invisibly from what the list shows.
   function cleanRecordName(storeName, data) {
-    if (storeName === 'items' && data && typeof data.name === 'string') {
-      return { ...data, name: data.name.replace(/\s+/g, ' ').trim() };
+    if (!data || typeof data.name !== 'string') return data;
+    if (storeName === 'items') {
+      const name = data.name.replace(/\s+/g, ' ').trim();
+      return { ...data, name, nameNormalized: normalizeArabic(name) };
+    }
+    // F-24: the byNormalized index and the synced row must follow a rename
+    // on EDIT too, not only on create — centrally, so no editor can forget.
+    if (storeName === 'parties') {
+      return { ...data, nameNormalized: normalizeArabic(data.name) };
     }
     return data;
   }
@@ -964,6 +1017,12 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
   async function update(storeName, id, patch, options = {}) {
     await assertWritable();
     patch = cleanRecordName(storeName, patch);
+    // A patch carrying deletedAt IS a delete, whatever the caller called
+    // it: it must pass the same live-reference check as remove() inside
+    // its transaction, or update becomes the orphaning back door around
+    // every guarded delete path. deletedAt: null (the editor shape) is
+    // an ordinary edit.
+    const tombstoning = Boolean(patch && patch.deletedAt);
     const existing = await get(storeName, id);
     if (!existing) {
       // Deleted in another tab while this editor was open: say so, instead
@@ -976,6 +1035,11 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     }
     const expectedRev = expectedRevOf(patch, options);
     assertRevCurrent(storeName, id, existing, expectedRev);
+    if ((storeName === 'parties' || storeName === 'items')
+      && patch.name === undefined && typeof existing.name === 'string'
+      && existing.nameNormalized !== normalizeArabic(existing.name)) {
+      patch = { ...patch, nameNormalized: normalizeArabic(existing.name) };
+    }
     if (storeName === 'items' && patch.defaultCost !== undefined
       && Math.trunc(patch.defaultCost || 0) !== Math.trunc(existing.defaultCost || 0)
       && !Array.isArray(patch.defaultCostHistory)) {
@@ -1034,15 +1098,19 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
       }
     }
     const validator = STORE_VALIDATORS[storeName];
-    if (validator) validator(merged, { existing, patch });
+    // Deleting a historical row is the cleanup, not a new violation:
+    // remove() never re-validates the row it tombstones, and neither
+    // does a tombstone arriving through update.
+    if (validator && !tombstoning) validator(merged, { existing, patch });
     const allocationTouched = storeName === 'payments'
       && ['allocations', 'amount', 'discount', 'direction', 'role', 'partyId']
         .some((key) => key in patch);
-    const txStores = storeName === 'documents'
+    const baseTxStores = storeName === 'documents'
       ? [storeName, 'outbox', 'auditLog', 'items']
       : allocationTouched
         ? [storeName, 'outbox', 'auditLog', 'documents']
         : [storeName, 'outbox', 'auditLog'];
+    const txStores = tombstoning ? deleteTxStores(storeName, baseTxStores) : baseTxStores;
     await db.tx(txStores, 'readwrite', async (tx) => {
       // Re-read inside the transaction: a save from another tab that landed
       // while this one was validating must not be overwritten by a merge
@@ -1051,20 +1119,29 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
       if (!current || Number(current.rev || 0) !== Number(existing.rev || 0)) {
         throw new StoreError('validation.recordChangedElsewhere', { store: storeName, id });
       }
+      if (tombstoning) await assertNoLiveReferencesInsideTx(tx, storeName, id, merged);
       if (storeName === 'documents') {
-        await assertStockInsideTx(tx, merged, existing);
-        await assertNoDuplicateItemLinesInsideTx(tx, merged);
-        await assertPurchaseCreditInsideTx(tx, merged, existing);
-        await assertTimelineInsideTx(tx, merged, existing, options.allowNegativeStockTimeline === true);
+        if (tombstoning) {
+          // Exactly deleteDocument's checks: the tombstone moves no
+          // stock, but stranding a discount notice or an earlier sale
+          // is still refused.
+          await assertPurchaseCreditInsideTx(tx, null, existing);
+          await assertTimelineInsideTx(tx, null, existing, options.allowNegativeStockTimeline === true);
+        } else {
+          await assertStockInsideTx(tx, merged, existing);
+          await assertNoDuplicateItemLinesInsideTx(tx, merged);
+          await assertPurchaseCreditInsideTx(tx, merged, existing);
+          await assertTimelineInsideTx(tx, merged, existing, options.allowNegativeStockTimeline === true);
+        }
       }
-      if (allocationTouched) await assertAllocationsInsideTx(tx, merged);
+      if (allocationTouched && !tombstoning) await assertAllocationsInsideTx(tx, merged);
       if (storeName === 'openingBalances') await assertOpeningBalanceUniqueInTx(tx, merged, id);
       await tx.put(storeName, merged);
-      await tx.put('outbox', outboxRow(storeName, merged, 'put', {
+      await tx.put('outbox', outboxRow(storeName, merged, tombstoning ? 'delete' : 'put', {
         stockTimelineOverride: options.allowNegativeStockTimeline === true,
       }));
       await auditInside(tx, {
-        action: 'update',
+        action: tombstoning ? 'delete' : 'update',
         entity: storeName,
         entityId: merged.id,
         division: merged.division || merged.scope || null,
@@ -1077,23 +1154,127 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     return merged;
   }
 
+  // Stores whose live rows can point at a record being deleted. The check
+  // runs INSIDE the delete transaction on every delete path (remove,
+  // deleteDocument, tombstoneByPassword, and a tombstone patch through
+  // update/updateDocument), so no caller — screen, import
+  // repair, or a future path — can orphan a reference the screens happen
+  // to guard today: a party's opening balance, every money path into an
+  // account, a voucher allocation or a linked return pointing at an
+  // invoice. Tombstoned references do not block: they move nothing.
+  const DELETE_REFERENCE_STORES = {
+    parties: ['documents', 'payments', 'openingBalances'],
+    items: ['documents'],
+    accounts: ['payments', 'expenses', 'transfers', 'documents', 'recurringExpenseTemplates'],
+    documents: ['payments', 'documents'],
+  };
+  function liveReferencesUsed(storeName, id, read) {
+    let used = false;
+    if (storeName === 'parties') {
+      used = read.documents.some((row) => row.partyId === id)
+        || read.payments.some((row) => row.partyId === id)
+        || read.openingBalances.some((row) => row.partyId === id);
+    } else if (storeName === 'items') {
+      used = read.documents.some((row) => (row.lines || []).some((line) => line.itemId === id));
+    } else if (storeName === 'accounts') {
+      used = read.payments.some((row) => row.accountId === id
+          || (row.cheque && row.cheque.clearedAccountId === id))
+        || read.expenses.some((row) => row.accountId === id)
+        || read.transfers.some((row) => row.fromAccountId === id || row.toAccountId === id)
+        || read.documents.some((row) => row.paidAccountId === id)
+        || read.recurringExpenseTemplates.some((row) => row.accountId === id);
+    } else if (storeName === 'documents') {
+      used = read.payments.some((row) => (row.allocations || [])
+          .some((allocation) => allocation.documentId === id))
+        || read.documents.some((row) => row.id !== id && row.sourceDocumentId === id);
+    }
+    return used;
+  }
+  // What blocks an invoice's deletion, named: the linked returns by
+  // their document numbers, and each allocating voucher by its cheque
+  // number (vouchers carry no number of their own) or its date. The
+  // refusal message names them so the owner knows exactly what to
+  // delete or edit first instead of hunting the link by hand.
+  function linkedDocumentLabels(id, read) {
+    const numbers = [];
+    const labels = [];
+    for (const row of read.documents || []) {
+      if (row.id !== id && row.sourceDocumentId === id) {
+        if (row.number) numbers.push(row.number);
+        labels.push(row.number || row.id);
+      }
+    }
+    for (const row of read.payments || []) {
+      if ((row.allocations || []).some((allocation) => allocation.documentId === id)) {
+        if (row.number) numbers.push(row.number);
+        labels.push(row.number
+          || (row.cheque && row.cheque.number ? `شيك ${row.cheque.number}` : null)
+          || (row.date ? `سند ${row.date}` : 'سند'));
+      }
+    }
+    return { numbers, labels };
+  }
+  function deleteRefusal(storeName, id, read) {
+    const details = { store: storeName, id };
+    if (storeName === 'documents') {
+      const { numbers, labels } = linkedDocumentLabels(id, read);
+      details.linkedNumbers = numbers;
+      details.linkedLabels = labels;
+      if (labels.length) {
+        const shown = labels.slice(0, 5).join('، ');
+        const rest = labels.length > 5 ? ` وغيرها (${labels.length - 5})` : '';
+        details.params = { linked: ` (المرتبطة: ${shown}${rest})` };
+      }
+    }
+    return new StoreError('validation.deleteHasMovements', details);
+  }
+  // An account's own opening balance is a movement no other record
+  // references: deleting the account would make that money vanish
+  // from every total. Refused on the current row AND on the incoming
+  // tombstone body, so zeroing (or raising) the opening inside the
+  // delete patch itself does not slip past — edit it to zero first,
+  // save, then delete. The server mirrors this
+  // (delete-account-opening-balance).
+  function assertAccountOpeningDeletable(storeName, id, current, incoming) {
+    if (storeName !== 'accounts' || !current || current.deletedAt) return;
+    if (Number(current.openingBalance || 0) !== 0
+      || Number((incoming && incoming.openingBalance) || 0) !== 0) {
+      throw new StoreError('validation.accountOpeningBalanceDelete', { store: storeName, id });
+    }
+  }
+  async function assertNoLiveReferencesInsideTx(tx, storeName, id, incoming = null) {
+    const referenceStores = DELETE_REFERENCE_STORES[storeName];
+    if (!referenceStores) return;
+    if (storeName === 'accounts') {
+      assertAccountOpeningDeletable(storeName, id, await tx.get(storeName, id), incoming);
+    }
+    const alive = (rows) => (rows || []).filter((row) => row && !row.deletedAt);
+    const read = {};
+    for (const name of referenceStores) read[name] = alive(await tx.getAll(name));
+    if (liveReferencesUsed(storeName, id, read)) throw deleteRefusal(storeName, id, read);
+  }
+  // The same verdict before the typed confirmation, so the refusal is
+  // never a surprise after typing the password; the in-transaction
+  // check above stays the authoritative one.
+  async function assertNoLiveReferences(storeName, id) {
+    const referenceStores = DELETE_REFERENCE_STORES[storeName];
+    if (!referenceStores) return;
+    if (storeName === 'accounts') {
+      assertAccountOpeningDeletable(storeName, id, await get(storeName, id), null);
+    }
+    const read = {};
+    for (const name of referenceStores) read[name] = await list(name);
+    if (liveReferencesUsed(storeName, id, read)) throw deleteRefusal(storeName, id, read);
+  }
+  const deleteTxStores = (storeName, extra = []) => Array.from(new Set([
+    storeName, 'outbox', 'auditLog', ...extra, ...(DELETE_REFERENCE_STORES[storeName] || []),
+  ]));
+
   async function remove(storeName, id, options = {}) {
     await assertWritable();
     const existing = await get(storeName, id);
     if (!existing) throw new StoreError('validation.recordNotFound');
-    // A party or item with movements cannot be deleted: its documents would be
-    // left pointing at «غير معروف» while still moving balances and stock. This
-    // is checked before the typed confirmation so the refusal is never a
-    // surprise after typing.
-    if (storeName === 'parties' || storeName === 'items') {
-      const documents = await list('documents');
-      const payments = storeName === 'parties' ? await list('payments') : [];
-      const used = storeName === 'parties'
-        ? documents.some((document) => document.partyId === id)
-          || payments.some((payment) => payment.partyId === id)
-        : documents.some((document) => (document.lines || []).some((line) => line.itemId === id));
-      if (used) throw new StoreError('validation.deleteHasMovements');
-    }
+    await assertNoLiveReferences(storeName, id);
     // Deleting is confirmed by the fixed edit/delete password (3.3.11):
     // typing the full name failed on hamza/taa/double-space details.
     if (options.confirmText !== undefined && !isEditDeletePassword(options.confirmText)) {
@@ -1101,13 +1282,13 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     }
     assertRevCurrent(storeName, id, existing, expectedRevOf(null, options));
     const tombstone = stampUpdate(existing, { deletedAt: now() });
-    const removeStores = storeName === 'documents'
-      ? [storeName, 'outbox', 'auditLog', 'items'] : [storeName, 'outbox', 'auditLog'];
+    const removeStores = deleteTxStores(storeName, storeName === 'documents' ? ['items'] : []);
     await db.tx(removeStores, 'readwrite', async (tx) => {
       const current = await tx.get(storeName, id);
       if (!current || Number(current.rev || 0) !== Number(existing.rev || 0)) {
         throw new StoreError('validation.recordChangedElsewhere', { store: storeName, id });
       }
+      await assertNoLiveReferencesInsideTx(tx, storeName, id);
       if (storeName === 'documents') {
         await assertPurchaseCreditInsideTx(tx, null, existing);
         await assertTimelineInsideTx(tx, null, existing, options.allowNegativeStockTimeline === true);
@@ -1201,34 +1382,45 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     delete clean.createdBy;
     delete clean.status;
     const merged = { ...existing, ...clean };
-    const current = await settings();
-    const validation = validateDocument(merged, {
-      items: await list('items'),
-      parties: await list('parties'),
-      documents: await list('documents'),
-      original: existing,
-      options: {
-        allowMissingLot: true,
-        ...(options.validation || {}),
-      },
-    });
+    // A deletedAt patch is a delete (see update): same live-reference
+    // check as deleteDocument, and no editor validation of a row that
+    // is going away — deleteDocument never re-validates it either.
+    const tombstoning = Boolean(clean.deletedAt);
+    const validation = tombstoning
+      ? { ok: true, errors: [], warnings: [] }
+      : validateDocument(merged, {
+        items: await list('items'),
+        parties: await list('parties'),
+        documents: await list('documents'),
+        original: existing,
+        options: {
+          allowMissingLot: true,
+          ...(options.validation || {}),
+        },
+      });
     if (!validation.ok) throw new StoreError('validation.documentInvalid', validation);
-    const record = await db.tx(['documents', 'outbox', 'auditLog', 'items'], 'readwrite', async (tx) => {
+    const record = await db.tx(deleteTxStores('documents', ['items']), 'readwrite', async (tx) => {
       const current = await tx.get('documents', id);
       if (!current || Number(current.rev || 0) !== Number(existing.rev || 0)) {
         throw new StoreError('validation.recordChangedElsewhere', { store: 'documents', id });
       }
-      await assertStockInsideTx(tx, merged, existing);
-      await assertNoDuplicateItemLinesInsideTx(tx, merged);
-      await assertPurchaseCreditInsideTx(tx, merged, existing);
-      await assertTimelineInsideTx(tx, merged, existing, options.allowNegativeStockTimeline === true);
+      if (tombstoning) {
+        await assertNoLiveReferencesInsideTx(tx, 'documents', id);
+        await assertPurchaseCreditInsideTx(tx, null, existing);
+        await assertTimelineInsideTx(tx, null, existing, options.allowNegativeStockTimeline === true);
+      } else {
+        await assertStockInsideTx(tx, merged, existing);
+        await assertNoDuplicateItemLinesInsideTx(tx, merged);
+        await assertPurchaseCreditInsideTx(tx, merged, existing);
+        await assertTimelineInsideTx(tx, merged, existing, options.allowNegativeStockTimeline === true);
+      }
       const updated = stampUpdate(existing, clean);
       await tx.put('documents', updated);
-      await tx.put('outbox', outboxRow('documents', updated, 'put', {
+      await tx.put('outbox', outboxRow('documents', updated, tombstoning ? 'delete' : 'put', {
         stockTimelineOverride: options.allowNegativeStockTimeline === true,
       }));
       await auditInside(tx, {
-        action: 'update',
+        action: tombstoning ? 'delete' : 'update',
         entity: 'documents',
         entityId: updated.id,
         division: updated.division,
@@ -1249,11 +1441,12 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     assertRevCurrent('documents', id, existing, expectedRevOf(null, options));
     if (!isEditDeletePassword(confirmPassword)) throw new StoreError('validation.passwordMismatch');
     const tombstone = stampUpdate(existing, { deletedAt: now() });
-    await db.tx(['documents', 'outbox', 'auditLog', 'items'], 'readwrite', async (tx) => {
+    await db.tx(deleteTxStores('documents', ['items']), 'readwrite', async (tx) => {
       const current = await tx.get('documents', id);
       if (!current || Number(current.rev || 0) !== Number(existing.rev || 0)) {
         throw new StoreError('validation.recordChangedElsewhere', { store: 'documents', id });
       }
+      await assertNoLiveReferencesInsideTx(tx, 'documents', id);
       await assertPurchaseCreditInsideTx(tx, null, existing);
       await assertTimelineInsideTx(tx, null, existing, options.allowNegativeStockTimeline === true);
       await tx.put('documents', tombstone);
@@ -1285,6 +1478,74 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
    * listed, so the version can be restored later once stock covers it. A tombstoned
    * current version holds no stock, so resurrecting a sale over it gets no floor.
    */
+  function restoredConflictBody(existing, recordId, body, timestamp) {
+    return {
+      ...body,
+      id: recordId,
+      createdAt: (existing && existing.createdAt) || body.createdAt || timestamp,
+      createdBy: (existing && existing.createdBy) || body.createdBy || userId,
+      updatedAt: timestamp,
+      updatedBy: userId,
+      deviceId,
+      deletedAt: null,
+      rev: ((existing && existing.rev) || 0) + 1,
+    };
+  }
+
+  /**
+   * Every refusal a conflict restore can meet, judged through one reader:
+   * the write transaction itself at commit, or the plain database for the
+   * pre-check below. Same checks, same errors, either way — the pre-check
+   * can never pass a restore the commit would refuse on the same data,
+   * and the commit re-checks so a race between the two still refuses.
+   */
+  async function assertConflictRestoreChecks(reader, storeName, recordId, existing, restored) {
+    if (storeName === 'documents') {
+      await assertStockInsideTx(reader, restored, existing && !existing.deletedAt ? existing : null);
+      await assertNoDuplicateItemLinesInsideTx(reader, restored);
+      await assertPurchaseCreditInsideTx(reader, restored, existing && !existing.deletedAt ? existing : null);
+    }
+    if (storeName === 'parties' && existing && restored.division !== existing.division) {
+      // Same division lock as an ordinary edit: a restored version from
+      // another division must not strand this party's movements.
+      const [documents, payments, openings] = await Promise.all([
+        reader.getAll('documents'), reader.getAll('payments'), reader.getAll('openingBalances'),
+      ]);
+      const alive = (rows) => (rows || []).filter((row) => row && !row.deletedAt && row.partyId === recordId);
+      if (alive(documents).length || alive(payments).length || alive(openings).length) {
+        throw new StoreError('validation.partyDivisionHasMovements');
+      }
+    }
+    if (storeName === 'items' && existing && conversionChangeLocked(existing, restored)) {
+      // A conflict restore is an edit like any other: it may complete a
+      // missing conversion datum, never rewrite a recorded one under
+      // existing movements. Throwing aborts the transaction, so the
+      // conflict stays listed and nothing is queued.
+      const documents = await reader.getAll('documents');
+      if ((documents || []).some((document) => (document.lines || []).some((line) => line.itemId === recordId))) {
+        throw new StoreError('validation.conversionLocked');
+      }
+    }
+    if (storeName === 'openingBalances') await assertOpeningBalanceUniqueInTx(reader, restored, recordId);
+  }
+
+  /**
+   * The restore's refusals, judged before anything is asked of the user:
+   * the conflicts screen runs this first, so a version that can never be
+   * restored (oversold, duplicated lines, stranded discount notice, a
+   * locked division/conversion/opening, a licence-locked device) is
+   * refused with its real reason instead of after a negative-treasury
+   * confirmation for a write that will not happen. Writes nothing; the
+   * restore itself re-checks inside its transaction.
+   */
+  async function checkConflictRestore(storeName, recordId, body) {
+    await assertWritable();
+    if (!body || typeof body !== 'object') throw new StoreError('validation.recordNotFound');
+    const existing = await db.get(storeName, recordId);
+    const restored = restoredConflictBody(existing, recordId, body, now());
+    await assertConflictRestoreChecks(db, storeName, recordId, existing, restored);
+  }
+
   async function restoreConflictVersion(storeName, recordId, body) {
     await assertWritable();
     if (!body || typeof body !== 'object') throw new StoreError('validation.recordNotFound');
@@ -1297,45 +1558,8 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
           : [storeName, 'outbox', 'auditLog'];
     const record = await db.tx(txStores, 'readwrite', async (tx) => {
       const existing = await tx.get(storeName, recordId);
-      const timestamp = now();
-      const restored = {
-        ...body,
-        id: recordId,
-        createdAt: (existing && existing.createdAt) || body.createdAt || timestamp,
-        createdBy: (existing && existing.createdBy) || body.createdBy || userId,
-        updatedAt: timestamp,
-        updatedBy: userId,
-        deviceId,
-        deletedAt: null,
-        rev: ((existing && existing.rev) || 0) + 1,
-      };
-      if (storeName === 'documents') {
-        await assertStockInsideTx(tx, restored, existing && !existing.deletedAt ? existing : null);
-        await assertNoDuplicateItemLinesInsideTx(tx, restored);
-        await assertPurchaseCreditInsideTx(tx, restored, existing && !existing.deletedAt ? existing : null);
-      }
-      if (storeName === 'parties' && existing && restored.division !== existing.division) {
-        // Same division lock as an ordinary edit: a restored version from
-        // another division must not strand this party's movements.
-        const [documents, payments, openings] = await Promise.all([
-          tx.getAll('documents'), tx.getAll('payments'), tx.getAll('openingBalances'),
-        ]);
-        const alive = (rows) => (rows || []).filter((row) => row && !row.deletedAt && row.partyId === recordId);
-        if (alive(documents).length || alive(payments).length || alive(openings).length) {
-          throw new StoreError('validation.partyDivisionHasMovements');
-        }
-      }
-      if (storeName === 'items' && existing && conversionChangeLocked(existing, restored)) {
-        // A conflict restore is an edit like any other: it may complete a
-        // missing conversion datum, never rewrite a recorded one under
-        // existing movements. Throwing aborts the transaction, so the
-        // conflict stays listed and nothing is queued.
-        const documents = await tx.getAll('documents');
-        if ((documents || []).some((document) => (document.lines || []).some((line) => line.itemId === recordId))) {
-          throw new StoreError('validation.conversionLocked');
-        }
-      }
-      if (storeName === 'openingBalances') await assertOpeningBalanceUniqueInTx(tx, restored, recordId);
+      const restored = restoredConflictBody(existing, recordId, body, now());
+      await assertConflictRestoreChecks(tx, storeName, recordId, existing, restored);
       await tx.put(storeName, restored);
       // `restore` tells the Worker this is a deliberate resurrection: a plain edit cannot
       // bring a deleted record back, only this path can.
@@ -1366,23 +1590,13 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     if (!existing) throw new StoreError('validation.recordNotFound');
     assertRevCurrent(storeName, id, existing, expectedRevOf(null, options));
     if (!isEditDeletePassword(confirmPassword)) throw new StoreError('validation.passwordMismatch');
-    // A party or item with movements cannot be deleted: its documents would be
-    // left pointing at «غير معروف» while still moving balances and stock.
-    if (storeName === 'parties' || storeName === 'items') {
-      const documents = await list('documents');
-      const payments = storeName === 'parties' ? await list('payments') : [];
-      const used = storeName === 'parties'
-        ? documents.some((document) => document.partyId === id)
-          || payments.some((payment) => payment.partyId === id)
-        : documents.some((document) => (document.lines || []).some((line) => line.itemId === id));
-      if (used) throw new StoreError('validation.deleteHasMovements');
-    }
     const tombstone = stampUpdate(existing, { deletedAt: now() });
-    await db.tx([storeName, 'outbox', 'auditLog'], 'readwrite', async (tx) => {
+    await db.tx(deleteTxStores(storeName), 'readwrite', async (tx) => {
       const current = await tx.get(storeName, id);
       if (!current || Number(current.rev || 0) !== Number(existing.rev || 0)) {
         throw new StoreError('validation.recordChangedElsewhere', { store: storeName, id });
       }
+      await assertNoLiveReferencesInsideTx(tx, storeName, id);
       await tx.put(storeName, tombstone);
       await tx.put('outbox', outboxRow(storeName, tombstone, 'delete'));
       await auditInside(tx, {
@@ -1712,9 +1926,38 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     return derivedCache;
   }
 
+  /**
+   * Fingerprint of everything computeDerived reads. The derived stores are
+   * a write-only cache (nothing reads stockMovements/aggregates back), so
+   * rebuilding them on every boot was pure cost: replay + clear + rewrite
+   * of every movement (F-18). When the stamp's fingerprint still matches,
+   * the rebuild is skipped; derived() still computes fresh in memory.
+   */
+  function derivedFingerprint(dataset) {
+    let hash = 0x811c9dc5;
+    const mix = (text) => {
+      for (let index = 0; index < text.length; index += 1) {
+        hash ^= text.charCodeAt(index);
+        hash = Math.imul(hash, 0x01000193);
+      }
+    };
+    mix(`cheque:${(dataset.settingsPrivate && dataset.settingsPrivate.chequeBalanceAt) || 'receipt'};`);
+    for (const storeName of ['parties', 'items', 'documents', 'payments', 'openingBalances', 'accounts', 'transfers', 'expenses']) {
+      mix(`${storeName}:`);
+      for (const row of dataset[storeName] || []) mix(JSON.stringify(row));
+      mix(';');
+    }
+    return (hash >>> 0).toString(16);
+  }
+
   /** Rebuilds the local-only derived stores (cache only, never synced, never backed up). */
   async function refreshDerivedStores() {
     const dataset = await loadDataset();
+    const fingerprint = derivedFingerprint(dataset);
+    const stamp = await db.get('aggregates', 'derived').catch(() => null);
+    if (stamp && stamp.fingerprint === fingerprint && stamp.schemaVersion === SCHEMA_VERSION) {
+      return derivedCache;
+    }
     const computed = computeDerived(dataset);
     derivedCache = computed;
     const movements = computed.stock.movements.map((movement) => ({ ...movement, id: movement.id }));
@@ -1729,6 +1972,7 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
         movementCount: movements.length,
         documentCount: dataset.documents.length,
         schemaVersion: SCHEMA_VERSION,
+        fingerprint,
       });
     });
     return computed;
@@ -2020,10 +2264,12 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     remove,
     licenseLocked,
     setLicenseLocked,
+    setLicenseLockedIfLinked,
     assertWritable,
     createDocument,
     updateDocument,
     deleteDocument,
+    checkConflictRestore,
     restoreConflictVersion,
     deletePayment,
     deleteExpense,
@@ -2031,6 +2277,7 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     derived,
     computeDerived,
     refreshDerivedStores,
+    derivedFingerprint,
     pendingChangeCount,
     counts,
     isEmpty,

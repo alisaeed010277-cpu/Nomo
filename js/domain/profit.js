@@ -32,6 +32,7 @@ export function computeDivisionRevenue({ division, documents, docCosts, expenses
   let discounts = 0;
   let saleReturns = 0;
   let compensations = 0;
+  let compensationCost = 0;
   let purchases = 0;
   let purchaseReturnGain = 0;
   let purchaseCreditPeriodCorrection = 0;
@@ -65,8 +66,15 @@ export function computeDivisionRevenue({ division, documents, docCosts, expenses
       saleReturns += totals.total;
       cogs -= cost;
     } else if (document.type === 'compensation') {
-      // Hidden from the menus since M3; old records still count, exactly as before.
+      // COMPENSATION POLICY — proposed, pending Ali's approval (F-09):
+      // free goods out of stock earn no sale revenue, so nothing is deducted
+      // from net sales; only their cost is charged (written 100, cost 70 ->
+      // profit effect -70). The written total stays in `compensations` as
+      // information, its cost in `compensationCost` (already inside cogs),
+      // and item/party profitability read the same -cost. Hidden from the
+      // menus until Ali approves this policy.
       compensations += totals.total;
+      compensationCost += cost;
       cogs += cost;
     } else if (document.type === 'purchase') {
       purchases += totals.total;
@@ -153,7 +161,7 @@ export function computeDivisionRevenue({ division, documents, docCosts, expenses
     if (!inRange(expense.date, range)) continue;
     directExpenses += Math.trunc(expense.amount || 0);
   }
-  const netSales = sales - discounts - saleReturns - compensations;
+  const netSales = sales - discounts - saleReturns;
   const grossProfit = netSales - cogs;
   const divisionProfit = grossProfit - directExpenses;
   return {
@@ -162,6 +170,7 @@ export function computeDivisionRevenue({ division, documents, docCosts, expenses
     discounts,
     saleReturns,
     compensations,
+    compensationCost,
     purchases,
     purchaseReturnGain,
     // The purchases-side stranding correction booked in this period
@@ -189,7 +198,9 @@ export function netSalesByMonth(documents, range) {
     if (document.type === 'sale') {
       const totals = computeDocumentTotals(document);
       out[month][document.division] += totals.total;
-    } else if (document.type === 'saleReturn' || document.type === 'compensation') {
+    } else if (document.type === 'saleReturn') {
+      // A compensation deducts no revenue (see the F-09 policy above), so
+      // monthly net sales matches computeDivisionRevenue exactly.
       const totals = computeDocumentTotals(document);
       out[month][document.division] -= totals.total;
     }
@@ -238,9 +249,12 @@ export function incomeStatement({ division, documents, docCosts, expenses, range
     { key: 'sales', amount: figures.sales },
     { key: 'discounts', amount: -figures.discounts },
     { key: 'saleReturns', amount: -figures.saleReturns },
-    { key: 'compensations', amount: -figures.compensations },
     { key: 'netSales', amount: figures.netSales, total: true },
-    { key: 'cogs', amount: -figures.cogs },
+    // The compensation line is its COST (F-09 policy), printed separately
+    // from the rest of COGS so the charge is visible and the lines add up:
+    // netSales - compensationCost - (cogs - compensationCost) = grossProfit.
+    { key: 'compensations', amount: -figures.compensationCost },
+    { key: 'cogs', amount: -(figures.cogs - figures.compensationCost) },
     { key: 'grossProfit', amount: figures.grossProfit, total: true },
     { key: 'directExpenses', amount: -figures.directExpenses },
     { key: 'divisionProfit', amount: figures.divisionProfit, total: true },

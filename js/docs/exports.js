@@ -2,7 +2,7 @@
 // with the company title block on top. Lists export what the screen shows, in full.
 
 import { t } from '../i18n/ar.js';
-import { buildWorkbook, excelDate } from './xlsx.js';
+import { buildWorkbook, excelDate, excelDateTime } from './xlsx.js';
 import { csvCell, csvText } from './csv.js';
 import { downloadBytes } from './canvas.js';
 import { toast } from '../ui/toast.js';
@@ -27,6 +27,11 @@ function toCell(cell, column = {}) {
   if (column.type === 'date' && value.value) {
     const serial = typeof value.value === 'number' ? value.value : excelDate(value.value);
     return serial === null ? { value: String(value.value), type: 'text' } : { value: serial, type: 'date' };
+  }
+  if (column.type === 'datetime' && value.value) {
+    // Local date AND time, matching the screen (audit log export).
+    const serial = typeof value.value === 'number' ? value.value : excelDateTime(value.value);
+    return serial === null ? { value: String(value.value), type: 'text' } : { value: serial, type: 'datetime' };
   }
   return { value: value.value === null || value.value === undefined ? '' : String(value.value), type: 'text' };
 }
@@ -88,7 +93,8 @@ export function exportExcel({ fileName, title, period, columns, rows, totals, se
     columns: columns.map((column) => ({
       label: column.label,
       width: column.width || (column.type === 'text' ? 24 : 15),
-      type: column.type === 'money' || column.type === 'number' || column.type === 'qty' ? 'number' : column.type === 'date' ? 'date' : 'text',
+      type: column.type === 'money' || column.type === 'number' || column.type === 'qty' ? 'number'
+        : column.type === 'date' ? 'date' : column.type === 'datetime' ? 'datetime' : 'text',
     })),
     rows: rows.map((row) => row.map((cell, index) => toCell(cell, columns[index]))),
     totals: totals ? totals.map((cell, index) => toCell(cell, columns[index])) : null,

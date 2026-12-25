@@ -442,7 +442,7 @@ export const messages = {
     transferHint: 'التحويل لا يغيّر إجمالي الخزينة.',
     transferred: 'تم التحويل',
     negativeWarningTitle: 'الخزينة ستصبح بالسالب',
-    negativeWarning: 'رصيد «{account}» الآن {balance}، وبعد هذا الدفع سيصبح {projected}. هل تريد الإتمام رغم ذلك؟',
+    negativeWarning: 'رصيد «{account}» الآن {balance}، وبعد إتمام هذه العملية سيصبح {projected}. هل تريد الإتمام رغم ذلك؟',
     negativeWarningConfirm: 'إتمام رغم السالب',
     created: 'تم إنشاء الخزينة',
     emptyTitle: 'لا توجد خزائن',
@@ -1161,6 +1161,9 @@ export const messages = {
       'invalid-server-change': 'تغيير وصل من الخادم بصيغة غير صالحة ولم يُطبَّق على هذا الجهاز — البيانات المحلية كما هي، راجع الجهاز الآخر أو حدّث التطبيق ثم أعد المحاولة',
       'not-on-server': 'السجل ده مش موجود على الخادم — لم يُحذف من الجهاز، راجعه وأعد مزامنته أو احذفه يدويًا',
       'delete-without-base': 'حذف سجل لم يسحبه هذا الجهاز من الخادم — أعد السحب ثم احذفه',
+      'delete-has-movements': 'لا يمكن حذف سجل له حركات حية على الخادم حتى لا تنفصل الحركات عنه — احذف الحركات المرتبطة أولًا أو أبقِ السجل.',
+      'reference-deleted': 'السجل المرتبط بهذه الحركة (طرف أو صنف أو خزينة أو فاتورة) اتحذف على جهاز آخر قبل وصولها، فلم تُقبل حتى لا تنفصل عن سجلها — استرجع السجل المحذوف أو احذف الحركة وأعد إدخالها على سجل حي.',
+      'delete-account-opening-balance': 'لا يمكن حذف خزينة تحمل رصيدًا افتتاحيًا حتى لا يختفي الرصيد من الإجماليات — صفّر الرصيد الافتتاحي أولًا واحفظ، ثم احذف الخزينة.',
       'payload-too-large': 'حجم السجل أكبر من حد الخادم — قسّمه أو ألغِ تعديله',
       'immutable-field': 'محاولة تغيير حقل لا يتغيّر (القسم أو النوع أو الرقم)',
       'party-division-has-movements': 'لا يمكن تغيير قسم طرف له حركات سابقة حتى لا تنفصل فواتيره وسنداته عن قسمها. أبقِ القسم كما هو.',
@@ -1226,7 +1229,8 @@ export const messages = {
     dateInvalid: 'التاريخ غير صحيح',
     categoryRequired: 'اختر التصنيف',
     dayOfMonthInvalid: 'يوم الشهر يجب أن يكون من 1 إلى 28',
-    deleteHasMovements: 'لا يمكن حذف سجل له حركات — عطّله بدلًا من حذفه حتى لا تضيع الحركات.',
+    deleteHasMovements: 'لا يمكن حذف سجل له حركات{linked} — عطّله بدلًا من حذفه حتى لا تضيع الحركات.',
+    accountOpeningBalanceDelete: 'لا يمكن حذف خزينة تحمل رصيدًا افتتاحيًا حتى لا يختفي الرصيد من الإجماليات — صفّر الرصيد الافتتاحي أولًا واحفظ، ثم احذف الخزينة.',
     paidNowNotAllowed: 'لا يوجد مبلغ مدفوع الآن على التعويض أو إشعار الخصم',
     paidNowExceedsTotal: 'المبلغ المدفوع الآن أكبر من إجمالي الفاتورة',
     discountExceedsTotal: 'الخصم أكبر من إجمالي الفاتورة قبل الخصم — هيتحسب الإجمالي صفر، راجع مبلغ الخصم',
@@ -1812,6 +1816,61 @@ mergeMessages(messages, {
   },
   backup: {
     importHint: 'يقبل نسخة نمو المصدّرة من هنا (.json، أو .txt عند المشاركة) وملف تصدير الخادم — لا يقبل أي ملف JSON آخر. ستظهر محتويات الملف للتأكيد قبل أي تغيير.',
+  },
+});
+
+// 3.3.49 group 3/4 (F-19..F-24): account/transfer management, voucher and
+// expense edit + filters + export, refund voucher kinds, PIN hardening,
+// cheque date basis. Merged, never replacing earlier leaves.
+mergeMessages(messages, {
+  payments: {
+    kind: 'نوع السند',
+    kindCustomerIn: 'تحصيل من عميل',
+    kindSupplierOut: 'سداد لمورد',
+    kindCustomerOut: 'رد نقدية لعميل',
+    kindSupplierIn: 'استرداد من مورد',
+    editTitle: 'تعديل السند',
+    updated: 'تم تحديث السند',
+    refundHint: 'سند رد/استرداد: لا يُخصَّص على فواتير ولا يحمل خصماً مسموحاً، ويظهر في كشف حساب الطرف.',
+    searchPlaceholder: 'ابحث باسم الطرف أو الملاحظات أو رقم الشيك',
+    summaryLine: '{count} سند · وارد {inTotal} · صادر {outTotal}',
+  },
+  accounts: {
+    editTitle: 'تعديل الخزينة',
+    updated: 'تم تحديث الخزينة',
+    disable: 'تعطيل',
+    enable: 'تفعيل',
+    disabledToast: 'تم تعطيل الخزينة',
+    enabledToast: 'تم تفعيل الخزينة',
+    disableMessage: 'سيتم تعطيل «{name}» فلا تظهر في قوائم الاختيار. رصيدها وحركاتها يبقيان كما هما، ويمكن تفعيلها من جديد.',
+    openingEditHint: 'تغيير الرصيد الافتتاحي يغيّر رصيد الخزينة بنفس المبلغ.',
+    transfersTitle: 'التحويلات بين الخزائن',
+    transferEditTitle: 'تعديل التحويل',
+    transferUpdated: 'تم تحديث التحويل',
+    transferDeleted: 'تم حذف التحويل',
+    transferDeleteTitle: 'حذف تحويل',
+    transferDeleteMessage: 'سيُحذف تحويل {amount} من «{from}» إلى «{to}» ويرجع أثره على رصيدي الخزينتين. ادخل كلمة المرور للتأكيد.',
+    noTransfers: 'لا توجد تحويلات بعد',
+  },
+  expenses: {
+    editTitle: 'تعديل المصروف',
+    updated: 'تم تحديث المصروف',
+    searchPlaceholder: 'ابحث بالفئة أو الملاحظات',
+  },
+  cheque: {
+    dateBasis: 'الفلترة بتاريخ',
+    filterByDueDate: 'تاريخ الاستحقاق',
+    filterByPaymentDate: 'تاريخ السند',
+    bounceBeforeClearing: 'تاريخ الارتداد لا يمكن أن يكون قبل تاريخ التحصيل ({date}).',
+  },
+  settings: {
+    currentPin: 'الرمز الحالي',
+    currentPinWrong: 'الرمز الحالي غير صحيح — لم يتغيّر شيء.',
+    creditDaysInvalid: 'مدة الآجل يجب أن تكون من 1 إلى 365 يوماً — لم تُحفظ.',
+    creditDaysHint: 'من 1 إلى 365 يوماً، وتُحفظ بعد التوقف عن الكتابة.',
+  },
+  sync: {
+    lockWait: 'محاولات كثيرة. انتظر {seconds} ثانية ثم جرّب تاني.',
   },
 });
 

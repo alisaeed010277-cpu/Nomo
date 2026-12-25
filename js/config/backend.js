@@ -8,6 +8,11 @@ export const API_BASE = '';
 
 // Ten-digit codes are redeemed only at this Nomo release's own Worker. Local
 // browser tests serve the app and dev Worker from the same loopback origin.
+// This address is only the fallback for a brand-new device that has no
+// saved server address yet (it has nowhere else to redeem the code); a
+// configured address (meta.apiBase, set on the sync/link screens) always
+// wins over it at both call sites, so moving the Worker is a settings
+// change on linked devices, not a code change.
 export function pairingBase() {
   const here = globalThis.location;
   if (here && ['127.0.0.1', 'localhost'].includes(here.hostname)) return here.origin;
@@ -58,6 +63,13 @@ export function validateBase(value) {
     return { ok: false, reason: 'invalid' };
   }
   if (url.protocol !== 'https:' && url.protocol !== 'http:') return { ok: false, reason: 'scheme' };
+  // Plain http only on loopback (local dev): the CSP connect-src allows
+  // 'self' and https: only, so a non-local http address would be saved
+  // happily and then blocked silently on every sync.
+  if (url.protocol === 'http:'
+    && !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)) {
+    return { ok: false, reason: 'scheme' };
+  }
   if (url.pathname !== '/' && url.pathname !== '') return { ok: false, reason: 'path' };
   if (url.search || url.hash) return { ok: false, reason: 'path' };
   return { ok: true, value: url.origin };

@@ -120,9 +120,14 @@ export function accountTotals(accountBalances, accounts) {
 export function cashTotal(accountBalances, accounts) {
   let total = 0;
   for (const account of accounts || []) {
-    if (account.kind !== 'cash' || account.active === false) continue;
+    if (account.kind !== 'cash') continue;
     const entry = accountBalances.accounts.get(account.id);
-    total += entry ? entry.balance : Math.trunc(account.openingBalance || 0);
+    const balance = entry ? entry.balance : Math.trunc(account.openingBalance || 0);
+    // Same rule as accountTotals: a disabled cash account that still holds
+    // money (positive or negative) is still cash on hand; only a disabled
+    // zero account drops out.
+    if (account.active === false && !balance) continue;
+    total += balance;
   }
   return total;
 }

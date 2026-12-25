@@ -10,7 +10,7 @@
  * - activate deletes only caches whose name starts with pt-cache- and is not current
  */
 
-const CACHE_NAME = 'pt-cache-v58x';
+const CACHE_NAME = 'pt-cache-v59c';
 const CACHE_PREFIX = 'pt-cache-';
 
 const APP_SHELL = [
@@ -137,17 +137,34 @@ self.addEventListener('message', (event) => {
 
 function isApiRequest(url) {
   if (url.origin !== self.location.origin) return true;
-  // API routes live at the root (/sync/push, /auth/login). A bare segment
-  // match also caught the app's own modules (/js/sync/engine.js,
-  // /js/auth/session.js), bypassing the cache and breaking offline boot once
-  // the HTTP cache expired.
-  const segments = url.pathname.split('/').filter(Boolean);
-  const apiIndex = segments.findIndex((segment) => ['sync', 'auth', 'admin', 'health', 'setup'].includes(segment));
-  return apiIndex !== -1 && segments[apiIndex - 1] !== 'js';
+  // API routes live at the root (/sync/push, /auth/login) — match the
+  // START of the path only. Searching every segment also caught the
+  // app's own modules (/Nomo/js/sync/engine.js) and any hosting path
+  // that merely contains one of these words, bypassing the cache and
+  // breaking offline boot once the HTTP cache expired.
+  return /^\/(sync|auth|admin|health|setup)(\/|$)/.test(url.pathname);
 }
 
 function isCacheable(response) {
   return response && response.status === 200 && response.type !== 'opaque' && response.type !== 'error';
+}
+
+// Caching is best-effort: a full storage quota must never turn a good
+// network response into an unhandled rejection.
+function putQuietly(cache, request, response) {
+  try {
+    const put = cache.put(request, response.clone());
+    if (put && typeof put.catch === 'function') put.catch(() => {});
+  } catch { /* quota or a dead cache: the response still stands */ }
+}
+
+function offlineResponse(navigation) {
+  return new Response(
+    navigation
+      ? '<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><title>نمو</title><p>لا يوجد اتصال بالإنترنت الآن. أعد المحاولة عند عودة الاتصال.</p>'
+      : '',
+    { status: 503, headers: { 'content-type': navigation ? 'text/html; charset=utf-8' : 'text/plain' } },
+  );
 }
 
 async function cacheFirstNavigation(request) {
@@ -156,8 +173,13 @@ async function cacheFirstNavigation(request) {
     || (await cache.match('./index.html'))
     || (await cache.match('./'));
   if (cached) return cached;
-  const response = await fetch(request);
-  if (isCacheable(response)) cache.put(request, response.clone());
+  let response;
+  try {
+    response = await fetch(request);
+  } catch {
+    return offlineResponse(true);
+  }
+  if (isCacheable(response)) putQuietly(cache, request, response);
   return response;
 }
 
@@ -165,8 +187,13 @@ async function cacheFirst(request) {
   const cache = await caches.open(CACHE_NAME);
   const cached = await cache.match(request);
   if (cached) return cached;
-  const response = await fetch(request);
-  if (isCacheable(response)) cache.put(request, response.clone());
+  let response;
+  try {
+    response = await fetch(request);
+  } catch {
+    return offlineResponse(false);
+  }
+  if (isCacheable(response)) putQuietly(cache, request, response);
   return response;
 }
 

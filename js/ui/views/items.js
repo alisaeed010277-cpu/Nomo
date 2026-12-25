@@ -373,7 +373,7 @@ export async function openEditor(ctx, { division, item }) {
             }
             if (isEdit && !(await requirePasswordSheet())) return;
             if (isEdit) {
-              await store.update('items', item.id, draft);
+              await store.update('items', item.id, { ...draft, nameNormalized: normalizeArabic(draft.name) });
               toast(t('items.updated'), { tone: 'success' });
             } else {
               await store.create('items', { ...draft, nameNormalized: normalizeArabic(draft.name) });
@@ -420,7 +420,7 @@ export async function renderDetail(ctx) {
           if (movements.length) {
             await confirmSheet({
               title: t('items.deleteTitle'),
-              message: t('validation.deleteHasMovements'),
+              message: t('validation.deleteHasMovements', { linked: '' }),
               confirmLabel: t('common.confirm'),
               tone: 'danger',
             });

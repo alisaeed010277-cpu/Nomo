@@ -12,7 +12,7 @@
 //   until a purchase replayed before it can cover it.
 // Cost stays a weighted average per item; expiry never changes the cost.
 
-import { costFor, divRoundHalfUp, formatMoney, lineTotal } from './money.js';
+import { costFor, divRoundHalfUp, mulDivRoundHalfUp, formatMoney, lineTotal } from './money.js';
 import { toBaseQty3, formatQty } from './qty.js';
 import { computeDocumentTotals, purchaseCreditApplied } from './ledger.js';
 import { itemDisplayName } from '../config/divisions.js';
@@ -313,7 +313,7 @@ function initialState(item) {
 function recomputeCost(state) {
   if (state.qty3 > 0) {
     if (state.valuePiasters < 0) state.valuePiasters = 0;
-    state.costMilli = divRoundHalfUp(state.valuePiasters * 1000000, state.qty3);
+    state.costMilli = mulDivRoundHalfUp(state.valuePiasters, 1000000, state.qty3);
   } else {
     // No stock on hand: keep the last known cost and keep value consistent with it.
     state.valuePiasters = costFor(state.qty3, state.costMilli);
@@ -636,6 +636,12 @@ export function replayStock({ documents, items }) {
   const docCosts = new Map();
   const expiry = new Map();
   const creditPools = new Map();
+  // Cumulative quantity already returned against each source sale line's
+  // expiry allocation, keyed (sourceDocumentId, itemId, sourceLineIndex,
+  // expiry): a second partial return must consume only the capacity the
+  // first one left, never re-read the allocation from the start and push
+  // the earliest expiry past what was bought from it.
+  const returnedBySourceLineExpiry = new Map();
   const ordered = sortDocuments((documents || []).filter((document) => document.status !== 'draft'));
   const context = { documents: new Map(), itemMap };
   // The applied amount of every discount notice, final-net capped by the
@@ -762,7 +768,7 @@ export function replayStock({ documents, items }) {
               const takeQty3 = Math.min(baseQty3, entry.qty3);
               const takeAmount = takeQty3 >= entry.qty3
                 ? entry.amount
-                : divRoundHalfUp(entry.amount * takeQty3, entry.qty3);
+                : mulDivRoundHalfUp(entry.amount, takeQty3, entry.qty3);
               entry.qty3 -= takeQty3;
               entry.amount -= takeAmount;
               reversal += takeAmount;
@@ -772,7 +778,7 @@ export function replayStock({ documents, items }) {
             if (reversal > 0) costPiasters = Math.max(0, costPiasters - reversal);
           }
         }
-        const receiptMilli = baseQty3 > 0 ? divRoundHalfUp(costPiasters * 1000000, baseQty3) : costInfo.costMilli;
+        const receiptMilli = baseQty3 > 0 ? mulDivRoundHalfUp(costPiasters, 1000000, baseQty3) : costInfo.costMilli;
         // A sale return that arrives before any purchase (or before its source
         // sale) with no known cost enters at zero. That must be flagged
         // provisional — like a sale with nothing on hand — never silent: the
@@ -800,13 +806,23 @@ export function replayStock({ documents, items }) {
             : null;
           if (sourceLine && Array.isArray(sourceLine.expiryAllocation)) {
             // Only the returned quantity goes back, taken from the source
-            // allocation rows in order — never the whole original sale.
+            // allocation rows in order — never the whole original sale —
+            // and only the capacity earlier partial returns against this
+            // same source line have not already used.
             expiryAllocation = [];
             let left = baseQty3;
-            for (const row of sourceLine.expiryAllocation) {
+            for (const [rowOrdinal, row] of sourceLine.expiryAllocation.entries()) {
               if (left <= 0) break;
-              const take = Math.min(left, row.qty3);
+              // The row ordinal rides along: one allocation can carry two
+              // undated rows (undated stock, then unallocated shortfall)
+              // whose capacities must not be merged.
+              const key = [document.sourceDocumentId, item.id, sourceLine.index,
+                row.expiry || '', rowOrdinal].join('\u0000');
+              const alreadyReturned = returnedBySourceLineExpiry.get(key) || 0;
+              const capacity = Math.max(0, row.qty3 - alreadyReturned);
+              const take = Math.min(left, capacity);
               if (take <= 0) continue;
+              returnedBySourceLineExpiry.set(key, alreadyReturned + take);
               expiryAllocation.push({ expiry: row.expiry, qty3: take });
               addToBucket(expiryState, row.expiry, take);
               left -= take;
@@ -861,7 +877,7 @@ export function replayStock({ documents, items }) {
           costPiasters = baseQty3 === itemState.qty3
             ? itemState.valuePiasters
             : Math.min(costPiasters, itemState.valuePiasters);
-          costInfo.costMilli = divRoundHalfUp(costPiasters * 1000000, baseQty3);
+          costInfo.costMilli = mulDivRoundHalfUp(costPiasters, 1000000, baseQty3);
         }
         if (costInfo.costMilli > 0 && !costInfo.provisional) itemState.costKnown = true;
         itemState.qty3 -= baseQty3;
@@ -932,7 +948,7 @@ export function replayStock({ documents, items }) {
       const netPurchasedQty3 = creditPool.netPurchasedQty3;
       const onHandQty3 = Math.min(Math.max(0, itemState.qty3), Math.max(0, netPurchasedQty3));
       const inventoryShare = netPurchasedQty3 > 0
-        ? divRoundHalfUp(applied * onHandQty3, netPurchasedQty3)
+        ? mulDivRoundHalfUp(applied, onHandQty3, netPurchasedQty3)
         : 0;
       const stockValueBefore = itemState.valuePiasters;
       const inventoryReduction = Math.min(Math.max(0, stockValueBefore), inventoryShare);

@@ -49,6 +49,10 @@ export async function render(ctx) {
   const chequeOptions = { chequeBalanceAt: settings.private.chequeBalanceAt };
   const asOf = today();
   const state = { period: 'month', custom: { from: '', to: '' } };
+  // Computed once per renderBody and shared by every card (and the today
+  // summary opened from this screen): the same dataset/asOf/division used
+  // to be re-aged up to five times in one load (F-16).
+  let sharedOverdue = null;
 
   const wrap = el('div', { class: 'stack' });
   container.appendChild(pageHeader({
@@ -57,7 +61,7 @@ export async function render(ctx) {
     actions: frag(button({
       label: t('reports.titles.todaySummary'),
       tone: 'ghost',
-      onClick: () => openTodaySummary({ store, division, dataset, settings }),
+      onClick: () => openTodaySummary({ store, division, dataset, settings, overdue: sharedOverdue }),
     })),
   }));
   const periodNode = el('div');
@@ -129,15 +133,35 @@ export async function render(ctx) {
       asOf,
     });
 
+    const overdue = computeOverdueList({
+      parties: dataset.parties,
+      documents: dataset.documents,
+      payments: dataset.payments,
+      openingBalances: dataset.openingBalances,
+      items: dataset.items,
+      role: 'customer',
+      asOf,
+      division,
+    }, chequeOptions);
+    const dues = computeSupplierDues({
+      parties: dataset.parties,
+      documents: dataset.documents,
+      payments: dataset.payments,
+      openingBalances: dataset.openingBalances,
+      items: dataset.items,
+      asOf,
+      division,
+    }, chequeOptions);
+    sharedOverdue = overdue;
     if (division === 'consolidated') {
-      body.appendChild(consolidatedCards(profit, previousProfit, figures, dataset, derived, settings));
+      body.appendChild(consolidatedCards(profit, previousProfit, figures, dataset, derived, overdue));
       body.appendChild(divisionCards(profit));
       body.appendChild(accountCards(dataset, derived));
     } else {
-      body.appendChild(divisionKpis(division, profit, previousProfit, figures, dataset, derived, chequeOptions));
+      body.appendChild(divisionKpis(division, profit, previousProfit, figures, dataset, derived, chequeOptions, overdue, dues));
     }
-    body.appendChild(alertsCard(division, dataset, derived, settings, chequeOptions, asOf));
-    if (division !== 'consolidated') body.appendChild(debtorsCard(division, dataset, chequeOptions, asOf));
+    body.appendChild(alertsCard(division, dataset, derived, settings, chequeOptions, asOf, overdue, dues));
+    if (division !== 'consolidated') body.appendChild(debtorsCard(division, overdue));
     body.appendChild(salesChartCard(dataset, division, derived.stock.docCosts));
   }
 
@@ -145,7 +169,7 @@ export async function render(ctx) {
   renderBody();
 }
 
-function divisionKpis(division, profit, previousProfit, figures, dataset, derived, chequeOptions) {
+function divisionKpis(division, profit, previousProfit, figures, dataset, derived, chequeOptions, overdue, dues) {
   const figuresNow = profit.divisions[division];
   const figuresBefore = previousProfit.divisions[division];
   // Every indicator on a division dashboard reads the DOCUMENT division,
@@ -155,25 +179,6 @@ function divisionKpis(division, profit, previousProfit, figures, dataset, derive
   // they pointed at, exactly as in the aging report. Filtering parties by
   // party.division hid the feed debt from feed and showed the party's
   // whole book on the meds dashboard.
-  const overdue = computeOverdueList({
-    parties: dataset.parties,
-    documents: dataset.documents,
-    payments: dataset.payments,
-    openingBalances: dataset.openingBalances,
-          items: dataset.items,
-    role: 'customer',
-    asOf: today(),
-    division,
-  }, chequeOptions || {});
-  const dues = computeSupplierDues({
-    parties: dataset.parties,
-    documents: dataset.documents,
-    payments: dataset.payments,
-    openingBalances: dataset.openingBalances,
-          items: dataset.items,
-    asOf: today(),
-    division,
-  }, chequeOptions || {});
   // No role-flag filter: a legacy party whose customer role was removed
   // under a balance still owes, and the card must show it.
   const balancesByDivision = computePartyBalancesByDivision(dataset, chequeOptions || {});
@@ -238,7 +243,7 @@ function divisionKpis(division, profit, previousProfit, figures, dataset, derive
   return cards;
 }
 
-function consolidatedCards(profit, previousProfit, figures, dataset, derived, settings) {
+function consolidatedCards(profit, previousProfit, figures, dataset, derived, overdue) {
   let customerBalance = 0;
   let supplierBalance = 0;
   for (const [partyId, entry] of derived.partyBalances.entries()) {
@@ -251,15 +256,6 @@ function consolidatedCards(profit, previousProfit, figures, dataset, derived, se
     const itemState = derived.stock.itemState.get(item.id);
     if (itemState) stockValue += itemState.valuePiasters;
   }
-  const overdue = computeOverdueList({
-    parties: dataset.parties,
-    documents: dataset.documents,
-    payments: dataset.payments,
-    openingBalances: dataset.openingBalances,
-          items: dataset.items,
-    role: 'customer',
-    asOf: today(),
-  }, { chequeBalanceAt: settings.private.chequeBalanceAt });
   const overdueAmount = overdue.reduce((sum, row) => sum + row.amount, 0);
   return el('div', { class: 'kpi-grid' },
     kpiCard({
@@ -321,29 +317,10 @@ function accountCards(dataset, derived) {
   });
 }
 
-function alertsCard(division, dataset, derived, settings, chequeOptions, asOf) {
+function alertsCard(division, dataset, derived, settings, chequeOptions, asOf, overdue, dues) {
   const scope = (row) => division === 'consolidated' || row.division === division;
   // Overdue/dues rows carry their document division (see divisionKpis);
   // cheques and items below keep their own record division via scope.
-  const overdue = computeOverdueList({
-    parties: dataset.parties,
-    documents: dataset.documents,
-    payments: dataset.payments,
-    openingBalances: dataset.openingBalances,
-          items: dataset.items,
-    role: 'customer',
-    asOf,
-    division,
-  }, chequeOptions);
-  const dues = computeSupplierDues({
-    parties: dataset.parties,
-    documents: dataset.documents,
-    payments: dataset.payments,
-    openingBalances: dataset.openingBalances,
-          items: dataset.items,
-    asOf,
-    division,
-  }, chequeOptions);
   const cheques = chequeAlerts(dataset.payments.filter(scope), asOf);
   const expiry = expiryReport({
     items: dataset.items.filter(scope),
@@ -357,7 +334,7 @@ function alertsCard(division, dataset, derived, settings, chequeOptions, asOf) {
   for (const item of dataset.items.filter(scope)) {
     const itemState = derived.stock.itemState.get(item.id);
     const qty3 = itemState ? itemState.qty3 : 0;
-    if (item.minStock && qty3 < item.minStock) lowStock.push({ item, qty3 });
+    if (item.active !== false && item.tracksStock !== false && item.minStock && qty3 <= item.minStock) lowStock.push({ item, qty3 });
     if (item.division === 'chicks' && qty3 > 0) chicksLeft.push({ item, qty3 });
     if (!item.tracksStock && Math.trunc(item.defaultCost || 0) === 0) noCost.push(item);
     if (item.tracksStock && itemState && qty3 > 0 && costPerBaseUnit(itemState) === 0) noCost.push(item);
@@ -415,19 +392,10 @@ function alertRow(tone, text, amount, onClick) {
   amount ? el('strong', {}, amount) : null);
 }
 
-function debtorsCard(division, dataset, chequeOptions, asOf) {
+function debtorsCard(division, rows) {
   // Document division, not the party's current one; removed-role debtors
   // stay visible. One row per party in this division, biggest first.
-  const rows = computeOverdueList({
-    parties: dataset.parties,
-    documents: dataset.documents,
-    payments: dataset.payments,
-    openingBalances: dataset.openingBalances,
-          items: dataset.items,
-    role: 'customer',
-    asOf,
-    division,
-  }, chequeOptions);
+  // Rows are the render's single shared overdue computation (F-16).
   return card({
     title: t('credit.topDebtors'),
     children: rows.length
@@ -455,7 +423,7 @@ function salesChartCard(dataset, division, docCosts) {
 
 
 /** «ملخص اليوم» as a document: the same lines the report shows, on paper. */
-export async function openTodaySummary({ store, division, dataset, settings }) {
+export async function openTodaySummary({ store, division, dataset, settings, overdue: sharedOverdue }) {
   const data = dataset || await store.loadDataset();
   const balances = await store.derived();
   const report = todaySummaryReport({
@@ -477,7 +445,9 @@ export async function openTodaySummary({ store, division, dataset, settings }) {
   if (chequeState.issued.overdue.length) {
     alerts.push(`${t('cheque.issuedOverdue')}: ${digits(chequeState.issued.overdue.length)}`);
   }
-  const overdueCustomers = computeOverdueList({
+  // Reuse the dashboard render's computation when opened from it (same
+  // dataset and day); a standalone call still computes its own.
+  const overdueCustomers = sharedOverdue || computeOverdueList({
     parties: data.parties || [],
     documents: data.documents,
     payments: data.payments,

@@ -124,6 +124,12 @@ export function applyChequeAction(payment, { action, date, accountId } = {}) {
       // so it needs its date, and the clearing (date + account) is kept, not
       // erased — the statement shows the arrival and the reversal.
       if (!date) return { ok: false, error: 'validation.dateRequired' };
+      // A bounce before the clearing day would reverse money before it
+      // arrived (F-24).
+      const clearedDate = cheque.clearedDate || cheque.statusDate || null;
+      if (clearedDate && String(date) < String(clearedDate)) {
+        return { ok: false, error: 'cheque.bounceBeforeClearing' };
+      }
       return {
         ok: true,
         patch: {

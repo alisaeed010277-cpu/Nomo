@@ -27,6 +27,10 @@ export async function render(ctx) {
   const state = {
     direction: 'in',
     status: '',
+    // The list is sorted and columned by due date, so the date filter
+    // defaults to the same basis and says so (F-24); payment date stays
+    // available as an explicit choice.
+    dateBasis: 'dueDate',
     from: '',
     to: '',
   };
@@ -125,11 +129,13 @@ export async function render(ctx) {
   }
 
   function filtered() {
+    const basisDate = (payment) => (state.dateBasis === 'dueDate'
+      ? String(payment.cheque.dueDate || '') : String(payment.date || ''));
     return cheques
       .filter((payment) => payment.direction === state.direction)
       .filter((payment) => (state.status ? (payment.cheque.status || 'pending') === state.status : true))
-      .filter((payment) => (state.from ? payment.date >= state.from : true))
-      .filter((payment) => (state.to ? payment.date <= state.to : true))
+      .filter((payment) => (state.from ? basisDate(payment) >= state.from : true))
+      .filter((payment) => (state.to ? basisDate(payment) <= state.to : true))
       .sort((a, b) => String(a.cheque.dueDate || '').localeCompare(String(b.cheque.dueDate || ''))
         || String(a.createdAt || '').localeCompare(String(b.createdAt || ''))
         || String(a.id || '').localeCompare(String(b.id || '')));
@@ -171,6 +177,17 @@ export async function render(ctx) {
   }
 
   filtersNode.appendChild(el('div', { class: 'filters__row' },
+    el('label', { class: 'filters__field' },
+      el('span', {}, t('cheque.dateBasis')),
+      el('select', {
+        class: 'input',
+        onChange: (event) => {
+          state.dateBasis = event.target.value;
+          renderRows();
+        },
+      },
+      el('option', { value: 'dueDate', selected: state.dateBasis === 'dueDate' }, t('cheque.filterByDueDate')),
+      el('option', { value: 'paymentDate', selected: state.dateBasis === 'paymentDate' }, t('cheque.filterByPaymentDate')))),
     el('label', { class: 'filters__field' },
       el('span', {}, t('cheque.statusLabel')),
       el('select', {
@@ -353,12 +370,27 @@ async function confirmAction(ctx, payment, action, message) {
       control: dateInput({ value: draft.date, onChange: (value) => { draft.date = value || ''; } }),
     }),
     validate: () => {
-      if (draft.date) return true;
-      toast(t('validation.dateRequired'), { tone: 'error' });
-      return false;
+      if (!draft.date) {
+        toast(t('validation.dateRequired'), { tone: 'error' });
+        return false;
+      }
+      const clearedDate = payment.cheque && (payment.cheque.clearedDate || payment.cheque.statusDate);
+      if (action === 'bounce' && payment.cheque && payment.cheque.status === 'cleared'
+        && clearedDate && draft.date < clearedDate) {
+        toast(t('cheque.bounceBeforeClearing', { date: fmtDate(clearedDate) }), { tone: 'error', duration: 6000 });
+        return false;
+      }
+      return true;
     },
   });
   if (!confirmed) return;
+  // Bouncing a cleared INCOMING cheque pulls the money back out of the
+  // account it landed in: warn before that account goes negative.
+  if (action === 'bounce' && payment.direction === 'in' && payment.cheque
+    && payment.cheque.status === 'cleared' && payment.cheque.clearedAccountId
+    && !(await confirmNegativeTreasury(ctx.store, [{
+      accountId: payment.cheque.clearedAccountId, amount: payment.amount,
+    }]))) return;
   await saveAction(ctx, payment, action, { date: draft.date }, `${t('cheque.title')}: ${action}`);
 }
 
@@ -371,5 +403,13 @@ async function undoAction(ctx, payment) {
     tone: 'danger',
   });
   if (!confirmed) return;
+  // Undoing a cleared INCOMING cheque takes the money back out of the
+  // account it landed in (F-24): warn before it goes negative. Undoing a
+  // cancelled cheque moves no treasury money and needs no warning.
+  if (payment.direction === 'in' && payment.cheque
+    && payment.cheque.status === 'cleared' && payment.cheque.clearedAccountId
+    && !(await confirmNegativeTreasury(ctx.store, [{
+      accountId: payment.cheque.clearedAccountId, amount: payment.amount,
+    }]))) return;
   await saveAction(ctx, payment, 'undo', {}, t('cheque.undoTitle'));
 }

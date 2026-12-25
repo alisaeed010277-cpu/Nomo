@@ -5,7 +5,25 @@
 // the server acknowledged, and keeps the ones the server rejected (flagged, with the
 // reason, until the owner retries or ignores them).
 
+import { SESSION_KEY } from '../auth/session.js';
+
 export const OUTBOX_STORE = 'outbox';
+
+/**
+ * Link guard inside a queue transaction: when the caller names the
+ * workspace a push was made for, the acknowledgement/rejection is applied
+ * only while the persisted session still names that workspace — read in
+ * the SAME transaction as the queue write, so another tab's unlink either
+ * commits first (seen here, nothing applied) or after (the queue change
+ * legitimately preceded the unlink). A missing session row is not an
+ * unlink: a session handed to the engine without persisting. No workspace
+ * named (local callers, tests) means no guard.
+ */
+async function stillLinkedInTx(tx, workspaceId) {
+  if (!workspaceId) return true;
+  const row = await tx.get('meta', SESSION_KEY);
+  return !row || Boolean(row.value && row.value.workspaceId === workspaceId);
+}
 
 /**
  * Meta key holding the records whose rejected row was discarded and whose
@@ -101,7 +119,7 @@ export async function listRejected(db) {
  * never the whole queue: on a first seed of thousands of records, draining
  * batch by batch must stay proportional to the batch, not the queue.
  */
-export async function markSent(db, rows) {
+export async function markSent(db, rows, workspaceId = null) {
   const sent = (rows || []).filter((row) => row && (row.id || (row.store && row.recordId)));
   if (!sent.length) return 0;
   // An edit made while this batch was in flight REPLACES the row under the
@@ -121,23 +139,37 @@ export async function markSent(db, rows) {
       sentRevByKey.set(id, Math.max(sentRevByKey.get(id) || 0, rev));
     }
   }
-  await db.tx([OUTBOX_STORE], 'readwrite', async (tx) => {
+  let applied = false;
+  await db.tx([OUTBOX_STORE, 'meta'], 'readwrite', async (tx) => {
+    if (!(await stillLinkedInTx(tx, workspaceId))) return;
+    applied = true;
     for (const [key, sentRev] of sentRevByKey) {
       const row = await tx.get(OUTBOX_STORE, key);
       if (!row || row.rejected) continue;
       if ((Number(row.rev) || 0) <= sentRev) await tx.remove(OUTBOX_STORE, row.id);
     }
   });
-  return sent.length;
+  return applied ? sent.length : 0;
 }
 
 /**
  * Keeps a rejected row, flagged with the server's reason, for the owner to
  * act on. Reads only the rejected rows themselves, by their stable key.
+ *
+ * `options.rejectedBaseSeq` (or `options.baseSeqs`, a Map by
+ * `${store}\u0000${recordId}`) records the server seq the edit was judged
+ * against. That stamp is what later tells a reset-pull REPLAY of that same
+ * server version (the owner's decision must survive it) from a genuinely
+ * newer server version landing over the refused edit (a ghost, cleared).
+ * Without a known base the stamp is dropped rather than left stale from an
+ * earlier rejection, and the landing falls back to recordSync.
  */
-export async function markRejected(db, rows, reason) {
+export async function markRejected(db, rows, reason, options = {}) {
+  const workspaceId = typeof options === 'string' ? options : (options && options.workspaceId) || null;
+  if (typeof options === 'string') options = {};
   const list = Array.isArray(rows) ? rows : [rows];
-  await db.tx([OUTBOX_STORE], 'readwrite', async (tx) => {
+  await db.tx([OUTBOX_STORE, 'meta'], 'readwrite', async (tx) => {
+    if (!(await stillLinkedInTx(tx, workspaceId))) return;
     for (const row of list) {
       if (!row) continue;
       const key = row.id || (row.store && row.recordId ? `${row.store}\u0000${row.recordId}` : null);
@@ -148,7 +180,20 @@ export async function markRejected(db, rows, reason) {
       // replaced this row with a newer rev. Flagging it rejected would trap
       // the newer edit out of the queue; leave it pending to be pushed.
       if ((Number(existing.rev) || 0) > (Number(row.rev) || 0)) continue;
-      await tx.put(OUTBOX_STORE, { ...existing, rejected: true, reason: reason || 'rejected', rejectedAt: new Date().toISOString() });
+      const baseSeq = options.baseSeqs instanceof Map
+        ? options.baseSeqs.get(`${existing.store}\u0000${existing.recordId}`)
+        : options.rejectedBaseSeq;
+      const next = {
+        ...existing, rejected: true, reason: reason || 'rejected',
+        rejectedAt: new Date().toISOString(),
+      };
+      if (Number.isFinite(Number(baseSeq)) && baseSeq !== undefined && baseSeq !== null
+        && Number(baseSeq) >= 0) {
+        next.rejectedBaseSeq = Number(baseSeq);
+      } else {
+        delete next.rejectedBaseSeq;
+      }
+      await tx.put(OUTBOX_STORE, next);
     }
   });
 }
@@ -196,6 +241,9 @@ export async function retryRejected(db, rowId) {
   delete next.rejected;
   delete next.reason;
   delete next.rejectedAt;
+  // rejectedBaseSeq rides along: if this retry is refused again,
+  // markRejected re-stamps it with the base that attempt was judged
+  // against; until then it still names the last refusal's base.
   next.attempt = (Number(next.attempt) || 0) + 1;
   await db.put(OUTBOX_STORE, next);
   return next;

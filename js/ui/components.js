@@ -1,7 +1,7 @@
 // Small DOM building blocks shared by every view. No framework, no remote assets.
 
 import { t } from '../i18n/ar.js';
-import { parseScaled, toWesternDigits, divRoundHalfUp, displayFromScaled, displayWhileTyping } from '../domain/money.js';
+import { parseScaled, toWesternDigits, mulDivRoundHalfUp, displayFromScaled, displayWhileTyping } from '../domain/money.js';
 import { digits as formatDigits, dateTextFromIso, parseDateText, groupDateDigits } from './format.js';
 import { openSheet, closeTopSheet, closeSheetSilently } from './sheet.js';
 import { toast } from './toast.js';
@@ -473,7 +473,28 @@ function splitTable({ columns, rows, renderCell, footer }) {
     }
   };
   requestAnimationFrame(syncHeights);
-  if (typeof ResizeObserver === 'function') new ResizeObserver(syncHeights).observe(lane);
+  // Keep the observer and disconnect it once the table leaves the page:
+  // an unreferenced observer on a detached lane leaked on every re-render
+  // and kept measuring dead rows (F-18). wasConnected guards the first
+  // frames, before the caller has inserted the table.
+  let wasConnected = false;
+  let observer = null;
+  const disconnectObserver = () => {
+    if (observer) observer.disconnect();
+    observer = null;
+  };
+  if (typeof ResizeObserver === 'function') {
+    observer = new ResizeObserver(() => {
+      if (root.isConnected) {
+        wasConnected = true;
+        syncHeights();
+      } else if (wasConnected) {
+        disconnectObserver();
+      }
+    });
+    observer.observe(lane);
+  }
+  root.disconnectResizeObserver = disconnectObserver;
   return root;
 }
 
@@ -718,8 +739,13 @@ export function dateInput({ value, onChange, id, placeholder, onEnter, disabled,
   const emit = (text) => {
     const clean = digitsOnly(text, 8);
     const iso = parseDateText(groupDateDigits(clean));
-    if (iso !== lastIso) {
-      lastIso = iso || '';
+    // Compare in one shape: iso is null while typing a partial date and
+    // lastIso is '', so `iso !== lastIso` fired onChange(null) on EVERY
+    // keystroke (F-18). A partial date now reports null once, when the
+    // previous complete value is actually lost.
+    const nextIso = iso || '';
+    if (nextIso !== lastIso) {
+      lastIso = nextIso;
       if (onChange) onChange(iso);
     }
     picker.native.value = lastIso;
@@ -770,6 +796,13 @@ export function monthInput({ value, onChange, id, placeholder }) {
     placeholder: placeholder || t('common.monthPlaceholder'),
     value: initial ? formatDigits(initial) : '',
   });
+  let lastMonth = /^\d{4}-\d{2}$/.test(iso) ? iso : '';
+  const emitMonth = (next) => {
+    const nextValue = next || '';
+    if (nextValue === lastMonth) return;
+    lastMonth = nextValue;
+    onChange(next);
+  };
   const picker = calendarPickerButton({
     type: 'month',
     value: /^\d{4}-\d{2}$/.test(iso) ? iso : '',
@@ -778,10 +811,10 @@ export function monthInput({ value, onChange, id, placeholder }) {
       if (/^\d{4}-\d{2}$/.test(picked)) {
         input.value = formatDigits(`${picked.slice(5, 7)}/${picked.slice(0, 4)}`);
         input.classList.remove('input--error');
-        onChange(picked);
+        emitMonth(picked);
       } else {
         input.value = '';
-        onChange(null);
+        emitMonth(null);
       }
     },
   });
@@ -795,7 +828,7 @@ export function monthInput({ value, onChange, id, placeholder }) {
     input.classList.toggle('input--error', clean.length === 6 && !valid);
     const next = valid ? `${year}-${String(month).padStart(2, '0')}` : null;
     picker.native.value = next || '';
-    onChange(next);
+    emitMonth(next);
   });
   return el('span', { class: 'date-field' }, input, picker.button);
 }
@@ -825,11 +858,27 @@ export function printBlock(content, title) {
   }
   host.appendChild(content);
   document.body.classList.add('printing');
+  // iOS Safari may never fire afterprint, freezing the app on the print
+  // sheet: also listen to the print media query flipping back, and arm a
+  // fallback timer. done() is idempotent and disarms everything.
+  const printQuery = typeof window.matchMedia === 'function' ? window.matchMedia('print') : null;
+  let fallback = null;
   const done = () => {
     document.body.classList.remove('printing');
     window.removeEventListener('afterprint', done);
+    if (printQuery) {
+      if (printQuery.removeEventListener) printQuery.removeEventListener('change', onPrintChange);
+      else if (printQuery.removeListener) printQuery.removeListener(onPrintChange);
+    }
+    if (fallback !== null) clearTimeout(fallback);
   };
+  const onPrintChange = (event) => { if (!event.matches) done(); };
   window.addEventListener('afterprint', done);
+  if (printQuery) {
+    if (printQuery.addEventListener) printQuery.addEventListener('change', onPrintChange);
+    else if (printQuery.addListener) printQuery.addListener(onPrintChange);
+  }
+  fallback = setTimeout(done, 30000);
   setTimeout(() => window.print(), 60);
 }
 
@@ -857,6 +906,6 @@ export function periodRange(kind, from, to) {
 
 export function formatDelta(current, previous) {
   if (!previous) return null;
-  const change = divRoundHalfUp((current - previous) * 10000, Math.abs(previous));
+  const change = mulDivRoundHalfUp(current - previous, 10000, Math.abs(previous));
   return change;
 }

@@ -4,7 +4,7 @@
 import { DIVISION_IDS, DOCUMENT_TYPE_ROLE, divisionSuffix, itemDisplayName } from '../config/divisions.js';
 import { computeDocumentTotals, computeAging, buildStatement, computePartyBalances, compareChronological, purchaseCreditApplied, purchaseCreditCogsShare, purchaseCreditPeriodDelta } from './ledger.js';
 import { inRange, computeProfit, incomeStatement, netSalesByMonth } from './profit.js';
-import { divRoundHalfUp } from './money.js';
+import { divRoundHalfUp, mulDivRoundHalfUp } from './money.js';
 import { costPerBaseUnit, expiryReport as buildExpiryReport, replayStock, STOCK_EFFECT, sortDocuments } from './stock.js';
 import { toBaseQty3 } from './qty.js';
 import { todayFigures } from './treasury.js';
@@ -158,7 +158,8 @@ export function itemProfitabilityReport({ items, documents, docCosts, range, div
     const totals = computeDocumentTotals(document);
     const costs = docCosts && docCosts.get(document.id) ? docCosts.get(document.id) : null;
     const sign = document.type === 'sale' ? 1 : document.type === 'saleReturn' ? -1 : 0;
-    if (!sign && document.type !== 'purchaseCredit' && document.type !== 'purchaseReturn') continue;
+    if (!sign && document.type !== 'purchaseCredit' && document.type !== 'purchaseReturn'
+      && document.type !== 'compensation') continue;
     for (const line of totals.lines) {
       const row = byItem.get(line.itemId);
       if (!row) continue;
@@ -177,6 +178,13 @@ export function itemProfitabilityReport({ items, documents, docCosts, range, div
         } else {
           row.cost += costLine ? costLine.costPiasters : 0;
         }
+        continue;
+      }
+      if (document.type === 'compensation') {
+        // F-09 policy (pending Ali's approval): free goods out charge cost
+        // only — no revenue, no sold quantity — the same -cost division
+        // profit and party profitability book.
+        row.cost += costLine ? costLine.costPiasters : 0;
         continue;
       }
       if (document.type === 'purchaseReturn') {
@@ -226,7 +234,7 @@ export function itemProfitabilityReport({ items, documents, docCosts, range, div
 
 function divRoundUpBp(part, whole) {
   if (!whole) return 0;
-  return divRoundHalfUp(Math.trunc(part) * 10000, Math.trunc(whole));
+  return mulDivRoundHalfUp(part, 10000, whole);
 }
 
 export function partyProfitabilityReport({ parties, documents, docCosts, range, division, role, items }) {
@@ -306,6 +314,11 @@ export function partyProfitabilityReport({ parties, documents, docCosts, range, 
       } else if (document.type === 'purchaseCredit' && costs) {
         row.returns += costs.lines.reduce((sum, line) => sum + (line.creditApplied || 0), 0);
       } else row.returns += totals.total;
+    } else if (document.type === 'compensation') {
+      // F-09 policy (pending Ali's approval): cost only, no revenue, and
+      // the cost is NOT sign-reversed — the goods left the shelf, they did
+      // not come back. Same -cost as division profit and item profitability.
+      row.cost += costs ? costs.totalCost : 0;
     } else {
       row.revenue += totals.total * sign;
       row.cost += (costs ? costs.totalCost : 0) * sign;
@@ -978,11 +991,12 @@ export function chequesReport({ payments, parties, division, direction, status }
 
 /**
  * «المبيعات آخر ١٢ شهراً» — NET sales per month, by the same definition as the dashboard
- * card: gross, less discounts, less sale returns and compensations. It used to plot the
+ * card: gross, less discounts, less sale returns (a compensation deducts no
+ * revenue under the F-09 policy, only its cost). It used to plot the
  * sum of totals.total, so December read 2,370.49 under a card reading 2,300.49.
  * netSalesByMonth is that same definition in one pass (a sale contributes its
  * total — subtotal less invoice discount — which is gross less both discounts;
- * returns and compensations come off), instead of twelve computeProfit calls
+ * returns come off), instead of twelve computeProfit calls
  * each rescanning every document and expense. Callers may still pass
  * expenses/docCosts; net sales never read them.
  */
@@ -1197,7 +1211,7 @@ export function integrityReport({ documents, parties, items }) {
  * Expiry months on the lines print on the same row. Totals in meta.summary:
  * purchases, sales and what remains, quantity in base unit plus money.
  */
-export function itemHistoryReport({ item, documents, parties }) {
+export function itemHistoryReport({ item, documents, parties, docCosts }) {
   // Print widths are sized (with the smaller item-history print font in
   // reports.js) so every numeric column — above all the last two, expiry and
   // stock balance — fits on the transaction's single line inside the row:
@@ -1227,6 +1241,10 @@ export function itemHistoryReport({ item, documents, parties }) {
   };
   const ordered = sortDocuments((documents || []).filter((document) => document
     && !document.deletedAt && document.status !== 'draft'));
+  // Expiry on a sale/compensation line is blank as typed — FEFO decided it
+  // in the replay. Read the allocation the replay recorded (docCosts), so
+  // the history names the expiry months the goods actually left from.
+  const costsByDocument = docCosts || replayStock({ documents: ordered, items: [item] }).docCosts;
   // A discount notice row and its summary count what APPLIED on this item,
   // not the written excess of a legacy notice beyond its eligible purchases.
   const creditApplied = purchaseCreditApplied({ documents, items: [item] });
@@ -1254,7 +1272,19 @@ export function itemHistoryReport({ item, documents, parties }) {
       sums[document.type].qty3 += baseQty3;
       sums[document.type].money += total;
     }
-    const expiries = [...new Set(lines.map((line) => line.expiry).filter(Boolean))]
+    const costLines = costsByDocument && costsByDocument.get(document.id)
+      ? costsByDocument.get(document.id).lines : [];
+    const allocatedExpiries = [];
+    for (const line of lines) {
+      const costLine = costLines.find((entry) => entry.index === line.index);
+      for (const row of (costLine && costLine.expiryAllocation) || []) {
+        if (row.expiry && !allocatedExpiries.includes(row.expiry)) allocatedExpiries.push(row.expiry);
+      }
+    }
+    const expiryValues = allocatedExpiries.length
+      ? allocatedExpiries
+      : [...new Set(lines.map((line) => line.expiry).filter(Boolean))];
+    const expiries = expiryValues
       .map((expiry) => `${String(expiry).slice(5, 7)}/${String(expiry).slice(0, 4)}`);
     const party = partyById.get(document.partyId);
     rows.push({
@@ -1266,7 +1296,7 @@ export function itemHistoryReport({ item, documents, parties }) {
       division: document.division,
       qty3: effect === 0 ? null : sign * enteredQty3,
       unit,
-      price: enteredQty3 ? divRoundHalfUp(total * 1000, enteredQty3) : 0,
+      price: enteredQty3 ? mulDivRoundHalfUp(total, 1000, enteredQty3) : 0,
       total: sign * total,
       expiry: expiries.join('، '),
       balanceAfter3: item.tracksStock === false ? null : balance3,
@@ -1310,6 +1340,7 @@ export const REPORT_TYPES = [
   'treasury',
   'expenses',
   'stockValuation',
+  'itemHistory',
   'slowMoving',
   'nearExpiry',
   'itemsWithoutCost',

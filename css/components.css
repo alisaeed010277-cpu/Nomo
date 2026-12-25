@@ -1479,6 +1479,27 @@
   stroke: var(--color-surface-2);
 }
 
+.chart__zero {
+  stroke: var(--color-muted);
+  stroke-width: 1.5;
+}
+
+.chart__bar--negative,
+.chart__dot--negative {
+  fill: var(--color-negative);
+}
+
+.chart__ring {
+  fill: none;
+}
+
+.chart__ring--0 { stroke: var(--div-chicks); }
+.chart__ring--1 { stroke: var(--div-feed); }
+.chart__ring--2 { stroke: var(--div-meds); }
+.chart__ring--3 { stroke: var(--color-warning); }
+.chart__ring--4 { stroke: var(--color-info); }
+.chart__ring--5 { stroke: var(--color-muted); }
+
 .chart-legend {
   display: flex;
   flex-wrap: wrap;

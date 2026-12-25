@@ -22,6 +22,7 @@ import { setServerTime, syncedNow } from './clock.js';
 import { PROTOCOL_VERSION } from '../config/backend.js';
 import { shrinkLogoDataUrl, logoFitsSync } from '../docs/logo.js';
 import { conversionChangeLocked } from '../domain/qty.js';
+import { SESSION_KEY } from '../auth/session.js';
 
 export { pullOutcomeToast } from './status.js';
 
@@ -274,6 +275,129 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
     }
   }
 
+  /**
+   * Is this device still linked to the workspace a request was made for?
+   * Unlinking (clearSession) clears the licence lock, the cursor and the
+   * persisted session, but a sync already in flight still lands afterwards
+   * — its pages, batch results, cursor and licence answer all belong to
+   * the link that no longer exists and must never touch the now-local
+   * book. Every page fetch, batch send and result/cursor application
+   * below is guarded by this check. The in-memory session catches an
+   * unlink in this tab; the persisted row catches one in another tab
+   * whose broadcast has not been handled yet (clearSession writes the
+   * row back as value:null, so a missing row — a session this engine was
+   * handed without persisting — is not an unlink).
+   */
+  async function stillLinkedTo(session) {
+    if (!session || !session.workspaceId) return false;
+    const current = getSession ? getSession() : null;
+    if (current && current.workspaceId !== session.workspaceId) return false;
+    try {
+      const row = await db.get('meta', SESSION_KEY);
+      if (row && (!row.value || row.value.workspaceId !== session.workspaceId)) return false;
+    } catch { /* unreadable meta: the in-memory check above already passed */ }
+    return true;
+  }
+
+  /**
+   * The persisted half of stillLinkedTo, read INSIDE a write transaction
+   * whose scope includes meta: the check and the write commit together,
+   * so another tab's unlink cannot slip between them — it either commits
+   * first (seen here, the write is skipped) or after (its clearSession
+   * overwrites whatever this transaction wrote).
+   */
+  async function persistedLinkMatchesInTx(tx, session) {
+    if (!session || !session.workspaceId) return false;
+    const row = await tx.get('meta', SESSION_KEY);
+    return !row || Boolean(row.value && row.value.workspaceId === session.workspaceId);
+  }
+
+  /**
+   * Writes meta entries ONLY while this device is still linked to the
+   * session's workspace — the persisted session is read and the entries
+   * written in ONE meta transaction, so another tab's unlink (or unlink
+   * + re-link to a new workspace) cannot slip between a stillLinkedTo
+   * check and the write and have sync state resurrect over the unlinked
+   * book or land in the new one. The in-memory session catches this
+   * tab's unlink before the transaction; a missing persisted row is not
+   * an unlink (a session handed to the engine without persisting),
+   * matching stillLinkedTo. No session named means no guard (local
+   * callers). Returns whether the entries were applied; a guard refusal
+   * is false, a storage failure still throws.
+   */
+  async function writeMetaIfLinked(session, entries) {
+    if (session && session.workspaceId) {
+      const current = getSession ? getSession() : null;
+      if (current && current.workspaceId !== session.workspaceId) return false;
+    }
+    let applied = false;
+    await db.tx(['meta'], 'readwrite', async (tx) => {
+      if (session && session.workspaceId
+        && !(await persistedLinkMatchesInTx(tx, session))) return;
+      applied = true;
+      for (const [key, value] of Object.entries(entries)) {
+        await tx.put('meta', { key, value });
+      }
+    });
+    return applied;
+  }
+
+  /** The pull outcome shape callers already handle, for a dropped link. */
+  function unlinkedPullOutcome(partial = {}) {
+    return {
+      applied: 0, keptLocal: 0, pages: 0, settingsChanged: false,
+      settingsLandedIds: [], settingsKeptIds: [],
+      blocked: [], blockedSeq: null, blockedCount: 0, blockedReason: null,
+      diverged: [], divergedCount: 0, unverifiedDiscardCount: 0,
+      cursor: 0, complete: false, unlinked: true, ...partial,
+    };
+  }
+
+  /**
+   * The caller tail of a pull: hasSyncedBefore and lastSyncAt land
+   * together in ONE session-conditioned meta transaction (never a check
+   * then separate setMeta writes an unlink could slip between), and the
+   * in-memory sync state is claimed only when that transaction applied.
+   * A link that dropped after the pull — or in the tail window itself —
+   * reports unlinked and claims nothing: no lastSyncAt, no
+   * checkedThisRun, over the unlinked or newly linked book.
+   */
+  async function finishPullTail(session, pulled) {
+    if (pulled.unlinked
+      || (session && session.workspaceId && !(await stillLinkedTo(session)))) {
+      return { unlinked: true, pullClean: false };
+    }
+    const pullClean = pulled.complete === true && !(pulled.blockedCount > 0);
+    if (pullClean) {
+      const at = syncedNow();
+      const applied = await writeMetaIfLinked(session, {
+        hasSyncedBefore: true, lastSyncAt: at,
+      });
+      if (!applied) return { unlinked: true, pullClean: false };
+      state.lastSyncAt = at;
+    }
+    state.checkedThisRun = pullClean;
+    return { unlinked: false, pullClean };
+  }
+
+  /**
+   * Applies a licence answer only while its link is still this device's.
+   * The in-memory check catches this tab's unlink before it persists; the
+   * store then re-checks the persisted session and writes the lock in ONE
+   * meta transaction, so another tab's unlink cannot commit between the
+   * check and the write and have the lock land over the unlinked book.
+   */
+  async function applyLicenseLocked(session, locked) {
+    if (!session || !session.workspaceId) return false;
+    if (!(await stillLinkedTo(session))) return false;
+    if (typeof store.setLicenseLockedIfLinked === 'function') {
+      return store.setLicenseLockedIfLinked(session.workspaceId, locked);
+    }
+    if (typeof store.setLicenseLocked !== 'function') return false;
+    await store.setLicenseLocked(locked);
+    return true;
+  }
+
   async function readBaseSeqs(rows) {
     const map = new Map();
     const stored = await db.getAll('recordSync');
@@ -283,9 +407,23 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
     return out;
   }
 
-  async function setBaseSeq(storeName, recordId, seq) {
-    if (!Number.isFinite(seq)) return;
-    await db.put('recordSync', { id: `${storeName}:${recordId}`, store: storeName, recordId, seq: Number(seq) });
+  async function setBaseSeq(storeName, recordId, seq, session = null) {
+    if (!Number.isFinite(seq)) return false;
+    const row = { id: `${storeName}:${recordId}`, store: storeName, recordId, seq: Number(seq) };
+    if (!session || !session.workspaceId) {
+      await db.put('recordSync', row);
+      return true;
+    }
+    // A base seq is sync state clearSession wipes: writing one for a link
+    // that has since dropped resurrects it over the unlinked book. Check
+    // the persisted session in the same transaction as the write.
+    let applied = false;
+    await db.tx(['meta', 'recordSync'], 'readwrite', async (tx) => {
+      if (!(await persistedLinkMatchesInTx(tx, session))) return;
+      applied = true;
+      await tx.put('recordSync', row);
+    });
+    return applied;
   }
 
   /**
@@ -314,12 +452,21 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
     const verdict = validateBody(change.store, healedServerBody(change));
     return verdict.ok ? null : (verdict.reason || 'invalid-body');
   }
-  /** Holds the cursor before a blocked server change and flags it visibly. */
-  async function flagBlockedServerChange(storeName, body, seq, reason) {
+  /**
+   * Holds the cursor before a blocked server change and flags it visibly.
+   * With a session named, the persisted link is re-checked inside the same
+   * transaction: a blocked row (and a rewound cursor) for a link that has
+   * since dropped must not land on the unlinked book. Returns applied.
+   */
+  async function flagBlockedServerChange(storeName, body, seq, reason, session = null) {
     const safeBody = body && typeof body === 'object' && !Array.isArray(body)
       ? body : { id: (body && body.id) || 'unknown' };
     const blockedSeq = Number(seq) || 0;
+    let applied = false;
     await db.tx(['outbox', 'meta'], 'readwrite', async (tx) => {
+      if (session && session.workspaceId
+        && !(await persistedLinkMatchesInTx(tx, session))) return;
+      applied = true;
       await tx.put('outbox', pullRejectedRow(storeName, safeBody, blockedSeq, reason));
       if (blockedSeq > 0) {
         const cursorRow = await tx.get('meta', 'syncCursor');
@@ -329,8 +476,10 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
         }
       }
     });
+    if (!applied) return false;
     state.pullBlocked = [{ store: storeName, id: safeBody.id, seq: blockedSeq, reason }];
     store.invalidate();
+    return true;
   }
 
 
@@ -520,6 +669,12 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
       && (Number(row.rev) || 0) <= (Number(options.sentRev) || 0)
       && fields.size === 0) return false;
     if (rowNewerThanSent && fields.size === 0) {
+      // A REJECTED row is the owner's undecided decision, never a
+      // reverted in-flight edit: leave it (and its refused body) exactly
+      // as it stands for the ghost judgement that follows this rebase —
+      // stamp/recordSync/adopted-first-landing decides whether this
+      // winner clears it (round50 F-06).
+      if (row.rejected) return false;
       // Edited during the flight and reverted to the sent body: nothing
       // differs from what the server judged, so the row has nothing to
       // push — drop it rather than let its pre-winner body push
@@ -592,14 +747,89 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
     return true;
   }
 
+  /**
+   * A push-rejected row is a ghost once a NEWER server version of its
+   * record lands over the local copy: the refused body is no longer in
+   * the book, whatever its rev/stamp said (a local rev/stamp can run
+   * ahead of the server's without the refused edit being any less
+   * refused), and retrying it could only push that superseded body back
+   * over the official one. Settings are no exception — with boundaries:
+   * a row that is a decision awaiting the owner is not a ghost and
+   * survives the landing for its explicit retry: a quarantined settings
+   * edit (before-link / owner-only), a duplicate-opening refusal (retry
+   * once the server row holding the key is gone), a rebased settings row
+   * still carrying disjoint fields, or a still-valid logo shrink.
+   *
+   * The seq boundary (round49 F-06): a reset pull REPLAYS the very server
+   * version the edit was rejected against. That landing is not a newer
+   * version superseding the refusal — it is the known base coming back
+   * over the local book, and deleting the row there silently discards a
+   * decision the owner never made. Only a landed seq strictly greater
+   * than the rejection base clears the row. The base is the stamp
+   * markRejected recorded on the row; a legacy row without one falls
+   * back to recordSync BEFORE this landing, and is stamped with it when
+   * kept — a reset pull's older page regresses recordSync, and without
+   * the stamp the base page after it would look newer than the regressed
+   * value and delete the decision.
+   *
+   * Both bases absent (round50): a legacy row with no stamp whose
+   * recordSync was wiped by an unlink (clearSession clears every base)
+   * meets its first landing after re-linking with no way to tell the
+   * rejection base from a newer version — treating the missing base as
+   * 0 made any landed seq look newer and deleted the decision silently.
+   * That first landing is adopted as the base instead: the row is
+   * stamped with the landed seq and kept for the owner, and only a
+   * strictly newer version landing later clears it. Adoption runs
+   * before the owner-decision exemptions below so those rows carry the
+   * adopted stamp too; the exemptions still govern every later landing.
+   * Pull-direction rows are the blocked-change markers, cleaned by
+   * their own seq rule, never here.
+   */
+  async function clearGhostRejectedInTx(tx, storeName, recordId, landedBody, landedSeq, baseSeqBeforeLanding) {
+    const row = await tx.get('outbox', `${storeName}\u0000${recordId}`);
+    if (!row || !row.rejected || row.direction === 'pull') return;
+    const stamped = row.rejectedBaseSeq;
+    // Only a real numeric stamp counts: ''/false/[] would coerce to a
+    // fabricated base 0 exactly like the missing recordSync did.
+    const hasStamp = typeof stamped === 'number'
+      && Number.isFinite(stamped) && stamped >= 0;
+    const hasRecordSyncBase = baseSeqBeforeLanding !== undefined
+      && baseSeqBeforeLanding !== null && Number.isFinite(Number(baseSeqBeforeLanding));
+    if (!hasStamp && !hasRecordSyncBase) {
+      await tx.put('outbox', { ...row, rejectedBaseSeq: Number(landedSeq) || 0 });
+      return;
+    }
+    if (['settings-before-link', 'owner-only', 'duplicate-opening-balance'].includes(row.reason)) return;
+    if (storeName === 'settings') {
+      const carried = Array.isArray(row.logoCarriedFields) && row.logoCarriedFields.length > 0;
+      const shrinkStillValid = typeof row.logoShrinkOf === 'string' && Boolean(row.logoShrinkOf)
+        && contentFingerprint(String((landedBody && landedBody.logoDataUrl) || '')) === row.logoShrinkOf;
+      if (carried || shrinkStillValid) return;
+    }
+    const baseSeq = hasStamp ? Number(stamped) : Number(baseSeqBeforeLanding);
+    if ((Number(landedSeq) || 0) > baseSeq) {
+      await tx.remove('outbox', row.id);
+      return;
+    }
+    // Known-version replay (or older): the decision survives. Stamp a
+    // legacy row now, while the pre-landing base is still known.
+    if (!hasStamp) await tx.put('outbox', { ...row, rejectedBaseSeq: baseSeq });
+  }
+
   async function applyServerRecordLocked(storeName, body, seq, options = {}) {
+    // A winner for a link that has since dropped does not land at all:
+    // the record, its base seq and any blocked-row/cursor write belong to
+    // the old workspace, not to the now-local book. 'unlinked' tells the
+    // caller to stop applying the rest of the batch.
+    const session = options.session || null;
+    if (session && session.workspaceId && !(await stillLinkedTo(session))) return 'unlinked';
     // A corrupt winner is a corrupt server change: it does not land and it
     // is not skipped silently either — same visible row + held cursor as a
     // corrupt pull change, so the next pull retries it in the open.
     const problem = serverChangeProblem({ store: storeName, id: body && body.id, seq, body });
     if (problem) {
-      await flagBlockedServerChange(storeName, body, seq, 'invalid-server-change');
-      return true;
+      const flagged = await flagBlockedServerChange(storeName, body, seq, 'invalid-server-change', session);
+      return flagged ? true : 'unlinked';
     }
     body = healedServerBody({ store: storeName, body });
     // A conflict-lost winner is a server change like any other: if it
@@ -613,8 +843,8 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
       if (localItem && !localItem.deletedAt && conversionChangeLocked(localItem, body)) {
         const localDocs = await db.getAll('documents');
         if (conversionLockedOver(localItem, body, localDocs)) {
-          await flagBlockedServerChange(storeName, body, seq, 'conversion-locked-pull');
-          return true;
+          const flagged = await flagBlockedServerChange(storeName, body, seq, 'conversion-locked-pull', session);
+          return flagged ? true : 'unlinked';
         }
       }
     }
@@ -630,7 +860,44 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
         if (Object.keys(keep).length) body = { ...body, ...keep };
       }
     }
-    await db.tx([storeName, 'recordSync', 'outbox'], 'readwrite', async (tx) => {
+    let keptNewerLocal = false;
+    let unlinkedInTx = false;
+    await db.tx([storeName, 'recordSync', 'outbox', 'meta'], 'readwrite', async (tx) => {
+      // Re-proved inside the landing transaction: another tab's unlink
+      // committing after the entry check is seen here, before any write.
+      if (session && session.workspaceId
+        && !(await persistedLinkMatchesInTx(tx, session))) {
+        unlinkedInTx = true;
+        return;
+      }
+      // An edit made while this batch was in flight replaced the queued
+      // row with a newer rev than the one that just lost. Landing the
+      // winner over it would silently erase that edit from the book
+      // (its outbox row survived markSent, but the record itself was
+      // stomped). Keep the local record, its queue row AND its old base
+      // seq: the next push is judged against the winner by stamp, in
+      // the open, exactly like any other concurrent edit. Settings are
+      // exempt — the rebase below already rides their newer fields
+      // over the winner field by field.
+      if (storeName !== 'settings') {
+        const queued = await tx.get('outbox', `${storeName}\u0000${body.id}`);
+        const sentRev = Number(options.sentRev ?? options.logoShrinkSentRev) || 0;
+        if (queued && !queued.rejected && queued.direction !== 'pull'
+          && (Number(queued.rev) || 0) > sentRev) {
+          keptNewerLocal = true;
+          return;
+        }
+      }
+      // The base this device knew before the winner lands: a rejected row
+      // judged against that same seq is a decision, not a ghost (F-06).
+      // A MISSING recordSync row stays null, never 0: with no stamp on a
+      // legacy rejected row either, this landing is adopted as its base
+      // instead of looking newer than a fabricated 0 (round50).
+      const priorSync = await tx.get('recordSync', `${storeName}:${body.id}`);
+      const baseSeqBeforeLanding = priorSync && priorSync.seq !== null
+        && priorSync.seq !== undefined && priorSync.seq !== ''
+        && Number.isFinite(Number(priorSync.seq)) && Number(priorSync.seq) >= 0
+        ? Number(priorSync.seq) : null;
       await tx.put(storeName, body);
       await tx.put('recordSync', { id: `${storeName}:${body.id}`, store: storeName, recordId: body.id, seq: Number(seq) || 0 });
       // A disjoint edit queued during this batch's flight replaced the
@@ -644,10 +911,14 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
           sentRev: options.logoShrinkSentRev,
         });
       }
+      // The winner landed: a push-rejected row for this record is a ghost
+      // only when the winner is newer than the base it was rejected against.
+      await clearGhostRejectedInTx(tx, storeName, body.id, body, seq, baseSeqBeforeLanding);
     });
+    if (unlinkedInTx) return 'unlinked';
     // the app store caches the dataset for its screens: a pulled record must be visible
     store.invalidate();
-    return false;
+    return keptNewerLocal ? 'kept-local' : false;
   }
 
   /**
@@ -669,31 +940,50 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
     } catch { /* in-memory ids still count */ }
     return [...ids];
   }
-  async function persistSettingsRepull(ids) {
-    state.settingsRepullNeeded = ids === null ? true : ids.length > 0;
-    if (ids !== null) state.settingsRepullIds = [...ids];
+  async function persistSettingsRepull(ids, session = null) {
+    const entries = { settingsRepullNeeded: ids === null ? true : ids.length > 0 };
+    if (ids !== null) entries.settingsRepullIds = [...ids];
+    let applied;
     try {
-      await store.setMeta('settingsRepullNeeded', state.settingsRepullNeeded);
-      if (ids !== null) await store.setMeta('settingsRepullIds', [...ids]);
-    } catch { /* in-memory flag still set */ }
+      applied = await writeMetaIfLinked(session, entries);
+    } catch { applied = true; /* storage failure: the in-memory flag still counts */ }
+    if (!applied) return false; // dropped link: neither meta nor state moves
+    state.settingsRepullNeeded = entries.settingsRepullNeeded;
+    if (ids !== null) state.settingsRepullIds = [...ids];
+    return true;
   }
-  async function markSettingsRepullNeeded(idOrIds) {
+  async function markSettingsRepullNeeded(idOrIds, session = null) {
     const incoming = (Array.isArray(idOrIds) ? idOrIds : [idOrIds]).filter(Boolean);
     if (!incoming.length) {
-      await persistSettingsRepull(null);
+      await persistSettingsRepull(null, session);
       return;
     }
     const ids = new Set(await settingsRepullIds());
     for (const id of incoming) ids.add(id);
-    await persistSettingsRepull([...ids]);
+    await persistSettingsRepull([...ids], session);
   }
-  async function clearSettingsRepullNeeded() {
+  async function clearSettingsRepullNeeded(session = null) {
+    // Nothing persisted to clear: no write at all (a tail write with
+    // nothing to do is only a window for an unlink to slip into).
+    try {
+      const needed = await store.getMeta('settingsRepullNeeded', false);
+      const ids = await store.getMeta('settingsRepullIds', []);
+      if (!needed && !(Array.isArray(ids) && ids.length)) {
+        state.settingsRepullNeeded = false;
+        state.settingsRepullIds = [];
+        return true;
+      }
+    } catch { /* fall through to the guarded write */ }
+    let applied;
+    try {
+      applied = await writeMetaIfLinked(session, {
+        settingsRepullNeeded: false, settingsRepullIds: [],
+      });
+    } catch { applied = true; /* next repull is harmless */ }
+    if (!applied) return false;
     state.settingsRepullNeeded = false;
     state.settingsRepullIds = [];
-    try {
-      await store.setMeta('settingsRepullNeeded', false);
-      await store.setMeta('settingsRepullIds', []);
-    } catch { /* next repull is harmless */ }
+    return true;
   }
   async function settingsRepullNeeded() {
     if (state.settingsRepullNeeded === true) return true;
@@ -709,19 +999,27 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
    * already past that row, so — exactly like refused settings — a persisted
    * flag forces one reset pull, cleared only by a complete unblocked scan.
    */
-  async function markOpeningRepullNeeded() {
-    state.openingRepullNeeded = true;
-    try { await store.setMeta('openingBalanceRepullNeeded', true); } catch { /* in-memory flag still set */ }
-  }
   async function openingRepullNeeded() {
     if (state.openingRepullNeeded === true) return true;
     try { return (await store.getMeta('openingBalanceRepullNeeded', false)) === true; } catch { return false; }
   }
-  async function clearOpeningRepullIfRepaired(pulled) {
-    if (!pulled || pulled.complete !== true) return;
-    if (pulled.blockedSeq !== null && pulled.blockedSeq !== undefined) return;
+  async function clearOpeningRepullIfRepaired(pulled, session = null) {
+    if (!pulled || pulled.complete !== true) return true;
+    if (pulled.blockedSeq !== null && pulled.blockedSeq !== undefined) return true;
+    // Already clear in meta: no write, only the in-memory flag settles.
+    try {
+      if ((await store.getMeta('openingBalanceRepullNeeded', false)) !== true) {
+        state.openingRepullNeeded = false;
+        return true;
+      }
+    } catch { /* fall through to the guarded write */ }
+    let applied;
+    try {
+      applied = await writeMetaIfLinked(session, { openingBalanceRepullNeeded: false });
+    } catch { applied = true; /* next repull is harmless */ }
+    if (!applied) return false; // the new link's flag is not this tail's to clear
     state.openingRepullNeeded = false;
-    try { await store.setMeta('openingBalanceRepullNeeded', false); } catch { /* next repull is harmless */ }
+    return true;
   }
 
   /**
@@ -738,30 +1036,150 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
    * proves the server state. Nothing is silently lost, and no other
    * rejection reason touches the local record.
    */
-  async function quarantineDuplicateOpening(row, result) {
-    await markOpeningRepullNeeded();
+  async function quarantineDuplicateOpening(row, result, session = null, baseSeqs = null) {
+    // A refusal for a link that has since dropped quarantines nothing:
+    // tombstoning a local opening (or landing the survivor) on the
+    // unlinked book would corrupt figures the owner now owns locally.
+    if (session && session.workspaceId && !(await stillLinkedTo(session))) return false;
     const sent = row && row.body;
-    if (sent && !sent.deletedAt) {
-      const local = await db.get('openingBalances', row.recordId);
-      // Only the refused key is quarantined: if the owner already moved the
-      // row to another party+role while the push was in flight, that newer
-      // edit is pending and gets its own verdict.
-      if (local && !local.deletedAt
-        && local.partyId === sent.partyId && local.role === sent.role) {
-        await db.put('openingBalances', { ...local, deletedAt: new Date().toISOString() });
-        store.invalidate();
-      }
-    }
     const survivor = result.serverVersion && result.serverVersion.body;
-    if (survivor && survivor.id && survivor.id !== row.recordId) {
-      const held = await db.get('openingBalances', survivor.id);
-      const queued = await db.get('outbox', recordKey('openingBalances', survivor.id));
-      // Land it only when absent and unqueued: a held copy (possibly with a
-      // pending edit) is never stomped by the rejection's snapshot.
-      if (!held && !queued) {
-        await applyServerRecordLocked('openingBalances', survivor, result.serverVersion.seq);
+    const survivorSeq = result.serverVersion && result.serverVersion.seq;
+    const hasSurvivor = Boolean(survivor && survivor.id && survivor.id !== row.recordId);
+    // A corrupt survivor is a corrupt server change: it does not land and
+    // is not skipped silently — the same visible pull-rejected row and
+    // held cursor a corrupt pull change gets, written in the quarantine
+    // transaction below instead of a second, separately-guarded one.
+    const survivorProblem = hasSurvivor
+      ? serverChangeProblem({
+        store: 'openingBalances', id: survivor.id, seq: survivorSeq, body: survivor,
+      })
+      : null;
+    // ONE transaction carries the whole quarantine — the persisted
+    // session re-proved inside it, the repull flag, the local tombstone,
+    // the survivor landing (or its blocked row + cursor hold), its base
+    // seq, and the rejected flag on the refused row. Checking first and
+    // writing after (the old shape) left windows another tab's unlink
+    // or re-link could commit inside: the flag, the tombstone or the
+    // survivor then landed on the unlinked/new book. IndexedDB
+    // serialises overlapping readwrite transactions, so here the unlink
+    // either commits first (seen inside, nothing is written) or after
+    // (the quarantine legitimately preceded it).
+    let applied = false;
+    let blockedSurvivor = null;
+    await db.tx(['meta', 'openingBalances', 'outbox', 'recordSync'], 'readwrite', async (tx) => {
+      if (session && session.workspaceId
+        && !(await persistedLinkMatchesInTx(tx, session))) return;
+      applied = true;
+      await tx.put('meta', { key: 'openingBalanceRepullNeeded', value: true });
+      if (sent && !sent.deletedAt) {
+        const local = await tx.get('openingBalances', row.recordId);
+        // Only the refused key is quarantined: if the owner already moved
+        // the row to another party+role while the push was in flight,
+        // that newer edit is pending and gets its own verdict.
+        if (local && !local.deletedAt
+          && local.partyId === sent.partyId && local.role === sent.role) {
+          await tx.put('openingBalances', { ...local, deletedAt: new Date().toISOString() });
+        }
       }
-    }
+      if (hasSurvivor) {
+        const held = await tx.get('openingBalances', survivor.id);
+        const queued = await tx.get('outbox', recordKey('openingBalances', survivor.id));
+        // Land it only when absent and unqueued: a held copy (possibly
+        // with a pending edit) is never stomped by the rejection's
+        // snapshot — and the held/queued judgement is read in this same
+        // transaction, so a copy appearing in another tab meanwhile is
+        // seen here, not stomped.
+        if (!held && !queued) {
+          if (survivorProblem) {
+            const blockedSeq = Number(survivorSeq) || 0;
+            await tx.put('outbox', pullRejectedRow(
+              'openingBalances', survivor, blockedSeq, 'invalid-server-change',
+            ));
+            if (blockedSeq > 0) {
+              const cursorRow = await tx.get('meta', 'syncCursor');
+              const cursor = Number(cursorRow && cursorRow.value) || 0;
+              if (cursor > blockedSeq - 1) {
+                await tx.put('meta', { key: 'syncCursor', value: blockedSeq - 1 });
+              }
+            }
+            blockedSurvivor = {
+              store: 'openingBalances', id: survivor.id, seq: blockedSeq,
+              reason: 'invalid-server-change',
+            };
+          } else {
+            await tx.put('openingBalances', healedServerBody({ store: 'openingBalances', body: survivor }));
+            await tx.put('recordSync', {
+              id: `openingBalances:${survivor.id}`, store: 'openingBalances',
+              recordId: survivor.id, seq: Number(survivorSeq) || 0,
+            });
+          }
+        }
+      }
+      // The refused row is flagged in the same transaction (the caller's
+      // markRejected then re-affirms it under its own guard): a crash or
+      // an unlink between quarantine and flagging can never leave a
+      // tombstone whose refusal is nowhere visible. A newer edit that
+      // replaced the row during the flight keeps its pending verdict.
+      const existing = await tx.get('outbox', row.id || recordKey('openingBalances', row.recordId));
+      if (existing && (Number(existing.rev) || 0) <= (Number(row.rev) || 0)) {
+        const baseSeq = baseSeqs instanceof Map
+          ? baseSeqs.get(recordKey('openingBalances', row.recordId)) : undefined;
+        const next = {
+          ...existing, rejected: true, reason: 'duplicate-opening-balance',
+          rejectedAt: new Date().toISOString(),
+        };
+        if (baseSeq !== undefined && baseSeq !== null
+          && Number.isFinite(Number(baseSeq)) && Number(baseSeq) >= 0) {
+          next.rejectedBaseSeq = Number(baseSeq);
+        } else {
+          delete next.rejectedBaseSeq;
+        }
+        await tx.put('outbox', next);
+      }
+    });
+    if (!applied) return false;
+    state.openingRepullNeeded = true;
+    if (blockedSurvivor) state.pullBlocked = [blockedSurvivor];
+    store.invalidate();
+    return true;
+  }
+
+  /**
+   * The accepted-retry counterpart of the quarantine: a quarantined
+   * duplicate opening (local-only tombstone, same rev as the body just
+   * accepted) comes back to life with the exact accepted body, and its
+   * base seq is pinned — read, session check and writes in ONE
+   * transaction, so an unlink/re-link in the window cannot restore the
+   * row (or resurrect its base seq) on the unlinked/new book, and a
+   * newer local delete/edit read inside the transaction is never undone
+   * by a stale judgement made before it. Returns 'restored',
+   * 'not-applicable' (no tombstone to revive) or 'unlinked'.
+   */
+  async function restoreQuarantinedOpening(row, result, session = null) {
+    if (!row || !row.body || row.body.deletedAt) return 'not-applicable';
+    let outcome = 'not-applicable';
+    await db.tx(['meta', 'openingBalances', 'recordSync'], 'readwrite', async (tx) => {
+      if (session && session.workspaceId
+        && !(await persistedLinkMatchesInTx(tx, session))) {
+        outcome = 'unlinked';
+        return;
+      }
+      const local = await tx.get('openingBalances', result.id);
+      if (local && local.deletedAt && Number(local.rev || 0) === Number(row.rev || 0)
+        && local.partyId === row.body.partyId && local.role === row.body.role) {
+        await tx.put('openingBalances', cleanBody('openingBalances', row.body));
+        const seq = Number(result.seq);
+        if (Number.isFinite(seq)) {
+          await tx.put('recordSync', {
+            id: `openingBalances:${result.id}`, store: 'openingBalances',
+            recordId: result.id, seq,
+          });
+        }
+        outcome = 'restored';
+      }
+    });
+    if (outcome === 'restored') store.invalidate();
+    return outcome;
   }
 
   /**
@@ -789,17 +1207,22 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
    * an explicit retry/discard decision. A first device seeding its own new
    * workspace pushes through pushAll directly and never passes here.
    */
-  async function quarantineSettingsBeforeFirstPull() {
+  async function quarantineSettingsBeforeFirstPull(session = null) {
+    if (session && session.workspaceId && !(await stillLinkedTo(session))) return 0;
     if (await store.getMeta('hasSyncedBefore', false)) return 0;
     const queued = (await listPending(db))
       .filter((row) => row.store === 'settings' && !isDefaultRecord(row.body));
     if (!queued.length) return 0;
-    await markSettingsRepullNeeded(queued.map((row) => row.recordId));
-    for (const row of queued) await markRejected(db, row, 'settings-before-link');
+    if (session && session.workspaceId && !(await stillLinkedTo(session))) return 0;
+    await markSettingsRepullNeeded(queued.map((row) => row.recordId), session);
+    const baseSeqs = await readBaseSeqs(queued);
+    for (const row of queued) {
+      await markRejected(db, row, 'settings-before-link', { baseSeqs, workspaceId: session && session.workspaceId });
+    }
     return queued.length;
   }
 
-  async function clearSettingsRepullIfRepaired(pulled) {
+  async function clearSettingsRepullIfRepaired(pulled, session = null) {
     if (!pulled) return;
     const kept = new Set(pulled.settingsKeptIds || []);
     const landed = new Set(pulled.settingsLandedIds || []);
@@ -810,13 +1233,15 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
     if (ids.length) {
       const remaining = ids.filter((id) => kept.has(id) || !landed.has(id));
       if (!remaining.length || completeUnblocked) {
-        await clearSettingsRepullNeeded();
+        await clearSettingsRepullNeeded(session);
         return;
       }
       // Partial repair: forget the rows that landed, keep the flag (and the
       // reset pull it forces) for the rows still unrepaired.
-      if (remaining.length !== ids.length) await persistSettingsRepull(remaining);
-      else state.settingsRepullNeeded = true;
+      if (remaining.length !== ids.length) await persistSettingsRepull(remaining, session);
+      else if (!session || !session.workspaceId || await stillLinkedTo(session)) {
+        state.settingsRepullNeeded = true;
+      }
       return;
     }
     // Legacy boolean flag, refused rows unknown: only a complete scan with
@@ -824,7 +1249,7 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
     // scan may still hide a newer row behind the failure.
     if (pulled.complete === true && kept.size === 0
       && (pulled.settingsChanged || completeUnblocked)) {
-      await clearSettingsRepullNeeded();
+      await clearSettingsRepullNeeded(session);
     }
   }
 
@@ -854,22 +1279,40 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
       && (doc.lines || []).some((line) => line.itemId === body.id));
   }
 
-  /** Applies the results of one push batch: acknowledged, lost conflicts, rejections. */
-  async function applyPushResults(results, rows, session) {
+  /**
+   * Applies the results of one push batch: acknowledged, lost conflicts,
+   * rejections. The link is re-proved before EVERY result and again before
+   * the queue drain: results for a link that dropped while the batch was
+   * in flight (or while earlier results were applying) must not drain or
+   * flag the queue, land a winner, quarantine an opening, or resurrect a
+   * base seq on the unlinked book. Rows judged before the drop but not yet
+   * drained stay queued; a later re-link re-pushes them and the server
+   * settles them in the open. `unlinked:true` tells the caller to stop —
+   * no next batch, no pull.
+   */
+  async function applyPushResults(results, rows, session, baseSeqs) {
     const byKey = new Map(rows.map((row) => [recordKey(row.store, row.recordId), row]));
     const sent = [];
     let rejected = 0;
     let unacknowledged = 0;
+    const unlinkedOutcome = () => ({
+      acknowledged: sent.length, rejected, unacknowledged, unlinked: true,
+    });
     for (const result of results) {
       const row = byKey.get(recordKey(result.store, result.id));
       if (!row) continue;
+      if (session && session.workspaceId && !(await stillLinkedTo(session))) {
+        return unlinkedOutcome();
+      }
       if (result.status === 'rejected') {
         rejected += 1;
-        if (result.store === 'settings') await markSettingsRepullNeeded(result.id);
+        if (result.store === 'settings') await markSettingsRepullNeeded(result.id, session);
         if (result.store === 'openingBalances' && result.reason === 'duplicate-opening-balance') {
-          await quarantineDuplicateOpening(row, result);
+          const quarantined = await quarantineDuplicateOpening(row, result, session, baseSeqs);
+          if (!quarantined && session && session.workspaceId
+            && !(await stillLinkedTo(session))) return unlinkedOutcome();
         }
-        await markRejected(db, row, result.reason || 'rejected');
+        await markRejected(db, row, result.reason || 'rejected', { baseSeqs, workspaceId: session && session.workspaceId });
         continue;
       }
       if (result.status === 'conflict-lost') {
@@ -881,11 +1324,16 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
           unacknowledged += 1;
           continue;
         }
-        await applyServerRecordLocked(result.store, winner, result.seq, {
+        const landed = await applyServerRecordLocked(result.store, winner, result.seq, {
           logoShrinkSentBody: row.body || null,
           logoShrinkSentRev: row.rev,
+          sentRev: row.rev,
+          session,
         });
-        sent.push(row);
+        if (landed === 'unlinked') return unlinkedOutcome();
+        // A newer local edit kept over the winner is not acknowledged:
+        // it stays queued and the next push round judges it.
+        if (landed !== 'kept-local') sent.push(row);
         continue;
       }
       if (result.status !== 'applied' && result.status !== 'conflict-won') {
@@ -905,21 +1353,24 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
         unacknowledged += 1;
         continue;
       }
-      // A quarantined duplicate opening (local-only tombstone, same rev as
-      // the body just accepted on retry) comes back to life with the exact
-      // accepted body. A newer local delete/edit has a higher rev and is
-      // never undone here; it stays queued for its own verdict.
-      if (result.store === 'openingBalances' && row.body && !row.body.deletedAt) {
-        const local = await db.get('openingBalances', result.id);
-        if (local && local.deletedAt && Number(local.rev || 0) === Number(row.rev || 0)
-          && local.partyId === row.body.partyId && local.role === row.body.role) {
-          await db.put('openingBalances', cleanBody('openingBalances', row.body));
-        }
+      // A quarantined duplicate opening accepted on retry comes back to
+      // life atomically with its session check (see
+      // restoreQuarantinedOpening); a newer local delete/edit is never
+      // undone there and stays queued for its own verdict.
+      if (result.store === 'openingBalances') {
+        const restored = await restoreQuarantinedOpening(row, result, session);
+        if (restored === 'unlinked') return unlinkedOutcome();
       }
-      await setBaseSeq(result.store, result.id, result.seq);
+      const pinned = await setBaseSeq(result.store, result.id, result.seq, session);
+      if (!pinned && session && session.workspaceId
+        && Number.isFinite(result.seq)) return unlinkedOutcome();
       sent.push(row);
     }
-    await markSent(db, sent);
+    if (session && session.workspaceId && !(await stillLinkedTo(session))) {
+      return unlinkedOutcome();
+    }
+    const drained = await markSent(db, sent, session && session.workspaceId);
+    if (sent.length && !drained) return unlinkedOutcome();
     store.invalidate();
     if (typeof window !== 'undefined' && window.dispatchEvent) {
       window.dispatchEvent(new CustomEvent('pt:sync-applied'));
@@ -989,6 +1440,11 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
   }
 
   async function pushAllLocked(session, options = {}) {
+    // Nothing is offered to a workspace this device no longer belongs to,
+    // and no queue row is flagged for it either.
+    if (session && session.workspaceId && !(await stillLinkedTo(session))) {
+      return { sent: 0, repulled: false, unlinked: true };
+    }
     // Settings are the owner's to write, 'public' included: a member device
     // reads them but never pushes them. The Worker refuses them too; here
     // they are not even offered, and the queued row is flagged rejected
@@ -1010,7 +1466,8 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
       if (queuedSettingsRows.some((queuedSettings) => queuedSettings && !queuedSettings.rejected
         && (queuedSettings.settingsFieldAt
           || (Array.isArray(queuedSettings.logoCarriedFields) && queuedSettings.logoCarriedFields.length)))) {
-        await pullAllLocked(session, {});
+        const prePulled = await pullAllLocked(session, {});
+        if (prePulled.unlinked) return { sent: 0, repulled: false, unlinked: true };
       }
       await ensureLogoFitsSync();
     }
@@ -1021,15 +1478,21 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
       // already past the server's settings row, so only a reset pull puts
       // the owner's settings back over it. The flag is persisted first.
       if (queuedSettings.length) {
-        await markSettingsRepullNeeded(queuedSettings.map((row) => row.recordId));
+        if (session && session.workspaceId && !(await stillLinkedTo(session))) {
+          return { sent: 0, repulled: false, unlinked: true };
+        }
+        await markSettingsRepullNeeded(queuedSettings.map((row) => row.recordId), session);
       }
-      for (const row of queuedSettings) await markRejected(db, row, 'owner-only');
+      const baseSeqs = await readBaseSeqs(queuedSettings);
+      for (const row of queuedSettings) {
+        await markRejected(db, row, 'owner-only', { baseSeqs, workspaceId: session && session.workspaceId });
+      }
     }
     const guard = await checkEmptyGuard();
     if (!guard.safe) {
       // Never push the absence of data: re-pull everything instead, silently.
       const pulled = await pullAllLocked(session, { reset: true });
-      return { repulled: true, sent: 0, pulled };
+      return { repulled: true, sent: 0, pulled, unlinked: Boolean(pulled.unlinked) };
     }
     let sent = 0;
     const total = (await listPending(db)).filter((row) => !isDefaultRecord(row.body)).length;
@@ -1041,6 +1504,11 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
     // bounds edits that keep arriving while the push runs.
     const maxRounds = SYNC_TIMINGS.maxPushRounds + total;
     for (let round = 0; round < maxRounds; round += 1) {
+      // Before EVERY batch: an unlink during the previous batch (or while
+      // its results applied) means the next batch is never sent.
+      if (session && session.workspaceId && !(await stillLinkedTo(session))) {
+        return { sent, repulled: false, unlinked: true };
+      }
       const rows = (await listPending(db)).filter((row) => !isDefaultRecord(row.body));
       if (!rows.length) break;
       const batch = takeBatch(rows, SYNC_TIMINGS.pushBatchLimit, SYNC_TIMINGS.pushMaxBytes);
@@ -1052,6 +1520,10 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
       let attempt = changes;
       let response = null;
       for (;;) {
+        // Halved retries are batches too: re-prove the link before each.
+        if (session && session.workspaceId && !(await stillLinkedTo(session))) {
+          return { sent, repulled: false, unlinked: true };
+        }
         try {
           response = await api.push({
             batchId: batchIdFor(batch.slice(0, attempt.length)),
@@ -1067,18 +1539,28 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
           }
           // A settings record refused for size needs the same repair repull
           // as any other settings rejection, or the refused local settings
-          // stay on screen past the cursor. Flag first, then the row.
-          if (batch[0].store === 'settings') await markSettingsRepullNeeded(batch[0].recordId);
-          await markRejected(db, batch[0], 'payload-too-large');
+          // stay on screen past the cursor. Flag first, then the row. A
+          // refusal landing after unlink flags nothing.
+          if (session && session.workspaceId && !(await stillLinkedTo(session))) {
+            return { sent, repulled: false, unlinked: true };
+          }
+          if (batch[0].store === 'settings') await markSettingsRepullNeeded(batch[0].recordId, session);
+          await markRejected(db, batch[0], 'payload-too-large', { baseSeqs, workspaceId: session && session.workspaceId });
           attempt = null;
           break;
         }
       }
       if (!attempt) continue;
+      // The batch landed after unlink: its results are not applied (and a
+      // protocol/workspace verdict for the old link blocks nothing here).
+      if (session && session.workspaceId && !(await stillLinkedTo(session))) {
+        return { sent, repulled: false, unlinked: true };
+      }
       checkProtocol(response);
       checkWorkspace(response, session);
       setServerTime(response.serverTime);
-      const applied = await applyPushResults(response.results || [], batch.slice(0, attempt.length), session);
+      const applied = await applyPushResults(response.results || [], batch.slice(0, attempt.length), session, baseSeqs);
+      if (applied.unlinked) return { sent, repulled: false, unlinked: true };
       sent += attempt.length;
       if (options.onProgress) options.onProgress({ phase: 'push', sent, total });
       // A halved attempt only sent a PREFIX of the queue: the remainder is
@@ -1106,6 +1588,20 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
   async function applyPageLocked(changes, nextSeq, options = {}) {
     const stores = Array.from(new Set([...SYNCED_STORES, 'recordSync', 'meta', 'outbox']));
     return db.tx(stores, 'readwrite', async (tx) => {
+      // With a session named, the persisted link is re-proved INSIDE the
+      // page transaction — the same transaction that would write the
+      // records and the cursor — so a page landing after unlink (this tab
+      // or another) applies nothing at all, cursor included.
+      if (options.session && options.session.workspaceId
+        && !(await persistedLinkMatchesInTx(tx, options.session))) {
+        const cursorRow = await tx.get('meta', 'syncCursor');
+        return {
+          applied: 0, keptLocal: 0, settingsChanged: false, blockedSeq: null,
+          blocked: [], cursor: Number(cursorRow && cursorRow.value) || 0,
+          landedKeys: [], keptKeys: [], settingsLandedIds: [], settingsKeptIds: [],
+          unlinked: true,
+        };
+      }
       const outbox = await tx.getAll('outbox');
       const pendingKeys = new Set(outbox.filter((row) => !row.rejected).map((row) => recordKey(row.store, row.recordId)));
       let applied = 0;
@@ -1277,11 +1773,23 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
             if (Object.keys(keep).length) body = { ...body, ...keep };
           }
         }
+        // The base this device knew before this change lands: a rejected
+        // row judged against that same seq is a decision, not a ghost,
+        // when a reset pull replays it (round49 F-06). A MISSING
+        // recordSync row stays null, never 0: with no stamp on a legacy
+        // rejected row either, this first landing after an unlink/re-link
+        // is adopted as its base instead of deleting it (round50).
+        const priorSync = await tx.get('recordSync', `${change.store}:${change.id}`);
+        const baseSeqBeforeLanding = priorSync && priorSync.seq !== null
+          && priorSync.seq !== undefined && priorSync.seq !== ''
+          && Number.isFinite(Number(priorSync.seq)) && Number(priorSync.seq) >= 0
+          ? Number(priorSync.seq) : null;
         await tx.put(change.store, body);
         await tx.put('recordSync', { id: `${change.store}:${change.id}`, store: change.store, recordId: change.id, seq });
-        // A rejected settings row survives the repull that lands the
-        // winner; rebased onto it here, retrying it later pushes only
-        // its disjoint fields, never the stale body over the winner.
+        // A quarantined/carried rejected settings row survives the repull
+        // that lands the winner; rebased onto it here, retrying it later
+        // pushes only its disjoint fields, never the stale body over the
+        // winner. A plain rejected settings row is a ghost (below).
         if (change.store === 'settings' && ['public', 'private'].includes(change.id)) {
           await rebaseSettingsRowInTx(tx, body, { applyLocal: true });
         }
@@ -1293,6 +1801,12 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
           && seq >= (Number(pullRow.pullSeq) || 0)) {
           await tx.remove('outbox', pullRow.id);
         }
+        // A push-rejected row for this record is a ghost once a server
+        // version NEWER than its rejection base lands over the local copy,
+        // whatever the rev/stamp comparison said — settings included, bar
+        // the quarantined/carried decision rows. A reset replay of the
+        // base itself keeps the row (see clearGhostRejectedInTx).
+        await clearGhostRejectedInTx(tx, change.store, change.id, body, seq, baseSeqBeforeLanding);
         // The two settings rows decide what the open screen looks like, so the caller is told
         // a pull carried one: a device that is already running must repaint, not wait for a reload.
         if (change.store === 'settings') {
@@ -1327,14 +1841,19 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
    * reports it as a warning, never a success. The record itself is never
    * deleted — discarding promised not to delete any record.
    */
-  async function verifyDiscardMarkers(landedKeys, keptKeys) {
+  async function verifyDiscardMarkers(landedKeys, keptKeys, session = null) {
     const markers = await listDiscardVerify(db);
     if (!markers.length) return { diverged: [], unverified: 0 };
     const landed = new Set(landedKeys || []);
     const kept = new Set(keptKeys || []);
     const diverged = [];
-    const stores = Array.from(new Set([...SYNCED_STORES, 'meta', 'outbox']));
+    const stores = Array.from(new Set([...SYNCED_STORES, 'meta', 'outbox', 'recordSync']));
     await db.tx(stores, 'readwrite', async (tx) => {
+      // A scan whose link dropped before verification settles nothing:
+      // markers survive for the next link's scan instead of re-flagging
+      // records on the unlinked book.
+      if (session && session.workspaceId
+        && !(await persistedLinkMatchesInTx(tx, session))) return;
       const outbox = await tx.getAll('outbox');
       const queuedKeys = new Set(outbox.map((row) => recordKey(row.store, row.recordId)));
       for (const marker of markers) {
@@ -1343,6 +1862,7 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
         if (landed.has(key) || kept.has(key) || queuedKeys.has(key)) continue;
         const local = await tx.get(marker.store, marker.id);
         if (!local || local.deletedAt || isDefaultRecord(local)) continue;
+        const priorSync = await tx.get('recordSync', `${marker.store}:${marker.id}`);
         await tx.put('outbox', {
           id: key,
           store: marker.store,
@@ -1354,6 +1874,9 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
           rejected: true,
           reason: 'not-on-server',
           rejectedAt: new Date().toISOString(),
+          // Same F-06 stamp: only a server version newer than the base
+          // this device knew may clear this decision on landing.
+          rejectedBaseSeq: priorSync ? Number(priorSync.seq) || 0 : 0,
         });
         diverged.push({ store: marker.store, id: marker.id });
       }
@@ -1372,8 +1895,28 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
 
   async function pullAllLocked(session, options = {}) {
     const reset = Boolean(options.reset);
+    // The outcome shape callers already handle, for a link that dropped
+    // before or during the pull: incomplete, nothing (further) applied,
+    // and `unlinked` so tails (repull flags, callbacks, lastSyncAt) skip.
+    const unlinkedOutcome = unlinkedPullOutcome;
+    if (session && session.workspaceId && !(await stillLinkedTo(session))) {
+      return unlinkedOutcome({
+        cursor: Number(await store.getMeta('syncCursor', 0)) || 0,
+      });
+    }
     let since = reset ? 0 : Number(await store.getMeta('syncCursor', 0)) || 0;
-    if (reset) await store.setMeta('syncCursor', 0);
+    if (reset) {
+      // The cursor reset is sync state too: written only while still
+      // linked to this workspace, in the same transaction as its
+      // persisted-session check, so a re-link in the window keeps the
+      // new link's cursor.
+      const resetApplied = await writeMetaIfLinked(session, { syncCursor: 0 });
+      if (!resetApplied) {
+        return unlinkedOutcome({
+          cursor: Number(await store.getMeta('syncCursor', 0)) || 0,
+        });
+      }
+    }
     let applied = 0;
     let keptLocal = 0;
     let pages = 0;
@@ -1385,17 +1928,36 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
     let blocked = [];
     let cursor = since;
     let complete = false;
+    let unlinked = false;
     for (let guard = 0; guard < SYNC_TIMINGS.maxPullPages; guard += 1) {
+      // Before EVERY page fetch: an unlink during the previous page (or
+      // while it applied) means the next page is never requested with the
+      // old link's token.
+      if (session && session.workspaceId && !(await stillLinkedTo(session))) {
+        unlinked = true;
+        break;
+      }
       const response = await api.pull({ workspaceId: session.workspaceId, since, limit: SYNC_TIMINGS.pullLimit }, session.token);
+      // And before applying the landing page — licence, records, cursor:
+      // a page that lands after unlink applies none of them.
+      if (session && session.workspaceId && !(await stillLinkedTo(session))) {
+        unlinked = true;
+        break;
+      }
       checkProtocol(response);
       checkWorkspace(response, session);
       // The owner's licence travels with every pull, so a device learns about a change the
       // next time it reaches the server, and keeps working until then.
-      if (typeof store.setLicenseLocked === 'function') await store.setLicenseLocked(response.license === 'locked');
+      await applyLicenseLocked(session, response.license === 'locked');
       setServerTime(response.serverTime);
       const changes = Array.isArray(response.changes) ? response.changes : [];
       const nextSeq = Number.isFinite(response.nextSeq) ? Number(response.nextSeq) : since;
-      const page = await applyPageLocked(changes, nextSeq, { blockedBefore: blocked });
+      const page = await applyPageLocked(changes, nextSeq, { blockedBefore: blocked, session });
+      if (page.unlinked) {
+        unlinked = true;
+        cursor = page.cursor;
+        break;
+      }
       applied += page.applied;
       keptLocal += page.keptLocal;
       settingsChanged = settingsChanged || page.settingsChanged;
@@ -1423,6 +1985,14 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
       if (nextSeq <= since) break; // server not advancing: stop, incomplete
       since = nextSeq;
     }
+    // The link can also drop after the last page applied, before the tail
+    // writes: hasSyncedBefore and discard verification belong to the link
+    // and must not resurrect over clearSession's reset.
+    if (!unlinked && session && session.workspaceId
+      && !(await stillLinkedTo(session))) {
+      unlinked = true;
+      complete = false;
+    }
     // Discard verification needs a complete reset scan: an incremental or
     // partial pull cannot prove a discarded record is absent from the
     // server, so its marker survives (and keeps the status rejected) until
@@ -1430,24 +2000,45 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
     // fetch every page, so absence is proven even while the cursor is held.
     let diverged = [];
     let unverifiedDiscardCount = 0;
-    if (reset && complete) {
-      const verified = await verifyDiscardMarkers(landedKeys, keptKeys);
+    if (reset && complete && !unlinked) {
+      const verified = await verifyDiscardMarkers(landedKeys, keptKeys, session);
       diverged = verified.diverged;
     } else {
       unverifiedDiscardCount = (await listDiscardVerify(db)).length;
     }
     // The store's cached dataset was built before these records arrived, and the derived
-    // stores are rebuilt once for the whole pull, never per record.
+    // stores are rebuilt once for the whole pull, never per record. This
+    // stays even after unlink: pages that landed before it are local data
+    // now, and their derived stores must match them.
     store.invalidate();
     await store.refreshDerivedStores();
+    // The link can also drop while derived stores rebuild: re-prove it
+    // before any tail write or state claim below.
+    if (!unlinked && session && session.workspaceId
+      && !(await stillLinkedTo(session))) {
+      unlinked = true;
+      complete = false;
+    }
     // Only a complete, unblocked scan earns «has synced»: an incomplete or
     // blocked first pull must keep pull-before-first-push (and the settings
     // quarantine) armed for the next attempt instead of letting this device
-    // push over a book it never fully received.
-    state.pullIncomplete = !complete || blocked.length > 0;
-    if (complete && !blocked.length) await store.setMeta('hasSyncedBefore', true);
-    state.initialDone = true;
-    state.pullBlocked = blocked;
+    // push over a book it never fully received. The write is atomic with
+    // its persisted-session check: an unlink/re-link committing in the
+    // tail window is seen inside the transaction, the flag does not
+    // resurrect, and the outcome reports the dropped link so caller
+    // tails (lastSyncAt, callbacks, state) skip entirely.
+    if (complete && !blocked.length && !unlinked) {
+      const tailApplied = await writeMetaIfLinked(session, { hasSyncedBefore: true });
+      if (!tailApplied) {
+        unlinked = true;
+        complete = false;
+      }
+    }
+    if (!unlinked) {
+      state.pullIncomplete = !complete || blocked.length > 0;
+      state.initialDone = true;
+      state.pullBlocked = blocked;
+    }
     const blockedSeq = blocked.length ? Math.min(...blocked.map((row) => row.seq)) : null;
     return {
       applied, keptLocal, pages, settingsChanged,
@@ -1456,11 +2047,19 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
       blocked, blockedSeq, blockedCount: blocked.length,
       blockedReason: blocked.length ? (blocked[0].reason || 'conversion-locked-pull') : null,
       diverged, divergedCount: diverged.length, unverifiedDiscardCount,
-      cursor, complete,
+      cursor, complete, unlinked,
     };
   }
 
-  async function handleError(error) {
+  async function handleError(error, session = null) {
+    // An error landing for a link this device has since dropped is moot:
+    // no login overlay (onNeedsLogin), no blocked screen, no licence lock,
+    // no retry — the book is local now and the old workspace's verdict
+    // must not reach the person over it.
+    if (session && session.workspaceId && !(await stillLinkedTo(session))) {
+      state.lastError = null;
+      return { retry: false, unlinked: true };
+    }
     if (error instanceof api.SyncHttpError) {
       if (error.status === 401) {
         state.lastError = 'login-required';
@@ -1468,7 +2067,10 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
         return { retry: false };
       }
       if (error.status === 403 && error.code === 'license-locked') {
-        if (typeof store.setLicenseLocked === 'function') await store.setLicenseLocked(true);
+        // Same unlink race as the pull licence answer: a refusal for a
+        // link this device has since dropped must not re-lock it. With
+        // no session in hand, fall back to the current one.
+        await applyLicenseLocked(session || (getSession ? getSession() : null), true);
         state.lastError = 'license-locked';
         return { retry: false };
       }
@@ -1548,21 +2150,35 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
   async function syncNowLocked(session) {
     state.lastError = null;
     let result = {};
+    const target = session;
     try {
       await publish();
       if (ensureAccess) session = await ensureAccess();
+      // The link this sync was started for dropped while access was being
+      // ensured (or was replaced by another workspace): nothing is sent
+      // for it, and its expired token raises no login overlay over the
+      // now-local (or newly linked) book.
+      if (!(await stillLinkedTo(target))) {
+        state.lastError = null;
+        return { skipped: 'unlinked' };
+      }
       if (!session?.token || (session.expiresAt && Date.parse(session.expiresAt) <= Date.now())) {
         state.lastError = 'login-required';
         if (onNeedsLogin) onNeedsLogin();
         return { skipped: 'login' };
       }
       const first = pullBeforeFirstPush && !(await store.getMeta('hasSyncedBefore', false));
-      if (first) await quarantineSettingsBeforeFirstPull();
+      if (first) await quarantineSettingsBeforeFirstPull(session);
       // A locked licence stops writes at the door: nothing is even offered to the server.
       const locked = typeof store.licenseLocked === 'function' ? await store.licenseLocked() : false;
       const pushed = locked
         ? { sent: 0, skipped: 'license-locked' }
         : (first ? { sent: 0, skipped: 'first-pull' } : await pushAllLocked(session));
+      // Unlinked during the push: no pull follows for the old link.
+      if (pushed.unlinked) {
+        state.lastError = null;
+        return { skipped: 'unlinked', pushed };
+      }
       const repullSettings = await settingsRepullNeeded();
       // A discarded rejected row whose verification re-pull failed (or never
       // ran) forces a reset scan here: an incremental pull past the cursor
@@ -1571,19 +2187,34 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
       const verifyDiscards = (await listDiscardVerify(db)).length > 0;
       const repullOpening = await openingRepullNeeded();
       const pulled = await pullAllLocked(session, { reset: first || repullSettings || verifyDiscards || repullOpening });
+      // Unlinked during the pull: no repull flag is cleared, no first-pull
+      // or remote-data callback fires, and no lastSyncAt is written for
+      // the dropped link.
+      if (pulled.unlinked) {
+        state.lastError = null;
+        return { skipped: 'unlinked', pushed, pulled };
+      }
       // Only once the owner's settings actually landed (or a complete
       // unblocked scan proved none exist): a conversion lock before the
       // settings row must not clear the repair flag early.
-      if (repullSettings || first) await clearSettingsRepullIfRepaired(pulled);
-      if (repullOpening) await clearOpeningRepullIfRepaired(pulled);
+      if (repullSettings || first) await clearSettingsRepullIfRepaired(pulled, session);
+      if (repullOpening) await clearOpeningRepullIfRepaired(pulled, session);
+      // The link can drop while the flags clear: no first-pull or
+      // remote-data callback fires over the unlinked/new book.
+      if (!(await stillLinkedTo(session))) {
+        state.lastError = null;
+        return { skipped: 'unlinked', pushed, pulled };
+      }
       if (first && onFirstPull) await onFirstPull();
       else if (pulled.applied && onRemoteData) onRemoteData(pulled);
-      const pullClean = pulled.complete === true && !(pulled.blockedCount > 0);
-      if (pullClean) {
-        state.lastSyncAt = syncedNow();
-        await store.setMeta('lastSyncAt', state.lastSyncAt);
+      // hasSyncedBefore + lastSyncAt in one session-conditioned
+      // transaction; an unlink in the tail window claims no state.
+      const tail = await finishPullTail(session, pulled);
+      if (tail.unlinked) {
+        state.lastError = null;
+        return { skipped: 'unlinked', pushed, pulled };
       }
-      state.checkedThisRun = pullClean;
+      const pullClean = tail.pullClean;
       state.backoffMs = 0;
       result = {
         pushed, pulled,
@@ -1593,7 +2224,7 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
         complete: pulled.complete,
       };
     } catch (error) {
-      const outcome = await handleError(error);
+      const outcome = await handleError(error, session);
       if (outcome.retry) scheduleRetry();
       result = { error: state.lastError };
     } finally {
@@ -1614,44 +2245,102 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
   }
 
   async function initialPullLocked(options = {}) {
-    const session = ensureAccess ? await ensureAccess() : (getSession ? getSession() : null);
-    if (!session || !session.workspaceId) throw new SyncEngineNotAvailableError('initial pull');
-    if (!session.token || (session.expiresAt && Date.parse(session.expiresAt) <= Date.now())) throw new api.SyncHttpError(401, 'login-required');
-    await quarantineSettingsBeforeFirstPull();
-    const pulled = await pullAllLocked(session, { ...options, reset: options.reset !== false });
-    if (options.reset !== false) {
-      await clearSettingsRepullIfRepaired(pulled);
-      await clearOpeningRepullIfRepaired(pulled);
+    // Capture the target link before ensuring access: if renewal itself
+    // fails after an unlink, the error still knows which link it
+    // belonged to and stays silent instead of surfacing over the
+    // now-local book.
+    const target = getSession ? getSession() : null;
+    let session = target;
+    try {
+      session = ensureAccess ? await ensureAccess() : target;
+      if (!session || !session.workspaceId) throw new SyncEngineNotAvailableError('initial pull');
+      // Unlinked while access was being ensured: an incomplete outcome,
+      // not a login error over the now-local book.
+      if (!(await stillLinkedTo(session))) {
+        state.lastError = null;
+        return unlinkedPullOutcome({
+          cursor: Number(await store.getMeta('syncCursor', 0)) || 0,
+        });
+      }
+      if (!session.token || (session.expiresAt && Date.parse(session.expiresAt) <= Date.now())) {
+        throw new api.SyncHttpError(401, 'login-required');
+      }
+      await quarantineSettingsBeforeFirstPull(session);
+      const pulled = await pullAllLocked(session, { ...options, reset: options.reset !== false });
+      if (pulled.unlinked) {
+        state.lastError = null;
+        return pulled;
+      }
+      if (options.reset !== false) {
+        await clearSettingsRepullIfRepaired(pulled, session);
+        await clearOpeningRepullIfRepaired(pulled, session);
+      }
+      // hasSyncedBefore + lastSyncAt in one session-conditioned
+      // transaction; an unlink/re-link in the tail window (or while the
+      // flags cleared) reports the dropped link and claims no state.
+      const tail = await finishPullTail(session, pulled);
+      if (tail.unlinked) {
+        state.lastError = null;
+        return { ...pulled, complete: false, unlinked: true };
+      }
+      await publish();
+      return pulled;
+    } catch (error) {
+      // Completely silent after unlink: no throw to the login view, no
+      // onNeedsLogin, no licence lock, no error state — the book is
+      // local (or newly linked) now and the old workspace's verdict
+      // must not reach the person over it. While still linked the
+      // error propagates exactly as before; the login view owns it.
+      const link = (session && session.workspaceId) ? session : target;
+      if (link && link.workspaceId && !(await stillLinkedTo(link))) {
+        state.lastError = null;
+        return unlinkedPullOutcome({
+          cursor: Number(await store.getMeta('syncCursor', 0)) || 0,
+        });
+      }
+      throw error;
     }
-    const pullClean = pulled.complete === true && !(pulled.blockedCount > 0);
-    if (pullClean) {
-      state.lastSyncAt = syncedNow();
-      await store.setMeta('lastSyncAt', state.lastSyncAt);
-    }
-    state.checkedThisRun = pullClean;
-    await publish();
-    return pulled;
   }
 
   async function fullRepullLocked() {
     await publish();
+    // Capture the target link before ensuring access: if renewal itself
+    // fails after an unlink, handleError still knows which link the error
+    // belonged to and stays silent instead of raising onNeedsLogin.
+    let session = getSession ? getSession() : null;
     try {
-      const session = ensureAccess ? await ensureAccess() : (getSession ? getSession() : null);
+      session = ensureAccess ? await ensureAccess() : session;
       if (!session || !session.workspaceId) throw new SyncEngineNotAvailableError('full re-pull');
+      if (!(await stillLinkedTo(session))) {
+        state.lastError = null;
+        return unlinkedPullOutcome({
+          cursor: Number(await store.getMeta('syncCursor', 0)) || 0,
+        });
+      }
       if (!session.token || (session.expiresAt && Date.parse(session.expiresAt) <= Date.now())) throw new api.SyncHttpError(401, 'login-required');
       const pulled = await pullAllLocked(session, { reset: true });
-      await clearSettingsRepullIfRepaired(pulled);
-      await clearOpeningRepullIfRepaired(pulled);
-      const pullClean = pulled.complete === true && !(pulled.blockedCount > 0);
-      if (pullClean) {
-        state.lastSyncAt = syncedNow();
-        await store.setMeta('lastSyncAt', state.lastSyncAt);
+      if (pulled.unlinked) {
+        state.lastError = null;
+        return pulled;
       }
-      state.checkedThisRun = pullClean;
-      state.lastError = pullClean ? null : 'pull-incomplete';
+      await clearSettingsRepullIfRepaired(pulled, session);
+      await clearOpeningRepullIfRepaired(pulled, session);
+      const tail = await finishPullTail(session, pulled);
+      if (tail.unlinked) {
+        state.lastError = null;
+        return { ...pulled, complete: false, unlinked: true };
+      }
+      state.lastError = tail.pullClean ? null : 'pull-incomplete';
       return pulled;
     } catch (error) {
-      await handleError(error);
+      const outcome = await handleError(error, session);
+      // The link dropped while the re-pull was in flight: its error is
+      // moot and surfaces as an incomplete outcome, not a failure toast.
+      if (outcome.unlinked) {
+        return unlinkedPullOutcome({
+          cursor: Number(await store.getMeta('syncCursor', 0)) || 0,
+        });
+      }
       throw error;
     } finally {
       await publish();
@@ -1673,10 +2362,16 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
     return withSyncLock(() => pullAllLocked(session, options));
   }
   function applyPage(changes, nextSeq, options = {}) {
-    return withSyncLock(() => applyPageLocked(changes, nextSeq, options));
+    // Default to this device's current session so a direct call is guarded
+    // exactly like a pull page; no session (local/test use) stays unguarded.
+    const session = options.session !== undefined
+      ? options.session : (getSession ? getSession() : null);
+    return withSyncLock(() => applyPageLocked(changes, nextSeq, { ...options, session }));
   }
-  function applyServerRecord(storeName, body, seq) {
-    return withSyncLock(() => applyServerRecordLocked(storeName, body, seq));
+  function applyServerRecord(storeName, body, seq, options = {}) {
+    const session = options.session !== undefined
+      ? options.session : (getSession ? getSession() : null);
+    return withSyncLock(() => applyServerRecordLocked(storeName, body, seq, { ...options, session }));
   }
 
   /**

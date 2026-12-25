@@ -324,14 +324,25 @@ function backupRequestOnce(database, mode, fn) {
   });
 }
 
+// Callers hold the connection they opened at boot; when the browser
+// closes it underneath them, every later call arrives with the same dead
+// handle. Remember the one fresh connection opened for that handle and
+// reuse it, instead of leaking a new IndexedDB connection per call for
+// the rest of the session.
+const reopenedBackupConnections = new WeakMap();
+
 async function backupRequest(database, mode, fn) {
+  const live = reopenedBackupConnections.get(database) || database;
   try {
-    return await backupRequestOnce(database, mode, fn);
+    return await backupRequestOnce(live, mode, fn);
   } catch (error) {
     if (!isConnectionClosingError(error)) throw error;
     // The snapshot connection was closed underneath us (browser/SW update):
     // reopen it once and retry — a closing connection committed nothing.
     const fresh = await openBackupDatabase();
+    reopenedBackupConnections.set(database, fresh);
+    reopenedBackupConnections.set(live, fresh);
+    try { live.close(); } catch { /* already closing */ }
     return backupRequestOnce(fresh, mode, fn);
   }
 }

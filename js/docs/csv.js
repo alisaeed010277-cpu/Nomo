@@ -37,6 +37,16 @@ export function csvCell(column, value, row) {
   if (column && column.type === 'qty') return String(Number(value) / 1000);
   if (column && column.type === 'percent') return (Number(value) / 100).toFixed(2);
   if (column && column.type === 'number') return String(Number(value));
+  if (column && column.type === 'datetime') {
+    // Local date and time, as the screen and the Excel export read it —
+    // never the raw UTC instant (previous day after midnight local).
+    const instant = new Date(String(value));
+    if (Number.isFinite(instant.getTime()) && /[T ]\d{2}:\d{2}/.test(String(value))) {
+      const pad = (part) => String(part).padStart(2, '0');
+      return csvText(`${pad(instant.getDate())}/${pad(instant.getMonth() + 1)}/${instant.getFullYear()} `
+        + `${pad(instant.getHours())}:${pad(instant.getMinutes())}`);
+    }
+  }
   return csvText(exportText(column, value, row));
 }
 

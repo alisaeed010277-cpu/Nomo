@@ -20,13 +20,27 @@ function niceMax(value) {
   return step * magnitude;
 }
 
+/**
+ * A signed scale: positives rise from the zero line, negatives hang below
+ * it. Math.abs() used to plot a net-returns month as if it were sales.
+ * Returns { max, min, zeroY, yFor } over the plot box.
+ */
+function signedScale(values, top, chartHeight) {
+  const max = niceMax(Math.max(0, ...values));
+  const minMagnitude = Math.max(0, ...values.map((value) => -value));
+  const min = minMagnitude > 0 ? -niceMax(minMagnitude) : 0;
+  const span = max - min || 1;
+  const yFor = (value) => top + ((max - value) / span) * chartHeight;
+  return { max, min, zeroY: yFor(0), yFor };
+}
+
 /** Grouped bars: series [{key, label, color, values:[]}], labels: string[] */
 export function barChart({ series, labels, height = 200, formatValue }) {
   const width = 640;
   const padding = { top: 16, right: 12, bottom: 34, left: 12 };
   const chartHeight = height - padding.top - padding.bottom;
   const chartWidth = width - padding.left - padding.right;
-  const max = niceMax(Math.max(1, ...series.flatMap((entry) => entry.values.map((value) => Math.abs(value)))));
+  const scale = signedScale(series.flatMap((entry) => entry.values), padding.top, chartHeight);
   const groupWidth = chartWidth / Math.max(1, labels.length);
   const barWidth = Math.max(4, (groupWidth * 0.6) / Math.max(1, series.length));
   const svg = svgEl('svg', { viewBox: `0 0 ${width} ${height}`, class: 'chart', role: 'img' });
@@ -34,15 +48,22 @@ export function barChart({ series, labels, height = 200, formatValue }) {
     const y = padding.top + (chartHeight * line) / 4;
     svg.appendChild(svgEl('line', { x1: padding.left, x2: width - padding.right, y1: y, y2: y, class: 'chart__grid' }));
   }
+  if (scale.min < 0) {
+    svg.appendChild(svgEl('line', {
+      x1: padding.left, x2: width - padding.right, y1: scale.zeroY, y2: scale.zeroY, class: 'chart__zero',
+    }));
+  }
   labels.forEach((label, labelIndex) => {
     const groupX = padding.left + groupWidth * labelIndex + groupWidth * 0.2;
     series.forEach((entry, seriesIndex) => {
       const value = entry.values[labelIndex] || 0;
-      const barHeight = max ? (Math.abs(value) / max) * chartHeight : 0;
+      const valueY = scale.yFor(value);
+      const barHeight = Math.abs(scale.zeroY - valueY);
       const x = groupX + barWidth * seriesIndex;
-      const y = padding.top + chartHeight - barHeight;
+      const y = Math.min(scale.zeroY, valueY);
       const bar = svgEl('rect', {
-        x, y, width: barWidth - 2, height: Math.max(0, barHeight), rx: 4, class: `chart__bar chart__bar--${seriesIndex}`,
+        x, y, width: barWidth - 2, height: Math.max(0, barHeight), rx: 4,
+        class: `chart__bar chart__bar--${seriesIndex}${value < 0 ? ' chart__bar--negative' : ''}`,
       });
       bar.appendChild(svgEl('title', {}, `${entry.label}: ${formatValue ? formatValue(value) : value}`));
       svg.appendChild(bar);
@@ -63,16 +84,22 @@ export function lineChart({ points, height = 190, formatValue }) {
   const padding = { top: 16, right: 16, bottom: 30, left: 16 };
   const chartWidth = width - padding.left - padding.right;
   const chartHeight = height - padding.top - padding.bottom;
-  const max = niceMax(Math.max(1, ...points.map((point) => Math.abs(point.value))));
+  const scale = signedScale(points.map((point) => point.value), padding.top, chartHeight);
+  const max = scale.max;
   const step = points.length > 1 ? chartWidth / (points.length - 1) : 0;
   const svg = svgEl('svg', { viewBox: `0 0 ${width} ${height}`, class: 'chart', role: 'img' });
   for (let line = 0; line <= 4; line += 1) {
     const y = padding.top + (chartHeight * line) / 4;
     svg.appendChild(svgEl('line', { x1: padding.left, x2: width - padding.right, y1: y, y2: y, class: 'chart__grid' }));
   }
+  if (scale.min < 0) {
+    svg.appendChild(svgEl('line', {
+      x1: padding.left, x2: width - padding.right, y1: scale.zeroY, y2: scale.zeroY, class: 'chart__zero',
+    }));
+  }
   const coords = points.map((point, index) => ({
     x: padding.left + step * index,
-    y: padding.top + chartHeight - (Math.abs(point.value) / max) * chartHeight,
+    y: scale.yFor(point.value),
     point,
   }));
   const nonZero = coords.filter((coord) => coord.point.value !== 0);
@@ -83,10 +110,10 @@ export function lineChart({ points, height = 190, formatValue }) {
     const barWidth = Math.min(48, Math.max(14, chartWidth / Math.max(coords.length, 1) - 6));
     svg.appendChild(svgEl('rect', {
       x: coord.x - barWidth / 2,
-      y: coord.y,
+      y: Math.min(coord.y, scale.zeroY),
       width: barWidth,
-      height: Math.max(2, padding.top + chartHeight - coord.y),
-      class: 'chart__bar',
+      height: Math.max(2, Math.abs(scale.zeroY - coord.y)),
+      class: `chart__bar${coord.point.value < 0 ? ' chart__bar--negative' : ''}`,
     }));
   } else if (coords.length > 1) {
     const path = coords.map((coord, index) => `${index === 0 ? 'M' : 'L'}${coord.x.toFixed(1)},${coord.y.toFixed(1)}`).join(' ');
@@ -100,7 +127,10 @@ export function lineChart({ points, height = 190, formatValue }) {
   const latest = nonZero[nonZero.length - 1] || null;
   const labelledCoords = new Set([peak, latest].filter(Boolean));
   coords.forEach((coord, index) => {
-    const circle = svgEl('circle', { cx: coord.x, cy: coord.y, r: 3.5, class: 'chart__dot' });
+    const circle = svgEl('circle', {
+      cx: coord.x, cy: coord.y, r: 3.5,
+      class: `chart__dot${coord.point.value < 0 ? ' chart__dot--negative' : ''}`,
+    });
     circle.appendChild(svgEl('title', {}, `${coord.point.label}: ${show(coord.point.value)}`));
     svg.appendChild(circle);
     if (index % Math.ceil(coords.length / 6) === 0) {
@@ -109,7 +139,11 @@ export function lineChart({ points, height = 190, formatValue }) {
     if (labelledCoords.has(coord)) {
       // keep the label inside the frame at either edge
       const labelX = Math.min(width - padding.right - 34, Math.max(padding.left + 34, coord.x));
-      svg.appendChild(svgEl('text', { x: labelX, y: coord.y - 8, 'text-anchor': 'middle', class: 'chart__value' }, show(coord.point.value)));
+      svg.appendChild(svgEl('text', {
+      x: labelX,
+      y: coord.point.value < 0 ? coord.y + 20 : coord.y - 8,
+      'text-anchor': 'middle', class: 'chart__value',
+    }, show(coord.point.value)));
     }
   });
   return svg;
@@ -129,6 +163,18 @@ export function donutChart({ slices, size = 180, formatValue }) {
   slices.forEach((slice, index) => {
     const value = Math.max(0, slice.value);
     if (value === 0) return;
+    if (value >= total) {
+      // A single 100% slice: an arc from a point back to itself draws
+      // nothing, so draw the complete ring as a stroked circle.
+      const ring = svgEl('circle', {
+        cx: radius, cy: radius, r: (radius * 0.96 + inner) / 2,
+        class: `chart__ring chart__ring--${index % 6}`,
+        'stroke-width': radius * 0.96 - inner,
+      });
+      ring.appendChild(svgEl('title', {}, `${slice.label}: ${formatValue ? formatValue(slice.value) : slice.value}`));
+      svg.appendChild(ring);
+      return;
+    }
     const sweep = (value / total) * Math.PI * 2;
     const outerStart = { x: radius + radius * 0.96 * Math.cos(angle), y: radius + radius * 0.96 * Math.sin(angle) };
     const outerEnd = { x: radius + radius * 0.96 * Math.cos(angle + sweep), y: radius + radius * 0.96 * Math.sin(angle + sweep) };

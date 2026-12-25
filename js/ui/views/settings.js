@@ -13,7 +13,7 @@ import {
   chip, iconButton, emptyState, sectionTitle,
 } from '../components.js';
 import { openSheet, confirmSheet, setUnsaved, hasUnsaved, hasDirtySheet } from '../sheet.js';
-import { derivePinHash } from '../../auth/session.js';
+import { derivePinHash, readQuickUnlock, verifyQuickUnlock, clearQuickUnlockAttempts } from '../../auth/session.js';
 import { prepareLogo, LOGO_MAX_BYTES } from '../../docs/logo.js';
 import { toast, showBanner } from '../toast.js';
 
@@ -608,6 +608,24 @@ export async function render(ctx) {
   };
   let baseChequeMode = settings.private.chequeBalanceAt;
   let baseThresholds = cloneSetting(settings.private.nearExpiryThresholds);
+  const creditDaysTimers = { creditDaysCustomer: null, creditDaysSupplier: null };
+  // Debounced + bounded (F-24): typing 3 then 35 used to save 3 first.
+  // The draft and its unsaved guard land immediately; the write waits for
+  // a pause, and a value outside 1-365 is refused with a word, not saved.
+  const scheduleCreditDays = (key, value, fallback) => {
+    draftCreditDays[key] = value;
+    setUnsaved(true, 'settings:creditDays');
+    if (creditDaysTimers[key]) clearTimeout(creditDaysTimers[key]);
+    creditDaysTimers[key] = setTimeout(() => {
+      creditDaysTimers[key] = null;
+      if (value !== null && value !== undefined && value !== 0
+        && (!Number.isInteger(value) || value < 1 || value > 365)) {
+        toast(t('settings.creditDaysInvalid'), { tone: 'error', duration: 6000 });
+        return; // draft stays in its box, guarded, until corrected
+      }
+      saveCreditDays(key, value, fallback);
+    }, 800);
+  };
   const saveCreditDays = async (key, value, fallback) => {
     draftCreditDays[key] = value;
     // Until the autosave lands (and if it fails) the typed value is an
@@ -652,7 +670,7 @@ export async function render(ctx) {
         control: numberInput({
           value: draftCreditDays.creditDaysCustomer ?? settings.private.creditDaysCustomer,
           scale: 0,
-          onChange: (value) => saveCreditDays('creditDaysCustomer', value, 35),
+          onChange: (value) => scheduleCreditDays('creditDaysCustomer', value, 35),
         }),
       }),
       field({
@@ -660,9 +678,10 @@ export async function render(ctx) {
         control: numberInput({
           value: draftCreditDays.creditDaysSupplier ?? settings.private.creditDaysSupplier,
           scale: 0,
-          onChange: (value) => saveCreditDays('creditDaysSupplier', value, 30),
+          onChange: (value) => scheduleCreditDays('creditDaysSupplier', value, 30),
         }),
       })));
+    m3Node.appendChild(el('p', { class: 'muted' }, t('settings.creditDaysHint')));
     m3Node.appendChild(field({
       label: t('settings.chequeMode'),
       control: segmented({
@@ -801,16 +820,7 @@ export async function render(ctx) {
           ? button({
             label: t('settings.clearPin'),
             tone: 'ghost',
-            onClick: async () => {
-              try {
-                await store.setMeta('quickUnlock', { enabled: false, salt: '', hash: '', iterations: 0 });
-              } catch {
-                reportSaveError();
-                return;
-              }
-              toast(t('settings.pinCleared'), { tone: 'success' });
-              if (!hasUnsaved()) ctx.rerender();
-            },
+            onClick: () => openClearPinSheet(ctx, store),
           })
           : null)),
   }));
@@ -889,11 +899,60 @@ export async function render(ctx) {
   container.appendChild(body);
 }
 
-function openPinSheet(ctx, store) {
+function openClearPinSheet(ctx, store) {
   const body = el('div', { class: 'stack' });
+  let current = '';
+  body.appendChild(field({
+    label: t('settings.currentPin'),
+    control: textInput({ type: 'password', onInput: (value) => { current = value; } }),
+  }));
+  const sheet = openSheet({
+    title: t('settings.clearPin'),
+    content: body,
+    actions: [
+      { label: t('common.cancel'), onClick: () => {} },
+      {
+        label: t('settings.clearPin'),
+        primary: true,
+        tone: 'danger',
+        closeOnClick: false,
+        onClick: async () => {
+          // Clearing needs the current PIN (F-23): anyone holding the
+          // unlocked phone must not silently remove its lock.
+          if (!(await verifyQuickUnlock(store.db, current))) {
+            sheet.showError(t('settings.currentPinWrong'));
+            return;
+          }
+          try {
+            await store.setMeta('quickUnlock', { enabled: false, salt: '', hash: '', iterations: 0 });
+            await clearQuickUnlockAttempts(store.db);
+          } catch {
+            toast(t('common.saveFailed'), { tone: 'error', duration: 6000 });
+            sheet.showError(t('common.saveFailed'));
+            return;
+          }
+          toast(t('settings.pinCleared'), { tone: 'success' });
+          sheet.close();
+          if (!hasUnsaved()) ctx.rerender();
+        },
+      },
+    ],
+  });
+}
+
+async function openPinSheet(ctx, store) {
+  const existing = await readQuickUnlock(store.db);
+  const body = el('div', { class: 'stack' });
+  let current = '';
   let pin = '';
   let confirm = '';
   body.appendChild(el('p', { class: 'muted' }, t('settings.pinRules')));
+  if (existing.enabled) {
+    body.appendChild(field({
+      label: t('settings.currentPin'),
+      control: textInput({ type: 'password', onInput: (value) => { current = value; } }),
+    }));
+  }
   body.appendChild(field({
     label: t('settings.pin'),
     control: textInput({ type: 'password', onInput: (value) => { pin = value; } }),
@@ -903,7 +962,7 @@ function openPinSheet(ctx, store) {
     control: textInput({ type: 'password', onInput: (value) => { confirm = value; } }),
   }));
   const sheet = openSheet({
-    title: t('settings.setPin'),
+    title: t(existing.enabled ? 'settings.changePin' : 'settings.setPin'),
     content: body,
     actions: [
       { label: t('common.cancel'), onClick: () => {} },
@@ -912,6 +971,10 @@ function openPinSheet(ctx, store) {
         primary: true,
         closeOnClick: false,
         onClick: async () => {
+          if (existing.enabled && !(await verifyQuickUnlock(store.db, current))) {
+            sheet.showError(t('settings.currentPinWrong'));
+            return;
+          }
           if (pin.length < 4) {
             sheet.showError(t('settings.pinTooShort'));
             return;
@@ -926,6 +989,7 @@ function openPinSheet(ctx, store) {
           try {
             const hash = await derivePinHash(pin, salt, iterations);
             await store.setMeta('quickUnlock', { enabled: true, salt, hash, iterations });
+            await clearQuickUnlockAttempts(store.db);
           } catch {
             // Visible toast and the sheet stays open with the typed PIN.
             toast(t('common.saveFailed'), { tone: 'error', duration: 6000 });

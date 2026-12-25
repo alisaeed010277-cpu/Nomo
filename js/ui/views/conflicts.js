@@ -15,10 +15,13 @@ import { t, hasKey } from '../../i18n/ar.js';
 import * as api from '../../sync/api.js';
 import { getSession } from '../../auth/session.js';
 import { toast } from '../toast.js';
-import { dateTime } from '../format.js';
+import { dateTime, money } from '../format.js';
 import { listRejected } from '../../sync/outbox.js';
 import { pullOutcomeToast } from '../../sync/engine.js';
 import { rejectedReasonText } from '../../sync/status.js';
+import {
+  confirmNegativeTreasury, conflictRestoreTreasuryOutflows,
+} from '../treasury-warning.js';
 
 export { rejectedReasonText };
 import { navigate } from '../../router.js';
@@ -115,7 +118,7 @@ function describeVersion(body, at, device) {
   const parts = [];
   if (body.name) parts.push(body.name);
   if (body.number) parts.push(body.number);
-  if (body.amount !== undefined && body.amount !== null) parts.push(String(body.amount));
+  if (body.amount !== undefined && body.amount !== null) parts.push(money(body.amount));
   if (body.date) parts.push(String(body.date));
   const head = parts.length ? parts.join(' · ') : `${t('conflicts.revLabel')} ${body.rev || 0}`;
   return `${head} — ${at ? dateTime(at) : ''} ${device ? `(${String(device).slice(0, 6)})` : ''}`;
@@ -162,12 +165,20 @@ async function dismissConflict({ ctx, conflict }) {
  * (counting what the current version of the same invoice already holds), the restore
  * is refused with the item, the available and the requested quantity, nothing is
  * written, and the conflict is NOT dismissed — it stays listed so the owner can buy
- * first and restore it later.
+ * first and restore it later. The refusal checks run first, so that refusal is
+ * never preceded by a confirmation for a write that will not happen; then a
+ * restore that drains a treasury below zero (a shrunk receipt or «مدفوع الآن»,
+ * a raised expense, a shrunk transfer, a lowered opening balance) warns with
+ * the projected balance exactly like the same edit in its own screen, and
+ * declining writes nothing and keeps the conflict listed.
  */
 async function restoreVersion({ ctx, store, conflict, which }) {
   const body = which === 'losing' ? conflict.losingBody : conflict.winningBody;
   if (!body) return;
   try {
+    await store.checkConflictRestore(conflict.store, conflict.recordId, body);
+    if (!(await confirmNegativeTreasury(store, await conflictRestoreTreasuryOutflows(
+      store, conflict.store, conflict.recordId, body)))) return;
     await store.restoreConflictVersion(conflict.store, conflict.recordId, body);
   } catch (error) {
     const errors = (error && error.details && error.details.errors) || [];

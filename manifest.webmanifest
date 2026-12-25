@@ -8,7 +8,7 @@
   "lang": "ar",
   "dir": "rtl",
   "display": "standalone",
-  "orientation": "portrait-primary",
+  "orientation": "any",
   "background_color": "#f2f8f4",
   "theme_color": "#082820",
   "categories": ["business", "productivity", "finance"],

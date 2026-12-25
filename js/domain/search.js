@@ -50,9 +50,11 @@ export function searchAll(query, data, options = {}) {
   const allowed = options.allowedDivisions || null;
   const visible = (division) => !allowed || allowed.includes(division);
 
+  const normalizedPartyName = new Map();
   for (const party of data.parties || []) {
-    if (!visible(party.division)) continue;
     const hay = normalizeArabic(party.name);
+    normalizedPartyName.set(party.id, hay);
+    if (!visible(party.division)) continue;
     let score = matchScore(hay, needle);
     const phone = normalizeNumber(party.phone);
     if (!score && numberNeedle && phone.includes(numberNeedle)) score = 35;
@@ -86,13 +88,16 @@ export function searchAll(query, data, options = {}) {
     }
   }
 
+  // One index for the document loop: a linear parties.find() per document
+  // made every keystroke O(documents x parties) (F-15).
+  const partyById = new Map((data.parties || []).map((party) => [party.id, party]));
   for (const document of data.documents || []) {
     if (!visible(document.division)) continue;
     const hay = normalizeNumber(document.number);
     let score = numberNeedle && hay.includes(numberNeedle) ? 90 : 0;
     if (!score && needle) {
-      const party = (data.parties || []).find((row) => row.id === document.partyId);
-      if (party && normalizeArabic(party.name).includes(needle)) score = 25;
+      const party = partyById.get(document.partyId);
+      if (party && (normalizedPartyName.get(party.id) || '').includes(needle)) score = 25;
     }
     if (score > 0) {
       results.push({
@@ -109,4 +114,37 @@ export function searchAll(query, data, options = {}) {
 
   results.sort((a, b) => b.score - a.score || a.title.localeCompare(b.title, 'ar'));
   return results.slice(0, limit);
+}
+
+/**
+ * Voucher list filter (F-20): free text over party name (Arabic-aware),
+ * note and cheque number, plus an inclusive date range. Order is the
+ * caller's; this only narrows.
+ */
+export function filterPayments(payments, parties, { search = '', from = '', to = '' } = {}) {
+  const needle = normalizeArabic(search);
+  const rawNeedle = String(search || '').trim().toLowerCase();
+  const partyById = new Map((parties || []).map((party) => [party.id, party]));
+  return (payments || []).filter((payment) => {
+    if (from && String(payment.date || '') < from) return false;
+    if (to && String(payment.date || '') > to) return false;
+    if (!needle && !rawNeedle) return true;
+    const party = partyById.get(payment.partyId);
+    if (needle && party && normalizeArabic(party.name).includes(needle)) return true;
+    if (needle && normalizeArabic(payment.note || '').includes(needle)) return true;
+    const chequeNumber = payment.cheque ? String(payment.cheque.number || '').toLowerCase() : '';
+    return Boolean(rawNeedle && chequeNumber.includes(rawNeedle));
+  });
+}
+
+/** Expense list filter (F-20): free text over category/note + date range. */
+export function filterExpenses(expenses, { search = '', from = '', to = '' } = {}) {
+  const needle = normalizeArabic(search);
+  return (expenses || []).filter((expense) => {
+    if (from && String(expense.date || '') < from) return false;
+    if (to && String(expense.date || '') > to) return false;
+    if (!needle) return true;
+    return normalizeArabic(expense.category || '').includes(needle)
+      || normalizeArabic(expense.note || '').includes(needle);
+  });
 }

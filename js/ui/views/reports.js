@@ -13,10 +13,10 @@ import { openDocumentPreview } from '../../docs/preview.js';
 import { ensureDocumentFonts } from '../../docs/canvas.js';
 import { reportFileName, itemHistoryFileName } from '../../docs/files.js';
 import { summaryExcelRow, summaryCsvRow } from '../../docs/exports.js';
-import { buildWorkbook, excelDate } from '../../docs/xlsx.js';
+import { buildWorkbook, excelDate, excelDateTime } from '../../docs/xlsx.js';
 import { money, qty, date as fmtDate, dateTime, digits, today, startOfMonth, endOfMonth, monthLabel } from '../format.js';
-import { el, frag, clear, pageHeader, card, button, field, textInput, emptyState, accordion, dataTable, periodRange, segmented, dateInput, selectInput } from '../components.js';
-import { itemDisplayName, divisionSuffix } from '../../config/divisions.js';
+import { el, frag, clear, pageHeader, card, button, field, textInput, emptyState, accordion, dataTable, periodRange, segmented, dateInput, searchSelect } from '../components.js';
+import { itemDisplayName } from '../../config/divisions.js';
 import { toast } from '../toast.js';
 import { navigate } from '../../router.js';
 import { csvCell, csvText, exportText } from '../../docs/csv.js';
@@ -106,7 +106,7 @@ export async function render(ctx) {
       case 'itemHistory': {
         const pool = dataset.items.filter((item) => division === 'consolidated' || item.division === division).slice().sort((a, b) => itemDisplayName(a).localeCompare(itemDisplayName(b)));
         const item = pool.find((entry) => entry.id === state.itemHistoryItemId) || pool[0] || null;
-        return itemHistoryReport({ item, documents: dataset.documents, parties: dataset.parties });
+        return itemHistoryReport({ item, documents: dataset.documents, parties: dataset.parties, docCosts: derived.stock.docCosts });
       }
       case 'customerProfitability':
         return partyProfitabilityReport({ parties: dataset.parties, documents: dataset.documents, docCosts: derived.stock.docCosts, items: dataset.items, range: r, division, role: 'customer' });
@@ -193,16 +193,21 @@ export async function render(ctx) {
         const current = pool.find((entry) => entry.id === state.itemHistoryItemId) || pool[0];
         wrapper.appendChild(field({
           label: t('reports.itemHistoryPick'),
-          control: selectInput({
-            options: pool.map((item) => ({
+          // Searchable picker, same pool and same default sort as the old
+          // <select>: with hundreds of items a native dropdown is unusable
+          // on the phone (F-21).
+          control: searchSelect({
+            items: pool.map((item) => ({
               value: item.id,
-              label: division === 'consolidated'
-                ? `${itemDisplayName(item)}${divisionSuffix(item.division)}`
-                : itemDisplayName(item),
+              label: itemDisplayName(item),
+              sub: division === 'consolidated' ? t(`divisions.${item.division}`) : '',
             })),
             value: current.id,
-            onChange: (value) => { state.itemHistoryItemId = value; renderBody(); },
-          }),
+            placeholder: t('documents.chooseItem'),
+            title: t('reports.itemHistoryPick'),
+            searchPlaceholder: t('items.searchPlaceholder'),
+            onSelect: (value) => { state.itemHistoryItemId = value; renderBody(); },
+          }).node,
         }));
       }
     }
@@ -399,7 +404,7 @@ export async function render(ctx) {
             width: column.type === 'money' || column.type === 'number' || column.type === 'qty' ? 15 : 24,
             type: column.type === 'money' || column.type === 'number' || column.type === 'qty' || column.type === 'percent'
               ? 'number'
-              : (column.type === 'date' || column.type === 'datetime' ? 'date' : 'text'),
+              : (column.type === 'date' ? 'date' : column.type === 'datetime' ? 'datetime' : 'text'),
           })),
           rows: report.rows.map((row) => report.columns.map((column) => {
             const value = row[column.key];
@@ -419,9 +424,14 @@ export async function render(ctx) {
               return { value: Number(value || 0) / 1000, type: 'number' };
             }
             if (column.type === 'percent') return { value: Number(value || 0) / 100, type: 'number' };
-            // a real Excel date, not text that merely looks like one
-            if (column.type === 'date' || column.type === 'datetime') {
+            // a real Excel date, not text that merely looks like one; a
+            // datetime (audit log) keeps its LOCAL time beside the date,
+            // exactly as the screen shows it — never the UTC day before.
+            if (column.type === 'date') {
               return { value: value ? excelDate(value) : '', type: 'date' };
+            }
+            if (column.type === 'datetime') {
+              return { value: value ? excelDateTime(value) : '', type: 'datetime' };
             }
             if (column.type === 'bool') {
               return { value: value === null || value === undefined ? '' : t(value ? 'common.yes' : 'common.no'), type: 'text' };

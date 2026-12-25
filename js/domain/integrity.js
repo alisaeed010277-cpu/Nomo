@@ -49,6 +49,10 @@ export function checkIntegrity(dataset, options = {}) {
   const items = dataset.items || [];
   const accounts = dataset.accounts || [];
   const payments = dataset.payments || [];
+  const expenses = dataset.expenses || [];
+  const transfers = dataset.transfers || [];
+  const openingBalances = dataset.openingBalances || [];
+  const recurringExpenseTemplates = dataset.recurringExpenseTemplates || [];
   const findings = [];
   const partyById = new Map(parties.map((row) => [row.id, row]));
   const itemById = new Map(items.map((row) => [row.id, row]));
@@ -59,10 +63,71 @@ export function checkIntegrity(dataset, options = {}) {
   for (const document of documents) {
     if (!partyById.has(document.partyId)) orphan.push(`${document.number} ← طرف مفقود`);
     for (const line of document.lines || []) if (!itemById.has(line.itemId)) orphan.push(`${document.number} ← صنف مفقود`);
+    if (document.paidAccountId && !accountById.has(document.paidAccountId)) {
+      orphan.push(`${document.number} ← خزينة دفع فوري مفقودة`);
+    }
+    // paidNow is money on every type — on a compensation/purchase
+    // credit it moves nothing in the figures, which is exactly why a
+    // missing treasury there must be named instead of vanishing.
+    if (Math.trunc(document.paidNow || 0) > 0 && !document.paidAccountId) {
+      orphan.push(`${document.number} ← مدفوع الآن بلا خزينة`);
+    }
+    if (document.sourceDocumentId && !documentById.has(document.sourceDocumentId)) {
+      orphan.push(`${document.number} ← فاتورة مصدر مفقودة`);
+    }
   }
+  // An EMPTY reference where money exists is the same orphan as a
+  // dangling one: the money moves no treasury/party figure and used
+  // to pass silently because only a present-but-unknown id was
+  // checked. Legitimate empties stay quiet — a pending cheque has no
+  // account until clearing, and a zero row moves no money.
   for (const payment of payments) {
-    if (!partyById.has(payment.partyId)) orphan.push(`${payment.number || payment.id.slice(0, 8)} ← طرف مفقود`);
-    if (payment.accountId && !accountById.has(payment.accountId)) orphan.push(`${payment.number || payment.id.slice(0, 8)} ← خزينة مفقودة`);
+    const label = payment.number || (payment.id ? String(payment.id).slice(0, 8) : '');
+    if (!partyById.has(payment.partyId)) orphan.push(`${label} ← طرف مفقود`);
+    if (payment.accountId && !accountById.has(payment.accountId)) orphan.push(`${label} ← خزينة مفقودة`);
+    if (!payment.accountId && payment.method !== 'cheque' && Math.trunc(payment.amount || 0) !== 0) {
+      orphan.push(`${label} ← سند بلا خزينة`);
+    }
+    const clearedAccountId = payment.cheque && payment.cheque.clearedAccountId;
+    if (clearedAccountId && !accountById.has(clearedAccountId)) {
+      orphan.push(`${label} ← خزينة تحصيل شيك مفقودة`);
+    }
+  }
+  for (const expense of expenses) {
+    const label = `مصروف ${expense.id ? String(expense.id).slice(0, 8) : ''}`;
+    if (expense.accountId && !accountById.has(expense.accountId)) {
+      orphan.push(`${label} ← خزينة مفقودة`);
+    }
+    if (!expense.accountId && Math.trunc(expense.amount || 0) !== 0) {
+      orphan.push(`${label} ← مصروف بلا خزينة`);
+    }
+  }
+  for (const transfer of transfers) {
+    const label = `تحويل ${transfer.id ? String(transfer.id).slice(0, 8) : ''}`;
+    const movesMoney = Math.trunc(transfer.amount || 0) !== 0;
+    if (transfer.fromAccountId && !accountById.has(transfer.fromAccountId)) {
+      orphan.push(`${label} ← خزينة مصدر مفقودة`);
+    }
+    if (!transfer.fromAccountId && movesMoney) orphan.push(`${label} ← بلا خزينة مصدر`);
+    if (transfer.toAccountId && !accountById.has(transfer.toAccountId)) {
+      orphan.push(`${label} ← خزينة وجهة مفقودة`);
+    }
+    if (!transfer.toAccountId && movesMoney) orphan.push(`${label} ← بلا خزينة وجهة`);
+  }
+  for (const opening of openingBalances) {
+    const label = `رصيد افتتاحي ${opening.id ? String(opening.id).slice(0, 8) : ''}`;
+    if (opening.partyId && !partyById.has(opening.partyId)) {
+      orphan.push(`${label} ← طرف مفقود`);
+    }
+    if (!opening.partyId && Math.trunc(opening.amount || 0) !== 0) {
+      orphan.push(`${label} ← بلا طرف`);
+    }
+  }
+  for (const template of recurringExpenseTemplates) {
+    if (Math.trunc(template.amount || 0) === 0) continue;
+    const label = `مصروف متكرر ${template.id ? String(template.id).slice(0, 8) : ''}`;
+    if (!template.accountId) orphan.push(`${label} ← بلا خزينة`);
+    else if (!accountById.has(template.accountId)) orphan.push(`${label} ← خزينة مفقودة`);
   }
   push(findings, 'orphanReference', orphan);
 

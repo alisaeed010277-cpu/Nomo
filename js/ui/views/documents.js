@@ -20,7 +20,10 @@ import { buildInvoicePlan, documentTitle } from '../../docs/documents.js';
 import { openDocumentPreview } from '../../docs/preview.js';
 import { documentFileName } from '../../docs/files.js';
 import { toast } from '../toast.js';
-import { confirmNegativeTreasury } from '../treasury-warning.js';
+import {
+  confirmNegativeTreasury, treasuryChangeOutflows, documentTreasuryEffects,
+} from '../treasury-warning.js';
+import { validateDocument, StoreError } from '../../store.js';
 
 const TYPE_LABEL = {
   sale: 'documents.types.sale',
@@ -376,23 +379,49 @@ async function openEditorInner(ctx, { type, existing, division, reuseHistoryEntr
   // A purchase return goes back at what was actually paid last for the item
   // (same supplier first), not the item's nominal default cost and never its
   // sale price.
-  const lastPurchasePrice = (item) => {
-    if (docType !== 'purchaseReturn' || !item) return null;
+  // F-17: one index built when the editor opens, instead of filtering and
+  // sorting every purchase for every item of every line on every render.
+  // Semantics are the old scan's exactly: purchases newest first, the
+  // current supplier's first, first priced line of the item wins, alt-unit
+  // prices converted back to the base unit. byParty keeps the first price
+  // per supplier so changing the supplier is a Map lookup, not a rebuild.
+  const lastPurchaseIndex = (() => {
+    const index = new Map();
+    if (docType !== 'purchaseReturn') return index;
+    const itemById = new Map(dataset.items.map((row) => [row.id, row]));
     const purchases = dataset.documents
       .filter((document) => document.type === 'purchase' && document.division === draft.division)
       .sort((a, b) => (a.date !== b.date ? (a.date < b.date ? 1 : -1)
         : String(a.createdAt || '') < String(b.createdAt || '') ? 1 : -1));
-    const ordered = [...purchases.filter((d) => d.partyId === draft.partyId),
-      ...purchases.filter((d) => d.partyId !== draft.partyId)];
-    for (const document of ordered) {
-      const line = (document.lines || []).find((row) => row.itemId === item.id && row.unitPrice > 0);
-      if (!line) continue;
-      if (!line.unit || line.unit === item.baseUnit) return line.unitPrice;
-      const alt = unitsForItem(item).find((unit) => unit.name === line.unit);
-      if (alt && alt.factor > 0) return Math.round(line.unitPrice / alt.factor);
-      return line.unitPrice;
+    for (const document of purchases) {
+      const seenInDocument = new Set();
+      for (const line of document.lines || []) {
+        if (!line || seenInDocument.has(line.itemId) || !(line.unitPrice > 0)) continue;
+        seenInDocument.add(line.itemId);
+        const item = itemById.get(line.itemId);
+        if (!item) continue;
+        let price = line.unitPrice;
+        if (line.unit && line.unit !== item.baseUnit) {
+          const alt = unitsForItem(item).find((unit) => unit.name === line.unit);
+          if (alt && alt.factor > 0) price = Math.round(line.unitPrice / alt.factor);
+        }
+        let entry = index.get(line.itemId);
+        if (!entry) {
+          entry = { any: price, byParty: new Map() };
+          index.set(line.itemId, entry);
+        }
+        if (!entry.byParty.has(document.partyId)) entry.byParty.set(document.partyId, price);
+      }
     }
-    return null;
+    return index;
+  })();
+  const lastPurchasePrice = (item) => {
+    if (docType !== 'purchaseReturn' || !item) return null;
+    const entry = lastPurchaseIndex.get(item.id);
+    if (!entry) return null;
+    // has(), not ||: a converted price can legitimately round to 0, and the
+    // old scan returned that 0 instead of falling through to another supplier.
+    return entry.byParty.has(draft.partyId) ? entry.byParty.get(draft.partyId) : entry.any;
   };
   const totalsNode = el('div', { class: 'totals-bar' });
   const linesNode = el('div', { class: 'stack' });
@@ -762,8 +791,10 @@ async function openEditorInner(ctx, { type, existing, division, reuseHistoryEntr
   // cancelled or discarded — releases exactly this key via onClose below.
   const unsavedKey = 'documents-editor';
   const saveOnce = async (andNew) => {
-    // A new attempt replaces the previous error instead of stacking under it.
-    body.querySelectorAll('.inline-error, .error-list').forEach((node) => node.remove());
+    // A new attempt replaces the previous SUBMIT error only: clearing every
+    // .inline-error also erased the line warnings (expired stock, missing
+    // unit datum) the user still needs while fixing the save (F-24).
+    body.querySelectorAll('.inline-error--submit, .error-list--submit').forEach((node) => node.remove());
     try {
       const payload = {
         ...draft,
@@ -777,15 +808,47 @@ async function openEditorInner(ctx, { type, existing, division, reuseHistoryEntr
           return clean;
         }),
       };
+      // Validation BEFORE every confirmation below: an invoice that cannot
+      // be saved (missing party, zero quantity, duplicate item, oversold,
+      // «مدفوع الآن» with no account, a stale edit, a licence-locked
+      // device) must show that refusal, never a negative-stock or
+      // negative-treasury warning for a write that will not happen. This
+      // is the store's own validateDocument over the same fresh lists and
+      // merged shape createDocument/updateDocument will judge, so the
+      // verdict cannot drift from the save's; the store re-validates at
+      // commit regardless. Warnings (zero price, paid beyond total) are
+      // not shown here — the save still reports them once, as before.
+      await store.assertWritable();
+      let currentExisting = null;
+      if (isEdit) {
+        currentExisting = await store.get('documents', existing.id);
+        if (!currentExisting || Number(currentExisting.rev || 0) !== Number(existing.rev || 0)) {
+          throw new StoreError('validation.recordChangedElsewhere',
+            { store: 'documents', id: existing.id });
+        }
+      }
+      const [freshItems, freshParties, freshDocuments] = await Promise.all([
+        store.list('items'), store.list('parties'), store.list('documents'),
+      ]);
+      const validation = validateDocument(
+        isEdit ? { ...currentExisting, ...payload } : payload,
+        {
+          items: freshItems,
+          parties: freshParties,
+          documents: freshDocuments,
+          original: currentExisting,
+          options: isEdit ? { allowMissingLot: true } : {},
+        });
+      if (!validation.ok) throw new StoreError('validation.documentInvalid', validation);
       // Editing/creating a purchase, return or purchase return can push stock
       // below zero (goods already sold): warn and confirm, never hard-block a
       // legitimate correction. Overselling itself stays hard-blocked in the store.
       let allowNegativeStockTimeline = false;
       if (!['sale', 'compensation', 'purchaseReturn'].includes(docType)) {
         const negative = negativeStockAfter({
-          documents: dataset.documents, items: dataset.items,
+          documents: freshDocuments, items: freshItems,
           candidate: { ...payload, id: existing ? existing.id : 'candidate' },
-          original: existing || null,
+          original: currentExisting,
         });
         if (negative.length) {
           const confirmed = await confirmSheet({
@@ -800,9 +863,9 @@ async function openEditorInner(ctx, { type, existing, division, reuseHistoryEntr
       }
       if (docType === 'saleReturn') {
         const excess = saleReturnExcess({
-          documents: dataset.documents, items: dataset.items,
+          documents: freshDocuments, items: freshItems,
           candidate: { ...payload, id: existing ? existing.id : 'candidate' },
-          original: existing || null,
+          original: currentExisting,
         });
         if (excess.length) {
           const confirmed = await confirmSheet({
@@ -814,14 +877,14 @@ async function openEditorInner(ctx, { type, existing, division, reuseHistoryEntr
           if (!confirmed) return;
         }
       }
-      // Paying now on a purchase, or refunding on a sale return, takes money out of
-      // the treasury: warn (never block) if that drives the account negative.
-      const outflow = (docType === 'purchase' || docType === 'saleReturn') ? Math.trunc(draft.paidNow || 0) : 0;
-      const previousOutflow = isEdit && existing.paidAccountId === draft.paidAccountId
-        && (existing.type === 'purchase' || existing.type === 'saleReturn')
-        ? Math.trunc(existing.paidNow || 0)
-        : 0;
-      if (!(await confirmNegativeTreasury(store, [{ accountId: draft.paidAccountId, amount: outflow, previousAmount: previousOutflow }]))) return;
+      // «مدفوع الآن» is treasury money on every document type: compare the
+      // old record's effect with the payload actually being saved. Paying
+      // more on a purchase / sale return drains the increase (moving it
+      // drains the new account in full), but shrinking, clearing or moving
+      // an incoming sale / purchase-return paidNow drains the account it
+      // landed in just the same. Warn (never block) before the password.
+      if (!(await confirmNegativeTreasury(store, treasuryChangeOutflows(
+        documentTreasuryEffects(isEdit ? existing : null), documentTreasuryEffects(payload))))) return;
       // Editing an existing document needs the fixed password (3.3.11);
       // creating a new one never asks.
       if (isEdit && !(await requirePasswordSheet())) return;
@@ -865,6 +928,7 @@ async function openEditorInner(ctx, { type, existing, division, reuseHistoryEntr
       const messages = documentErrorMessages(error);
       const message = messages[0];
       const errorNode = inlineError(message);
+      errorNode.classList.add('inline-error--submit');
       body.insertBefore(errorNode, body.firstChild);
       sheet.showError(message);
       // A failed save must never look silent (3.3.18): toast it and bring
@@ -872,7 +936,7 @@ async function openEditorInner(ctx, { type, existing, division, reuseHistoryEntr
       toast(message, { tone: 'danger', duration: 6000 });
       if (errorNode.scrollIntoView) errorNode.scrollIntoView({ block: 'start' });
       if (messages.length > 1) {
-        const list = el('ul', { class: 'error-list' });
+        const list = el('ul', { class: 'error-list error-list--submit' });
         for (const text of messages.slice(1)) {
           list.appendChild(el('li', {}, text));
         }
@@ -979,7 +1043,11 @@ export function validationEntryText(entry) {
 export function documentErrorMessages(error) {
   const errors = (error && error.details && error.details.errors) || [];
   if (errors.length) return errors.map((entry) => validationEntryText(entry));
-  if (error && error.code && t(error.code) !== error.code) return [t(error.code)];
+  // Params carry the specifics the message names — e.g. the linked
+  // document numbers blocking an invoice delete.
+  if (error && error.code && t(error.code) !== error.code) {
+    return [t(error.code, (error.details && error.details.params) || undefined)];
+  }
   return [String(error && error.message ? error.message : error)];
 }
 
@@ -1037,6 +1105,12 @@ export async function renderDetail(ctx) {
           const warning = negative.length
             ? ` ${t('documents.negativeStockWarning', { item: negative[0].itemName, after: negative[0].afterText })}`
             : '';
+          // Deleting a document whose «مدفوع الآن» came IN (sale / purchase
+          // return) pulls that money back out of its account: warn before
+          // it goes negative, before the password sheet below. Deleting an
+          // outgoing one only returns money and never warns.
+          if (!(await confirmNegativeTreasury(store, treasuryChangeOutflows(
+            documentTreasuryEffects(document), [])))) return;
           const confirmed = await confirmSheet({
             title: t('documents.deleteTitle', { noun: noun(document.type) }),
             message: t('documents.deleteMessage', { noun: noun(document.type), number: document.number }) + warning,
@@ -1045,7 +1119,14 @@ export async function renderDetail(ctx) {
             tone: 'danger',
           });
           if (!confirmed) return;
-          await store.deleteDocument(document.id, EDIT_DELETE_PASSWORD, { allowNegativeStockTimeline: negative.length > 0, expectedRev: document.rev });
+          try {
+            await store.deleteDocument(document.id, EDIT_DELETE_PASSWORD, { allowNegativeStockTimeline: negative.length > 0, expectedRev: document.rev });
+          } catch (error) {
+            // A linked invoice's refusal names the linked numbers; it
+            // must reach the screen, not die as an unhandled rejection.
+            toast(documentErrorMessages(error)[0], { tone: 'error', duration: 6000 });
+            return;
+          }
           toast(t('documents.deleted', { noun: noun(document.type) }), { tone: 'success' });
           // back to the list the document came from, not always to sales
           navigate(document.type === 'purchase' ? 'purchases'

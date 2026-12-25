@@ -7,7 +7,7 @@
 // moves treasury money only when cleared, on the clearing date. Every function that
 // reads payments accepts `options.chequeBalanceAt` ('receipt' | 'clearing').
 
-import { applyBasisPoints, distributeProportionally, lineTotal, divRoundHalfUp } from './money.js';
+import { applyBasisPoints, distributeProportionally, lineTotal, mulDivRoundHalfUp } from './money.js';
 import { chequeCountsForParty, chequeStatus, isChequePayment, isImmediateMethod, paymentAccountEffect, normaliseChequeMode } from './cheques.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -240,14 +240,14 @@ export function purchaseCreditCogsShare(line, applied) {
   if (!line || amount === 0) return 0;
   if (line.noStock) return amount;
   if (Number.isInteger(line.creditNetPurchasedQty3) && line.creditNetPurchasedQty3 > 0) {
-    const inventoryShare = divRoundHalfUp(amount * Math.max(0, line.creditOnHandQty3 || 0),
+    const inventoryShare = mulDivRoundHalfUp(amount, Math.max(0, line.creditOnHandQty3 || 0),
       line.creditNetPurchasedQty3);
     const inventoryReduction = Math.min(Math.max(0, line.creditStockValueBefore || 0), inventoryShare);
     return amount - inventoryReduction;
   }
   const recordedApplied = Math.trunc(line.creditApplied || 0);
   if (recordedApplied > 0 && Number.isInteger(line.cogsReduction)) {
-    return divRoundHalfUp(line.cogsReduction * amount, recordedApplied);
+    return mulDivRoundHalfUp(line.cogsReduction, amount, recordedApplied);
   }
   return amount;
 }
@@ -381,6 +381,19 @@ export function paymentSettles(payment) {
   if (payment.role === 'customer') return payment.direction === 'in';
   if (payment.role === 'supplier') return payment.direction === 'out';
   return true;
+}
+
+/**
+ * The four voucher kinds the book supports (F-20): a customer collection,
+ * a supplier payment, and the two refunds — cash handed back to a customer
+ * (customer/out) and cash recovered from a supplier (supplier/in). The
+ * engine always supported all four; the voucher sheet only offered two.
+ */
+export function paymentKind(payment) {
+  if (!payment) return null;
+  if (payment.role === 'customer') return payment.direction === 'out' ? 'customerOut' : 'customerIn';
+  if (payment.role === 'supplier') return payment.direction === 'in' ? 'supplierIn' : 'supplierOut';
+  return payment.direction === 'out' ? 'supplierOut' : 'customerIn';
 }
 
 /**
@@ -1750,5 +1763,5 @@ export function sumAccountBalances(accountBalances, accounts, division) {
 /** Rounds a share of a document to piasters, used by item-profitability reporting. */
 export function shareOf(amount, part, whole) {
   if (!whole) return 0;
-  return divRoundHalfUp(Math.trunc(amount) * Math.trunc(part), Math.trunc(whole));
+  return mulDivRoundHalfUp(amount, part, whole);
 }

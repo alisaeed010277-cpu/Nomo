@@ -7,31 +7,53 @@ export const PI_PER_EGP = 100;
 const ARABIC_INDIC = '٠١٢٣٤٥٦٧٨٩';
 const EXTENDED_INDIC = '۰۱۲۳۴۵۶۷۸۹';
 
-/** Integer division rounded half up, for positive or negative integers. */
+function toBigInt(value) {
+  if (typeof value === 'bigint') return value;
+  if (!Number.isFinite(value)) throw new TypeError('divRoundHalfUp needs finite numbers');
+  return BigInt(Math.trunc(value));
+}
+
+/**
+ * Integer division rounded half up (away from zero), computed in BigInt:
+ * a huge shelf (100,000,000 EGP = 1e10 piasters, times 1e6 for milli-cost)
+ * overflowed Number.MAX_SAFE_INTEGER in `2 * n` and silently lost piasters.
+ * Accepts Number or BigInt; the result must still fit a safe Number.
+ */
 export function divRoundHalfUp(numerator, denominator) {
-  if (!Number.isFinite(numerator) || !Number.isFinite(denominator)) {
-    throw new TypeError('divRoundHalfUp needs finite numbers');
+  const n = toBigInt(numerator);
+  const d = toBigInt(denominator);
+  if (d === 0n) throw new RangeError('divRoundHalfUp: division by zero');
+  const sign = (n < 0n) !== (d < 0n) ? -1n : 1n;
+  const absN = n < 0n ? -n : n;
+  const absD = d < 0n ? -d : d;
+  const result = sign * ((2n * absN + absD) / (2n * absD));
+  if (result > BigInt(Number.MAX_SAFE_INTEGER) || result < BigInt(Number.MIN_SAFE_INTEGER)) {
+    throw new RangeError('divRoundHalfUp: result exceeds safe integer range');
   }
-  if (denominator === 0) throw new RangeError('divRoundHalfUp: division by zero');
-  const sign = numerator < 0 !== denominator < 0 ? -1 : 1;
-  const n = Math.abs(Math.trunc(numerator));
-  const d = Math.abs(Math.trunc(denominator));
-  return sign * Math.floor((2 * n + d) / (2 * d));
+  return Number(result);
+}
+
+/**
+ * round(a * b / denominator) with the product formed in BigInt, so callers
+ * never lose digits multiplying two safe integers into an unsafe one first.
+ */
+export function mulDivRoundHalfUp(a, b, denominator) {
+  return divRoundHalfUp(toBigInt(a) * toBigInt(b), denominator);
 }
 
 /** Line total in piasters: qty3 (thousandths of the line unit) * unit price in piasters. */
 export function lineTotal(qty3, unitPrice) {
-  return divRoundHalfUp(Math.trunc(qty3) * Math.trunc(unitPrice), 1000);
+  return mulDivRoundHalfUp(qty3, unitPrice, 1000);
 }
 
 /** Cost in piasters for qty3 base units at a cost of costMilli (milli-piasters per base unit). */
 export function costFor(qty3, costMilli) {
-  return divRoundHalfUp(Math.trunc(qty3) * Math.trunc(costMilli), 1000000);
+  return mulDivRoundHalfUp(qty3, costMilli, 1000000);
 }
 
 /** Percent in basis points (500 = 5%) applied to an amount in piasters. */
 export function applyBasisPoints(amount, basisPoints) {
-  return divRoundHalfUp(Math.trunc(amount) * Math.trunc(basisPoints), 10000);
+  return mulDivRoundHalfUp(amount, basisPoints, 10000);
 }
 
 export function toArabicDigits(text) {
@@ -61,7 +83,9 @@ export function parseScaled(input, scale) {
   const negative = Boolean(match[1]);
   const whole = match[2] || '0';
   let fraction = match[3] || '';
-  if (whole.length > 15) return null;
+  // The scaled result must stay a safe integer: at most 15 - scale
+  // significant whole digits (leading zeros do not count).
+  if (whole.replace(/^0+/, '').length > 15 - scale) return null;
   const pad = fraction.length > scale ? fraction.slice(scale) : '';
   let digits = whole + fraction.slice(0, scale).padEnd(scale, '0');
   let value = Number(digits);
@@ -135,12 +159,30 @@ export function distributeProportionally(total, weights) {
   }
   const remainders = [];
   let assigned = 0;
+  const integerWeights = positive.every((value) => Number.isInteger(value)) && Number.isInteger(sum);
   keys.forEach((key, index) => {
-    const exact = amount * positive[index];
-    const base = Math.floor(exact / sum);
+    // Exact in BigInt for integer weights (piasters): amount * weight can
+    // pass MAX_SAFE_INTEGER on a huge invoice long before the shares do.
+    let base; let rest;
+    if (integerWeights) {
+      const exact = BigInt(amount) * BigInt(positive[index]);
+      const bigSum = BigInt(sum);
+      let quotient = exact / bigSum;
+      let remainder = exact % bigSum;
+      if (remainder !== 0n && ((remainder < 0n) !== (bigSum < 0n))) {
+        quotient -= 1n;
+        remainder += bigSum;
+      }
+      base = Number(quotient);
+      rest = Number(remainder);
+    } else {
+      const exact = amount * positive[index];
+      base = Math.floor(exact / sum);
+      rest = exact - base * sum;
+    }
     out[key] = base;
     assigned += base;
-    remainders.push({ key, rest: exact - base * sum, index });
+    remainders.push({ key, rest, index });
   });
   let left = amount - assigned;
   remainders.sort((a, b) => (b.rest - a.rest) || (a.index - b.index));

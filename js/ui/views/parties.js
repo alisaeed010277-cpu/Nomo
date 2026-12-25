@@ -1,6 +1,6 @@
 // Customers and suppliers: one set of components parameterised by role.
 
-import { computeAging, computeDocumentTotals, planAllocationRepair, statementLineDetails, purchaseCreditApplied, partyHasMovements, partyDivisionListRows } from '../../domain/ledger.js';
+import { computeAging, computeDocumentTotals, planAllocationRepair, statementLineDetails, purchaseCreditApplied, partyHasMovements, partyDivisionListRows, paymentKind } from '../../domain/ledger.js';
 import { chequeCountsForParty, normaliseChequeMode, chequeStatusLabelKey } from '../../domain/cheques.js';
 import { creditDaysFor, DEFAULT_CREDIT_DAYS } from '../../domain/credit.js';
 import { can } from '../../auth/permissions.js';
@@ -302,7 +302,7 @@ export async function openEditor(ctx, { role, division, party }) {
           try {
             if (isEdit && !(await requirePasswordSheet())) return;
             if (isEdit) {
-              await store.update('parties', party.id, draft);
+              await store.update('parties', party.id, { ...draft, nameNormalized: normalizeArabic(draft.name) });
               toast(t('parties.updated'), { tone: 'success' });
             } else {
               await store.create('parties', { ...draft, nameNormalized: normalizeArabic(draft.name), linkGroupId: null });
@@ -457,7 +457,7 @@ export async function renderDetail(ctx, roleOverride) {
           if (hasMovements) {
             await confirmSheet({
               title: t('parties.deleteTitle'),
-              message: t('validation.deleteHasMovements'),
+              message: t('validation.deleteHasMovements', { linked: '' }),
               confirmLabel: t('common.confirm'),
               tone: 'danger',
             });
@@ -699,7 +699,12 @@ export function statementMovements({ party, role, documents, payments, dataset, 
       label: (payment.cheque && chequeStatusLabelKey(payment.cheque.status) === 'cheque.status.unknown')
         ? t('parties.unknownChequeRow')
         : t(counted
-          ? (payment.direction === 'in' ? 'parties.collection' : 'parties.supplierPayment')
+          ? ({
+            customerIn: 'parties.collection',
+            supplierOut: 'parties.supplierPayment',
+            customerOut: 'payments.kindCustomerOut',
+            supplierIn: 'payments.kindSupplierIn',
+          }[paymentKind(payment)] || 'parties.collection')
           : (payment.cheque && payment.cheque.status === 'bounced' ? 'parties.bouncedChequeRow'
             : payment.cheque && payment.cheque.status === 'cancelled' ? 'parties.cancelledChequeRow'
               : 'parties.unclearedChequeRow')),

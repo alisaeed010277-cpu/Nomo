@@ -353,9 +353,19 @@ export async function commitSetupSession(db, fields) {
  */
 export async function clearSession(db) {
   session = null;
-  if (db) await db.tx(['meta'], 'readwrite', async (tx) => {
+  // Unlinking forgets EVERYTHING the link brought with it, in one
+  // transaction: the session and renewal secret, the licence lock (a
+  // read-only device must become a writable local book again the moment
+  // it is unlinked), and the sync position (cursor, has-synced flag and
+  // per-record base seqs), so a later re-link pulls from zero instead of
+  // trusting the old workspace's bases. Business records are untouched.
+  if (db) await db.tx(['meta', 'recordSync'], 'readwrite', async (tx) => {
     await tx.remove('meta', RENEWAL_KEY);
     await tx.put('meta', { key: SESSION_KEY, value: null });
+    await tx.put('meta', { key: 'licenseLocked', value: false });
+    await tx.put('meta', { key: 'syncCursor', value: 0 });
+    await tx.put('meta', { key: 'hasSyncedBefore', value: false });
+    await tx.clear('recordSync');
   });
   signalSessionChange('unlinked');
   return startLocalSession();
@@ -381,4 +391,37 @@ export async function verifyQuickUnlock(db, pin) {
   if (!stored.enabled || !stored.hash) return true;
   const hash = await derivePinHash(pin, stored.salt, stored.iterations || 100000);
   return hash === stored.hash;
+}
+
+/* Wrong-PIN throttling that survives a reload (F-23): attempts and the
+ * lock-until instant live in meta (IndexedDB), not in the lock screen's
+ * memory, so refreshing the page no longer resets the pause. */
+export const QUICK_UNLOCK_ATTEMPTS_KEY = 'quickUnlockAttempts';
+
+export function nextQuickUnlockLock(attempts, now = Date.now()) {
+  const count = Math.max(0, Math.trunc(attempts || 0));
+  return {
+    attempts: count,
+    lockedUntil: count > 0 && count % 3 === 0
+      ? now + Math.min(60000, 5000 * (count / 3))
+      : 0,
+  };
+}
+
+export async function readQuickUnlockAttempts(db) {
+  const row = db ? await db.get('meta', QUICK_UNLOCK_ATTEMPTS_KEY).catch(() => null) : null;
+  const value = (row && row.value) || {};
+  return {
+    attempts: Math.max(0, Math.trunc(value.attempts || 0)),
+    lockedUntil: Math.max(0, Math.trunc(value.lockedUntil || 0)),
+  };
+}
+
+export async function writeQuickUnlockAttempts(db, state) {
+  if (!db) return;
+  await db.put('meta', { key: QUICK_UNLOCK_ATTEMPTS_KEY, value: state });
+}
+
+export async function clearQuickUnlockAttempts(db) {
+  await writeQuickUnlockAttempts(db, { attempts: 0, lockedUntil: 0 });
 }
