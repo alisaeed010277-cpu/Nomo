@@ -4,20 +4,21 @@
 // it is cleared from the cheques screen.
 
 import { computeAging, autoAllocate, movementHistoricalBalance } from '../../domain/ledger.js';
-import { PAYMENT_METHODS, METHOD_ACCOUNT_KINDS } from '../../domain/cheques.js';
+import { PAYMENT_METHODS, METHOD_ACCOUNT_KINDS, chequeStatusLabelKey } from '../../domain/cheques.js';
 import { t } from '../../i18n/ar.js';
 import { money, date as fmtDate, today, digits } from '../format.js';
 import {
   el, frag, clear, pageHeader, button, field, textInput, numberInput, textArea,
-  searchSelect, emptyState, dataTable, segmented, sectionTitle, chip, afterSave, dateInput,
+  searchSelect, emptyState, dataTable, segmented, sectionTitle, chip, afterSave, consumeNewRoute, dateInput,
 } from '../components.js';
-import { openSheet, closeTopSheet, confirmSheet, EDIT_DELETE_PASSWORD } from '../sheet.js';
+import { openSheet, confirmSheet, EDIT_DELETE_PASSWORD } from '../sheet.js';
 import { buildReceiptPlan } from '../../docs/documents.js';
 import { openDocumentPreview } from '../../docs/preview.js';
 import { documentFileName } from '../../docs/files.js';
 import { toast } from '../toast.js';
 import { confirmNegativeTreasury } from '../treasury-warning.js';
 import { visibleDivisions } from '../../auth/permissions.js';
+import { accountsForDivision } from '../../domain/treasury.js';
 
 export async function render(ctx) {
   const { store, route, container } = ctx;
@@ -68,7 +69,7 @@ export async function render(ctx) {
       if (column.key === 'method') {
         const label = t(`payments.methods.${payment.method || 'cash'}`);
         if (payment.method === 'cheque' && payment.cheque) {
-          return frag(label, ' · ', chip(t(`cheque.status.${payment.cheque.status}`), payment.cheque.status === 'cleared' ? 'positive' : payment.cheque.status === 'bounced' ? 'negative' : 'neutral'));
+          return frag(label, ' · ', chip(t(chequeStatusLabelKey(payment.cheque.status)), payment.cheque.status === 'cleared' ? 'positive' : payment.cheque.status === 'bounced' ? 'negative' : 'neutral'));
         }
         return label;
       }
@@ -93,7 +94,7 @@ export async function render(ctx) {
     },
   }));
 
-  if (route.id === 'new') newPayment();
+  if (route.id === 'new') { consumeNewRoute(ctx); newPayment(); }
 }
 
 /** Builds the receipt plan for one payment and opens the shared preview. */
@@ -107,7 +108,7 @@ export async function deletePaymentRow(ctx, payment, party) {
     tone: 'danger',
   });
   if (!confirmed) return;
-  await ctx.store.deletePayment(payment.id, EDIT_DELETE_PASSWORD);
+  await ctx.store.deletePayment(payment.id, EDIT_DELETE_PASSWORD, { expectedRev: payment.rev });
   toast(t('payments.deleted'), { tone: 'success' });
   ctx.rerender();
 }
@@ -124,6 +125,7 @@ async function previewReceipt(ctx, payment, party) {
     documents: dataset.documents,
     payments: dataset.payments,
     openingBalances: dataset.openingBalances,
+          items: dataset.items,
   }, { chequeBalanceAt: settings.private.chequeBalanceAt }) || { previous: 0, current: 0 };
   const account = dataset.accounts.find((row) => row.id === (payment.accountId || (payment.cheque && payment.cheque.clearedAccountId)));
   const plan = buildReceiptPlan({
@@ -184,10 +186,16 @@ export async function openPaymentSheet(ctx, { division, partyId, direction }) {
           draft.division = value;
           // the party and its allocations belonged to the previous division
           draft.partyId = null;
-          draft.allocations = [];
-          allocationTouched = false;
+          clearAllocations();
+          // an account of the previous division is not this division's money
+          const kinds = METHOD_ACCOUNT_KINDS[draft.method] || ['cash'];
+          if (draft.accountId && !accountsForDivision(dataset.accounts, value, { kinds })
+            .some((account) => account.id === draft.accountId)) {
+            draft.accountId = null;
+          }
           renderDivisionChoice();
           renderParty();
+          renderAccount();
           renderAllocations();
         },
       }),
@@ -218,10 +226,15 @@ export async function openPaymentSheet(ctx, { division, partyId, direction }) {
         emptyTitle: t(isOut ? 'parties.pickSupplierEmpty' : 'parties.pickCustomerEmpty'),
         emptyHint: t(isOut ? 'parties.pickSupplierEmptyHint' : 'parties.pickCustomerEmptyHint'),
         onSelect: (value) => {
+          // Manual allocations point at the previous party's invoices:
+          // switching party clears them (and the manual flag), so the new
+          // party starts from the automatic spread instead of silently
+          // carrying — and saving — the old party's allocation rows.
+          if (value !== draft.partyId) clearAllocations();
           draft.partyId = value;
           const party = dataset.parties.find((row) => row.id === value);
           if (party) {
-            draft.role = party.isSupplier && !party.isCustomer ? 'supplier' : 'customer';
+            draft.role = party.isSupplier && party.isCustomer ? draft.role : party.isSupplier ? 'supplier' : 'customer';
             draft.direction = draft.role === 'supplier' ? 'out' : 'in';
           }
           renderParty();
@@ -242,6 +255,8 @@ export async function openPaymentSheet(ctx, { division, partyId, direction }) {
       ],
       value: draft.direction,
       onChange: (value) => {
+        // The other direction allocates over the other side's invoices.
+        if (value !== draft.direction) clearAllocations();
         draft.direction = value;
         draft.role = value === 'out' ? 'supplier' : 'customer';
         // a party that does not fit the new direction is cleared, never carried over silently
@@ -266,7 +281,9 @@ export async function openPaymentSheet(ctx, { division, partyId, direction }) {
       return;
     }
     const kinds = METHOD_ACCOUNT_KINDS[draft.method] || ['cash'];
-    const options = dataset.accounts.filter((account) => kinds.includes(account.kind) && account.active !== false);
+    // This division's accounts plus the shared ones, disabled excluded —
+    // never another division's treasury.
+    const options = accountsForDivision(dataset.accounts, draft.division, { kinds });
     if (!options.length) {
       accountNode.appendChild(el('p', { class: 'inline-error' }, t('payments.noChequeAccount')));
       return;
@@ -320,8 +337,13 @@ export async function openPaymentSheet(ctx, { division, partyId, direction }) {
   // open invoices oldest first, exactly as the manual rows are built, so they stay editable.
   // The first manual edit stops the automatic pass for this voucher: his numbers win.
   let allocationTouched = false;
+  let allocationCapWarning = '';
 
-
+  function clearAllocations() {
+    draft.allocations = [];
+    allocationTouched = false;
+    allocationCapWarning = '';
+  }
 
   function allocatedTotal() {
     return draft.allocations.reduce((sum, row) => sum + Math.max(0, Math.trunc(row.amount || 0)), 0);
@@ -337,6 +359,9 @@ export async function openPaymentSheet(ctx, { division, partyId, direction }) {
     if (total > Math.trunc(draft.amount || 0) + Math.trunc(draft.discount || 0)) {
       allocationSummary.appendChild(el('p', { class: 'field__error' }, t('payments.allocateExceeds')));
     }
+    if (allocationCapWarning) {
+      allocationSummary.appendChild(el('p', { class: 'field__error' }, allocationCapWarning));
+    }
   }
 
   function renderAllocations() {
@@ -348,9 +373,14 @@ export async function openPaymentSheet(ctx, { division, partyId, direction }) {
       documents: dataset.documents,
       payments: dataset.payments,
       openingBalances: dataset.openBalances || dataset.openingBalances,
+      items: dataset.items,
       asOf: today(),
     }, chequeOptions);
-    const open = aging.items.filter((item) => item.kind === 'document');
+    // Gross remaining: unallocated credit may already be netted against an
+    // invoice in the aging reading, but a new voucher can still be pointed
+    // at what the invoice itself can absorb.
+    const open = aging.items.filter((item) => item.kind === 'document')
+      .map((item) => ({ ...item, remaining: item.grossRemaining ?? item.remaining }));
     if (open.length === 0) {
       draft.allocations = [];
       allocationsNode.appendChild(el('p', { class: 'muted' }, t('payments.noOpenInvoices')));
@@ -361,20 +391,35 @@ export async function openPaymentSheet(ctx, { division, partyId, direction }) {
     allocationsNode.appendChild(el('p', { class: 'muted' }, t(allocationTouched ? 'payments.allocateHint' : 'payments.allocateAutoHint')));
     for (const invoice of open) {
       const existing = draft.allocations.find((row) => row.documentId === invoice.documentId);
+      const allocationInput = numberInput({
+        value: existing ? existing.amount : 0,
+        scale: 2,
+        onChange: (value) => {
+          allocationTouched = true;
+          const found = draft.allocations.find((entry) => entry.documentId === invoice.documentId);
+          const others = draft.allocations.filter((entry) => entry.documentId !== invoice.documentId).reduce((sum, entry) => sum + Math.max(0, Math.trunc(entry.amount || 0)), 0);
+          const cap = Math.max(0, Math.min(invoice.remaining, Math.trunc(draft.amount || 0) + Math.trunc(draft.discount || 0) - others));
+          const entered = Math.max(0, value || 0);
+          const capped = Math.min(entered, cap);
+          // Clipping is never silent: the summary names what was typed and
+          // what was actually recorded, and the field itself is reset to
+          // the recorded figure on blur (below).
+          allocationCapWarning = entered > cap
+            ? t('payments.allocateCapped', { entered: money(entered), allowed: money(cap) })
+            : '';
+          if (found) found.amount = capped;
+          else draft.allocations.push({ documentId: invoice.documentId, amount: capped });
+          renderAllocationSummary();
+        },
+      });
+      allocationInput.addEventListener('blur', () => {
+        const row = draft.allocations.find((entry) => entry.documentId === invoice.documentId);
+        allocationInput.setScaledValue(row ? row.amount : 0);
+      });
       allocationsNode.appendChild(el('div', { class: 'alloc-row' },
         el('span', { class: 'alloc-row__label' }, `${invoice.number} · ${fmtDate(invoice.dueDate)}`),
         el('span', { class: 'muted' }, money(invoice.remaining)),
-        numberInput({
-          value: existing ? existing.amount : 0,
-          scale: 2,
-          onChange: (value) => {
-            allocationTouched = true;
-            const found = draft.allocations.find((entry) => entry.documentId === invoice.documentId);
-            if (found) found.amount = value || 0;
-            else draft.allocations.push({ documentId: invoice.documentId, amount: value || 0 });
-            renderAllocationSummary();
-          },
-        })));
+        allocationInput));
     }
     allocationSummary = el('div');
     allocationsNode.appendChild(allocationSummary);
@@ -392,6 +437,8 @@ export async function openPaymentSheet(ctx, { division, partyId, direction }) {
         scale: 2,
         onChange: (value) => {
           draft.amount = value || 0;
+          // The cap just moved; an old clipping warning no longer describes it.
+          allocationCapWarning = '';
           if (!allocationTouched) renderAllocations();
           else renderAllocationSummary();
         },
@@ -399,7 +446,7 @@ export async function openPaymentSheet(ctx, { division, partyId, direction }) {
     }),
     field({
       label: t('payments.discount'),
-      control: numberInput({ value: draft.discount, scale: 2, onChange: (value) => { draft.discount = value || 0; if (!allocationTouched) renderAllocations(); else renderAllocationSummary(); } }),
+      control: numberInput({ value: draft.discount, scale: 2, onChange: (value) => { draft.discount = value || 0; allocationCapWarning = ''; if (!allocationTouched) renderAllocations(); else renderAllocationSummary(); } }),
       hint: t('payments.discountHint'),
     })));
   body.appendChild(field({ label: t('payments.method'), control: methodNode }));
@@ -419,7 +466,7 @@ export async function openPaymentSheet(ctx, { division, partyId, direction }) {
   renderCheque();
   renderAllocations();
 
-  openSheet({
+  const sheet = openSheet({
     title: t('payments.new'),
     content: body,
     size: 'full',
@@ -446,6 +493,7 @@ export async function openPaymentSheet(ctx, { division, partyId, direction }) {
             const allocatedSum = allocations.reduce((sum, row) => sum + Math.trunc(row.amount || 0), 0);
             if (allocatedSum > Math.trunc(draft.amount || 0) + Math.trunc(draft.discount || 0)) {
               renderAllocationSummary();
+              toast(t('payments.allocateExceeds'), { tone: 'error', duration: 6000 });
               return;
             }
             if (!isCheque && draft.direction === 'out'
@@ -475,10 +523,10 @@ export async function openPaymentSheet(ctx, { division, partyId, direction }) {
             });
             toast(t('payments.saved'), { tone: 'success' });
             document.dispatchEvent(new CustomEvent('pt:saved'));
-            afterSave(ctx, 'payments');
+            afterSave(ctx, 'payments', sheet);
           } catch (error) {
             const message = error && error.code ? t(error.code) : String(error && error.message ? error.message : error);
-            body.insertBefore(el('p', { class: 'inline-error' }, message), body.firstChild);
+            sheet.showError(message);
           }
         },
       },

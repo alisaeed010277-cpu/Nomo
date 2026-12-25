@@ -8,7 +8,7 @@
 // reads payments accepts `options.chequeBalanceAt` ('receipt' | 'clearing').
 
 import { applyBasisPoints, distributeProportionally, lineTotal, divRoundHalfUp } from './money.js';
-import { chequeCountsForParty, isChequePayment, isImmediateMethod, paymentAccountEffect, normaliseChequeMode } from './cheques.js';
+import { chequeCountsForParty, chequeStatus, isChequePayment, isImmediateMethod, paymentAccountEffect, normaliseChequeMode } from './cheques.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -66,8 +66,196 @@ export function computeDocumentTotals(document) {
   };
 }
 
-/** Which balance side a document moves, and its sign. */
-export function balanceEffect(document) {
+/**
+ * The APPLIED amount of every supplier discount notice (إشعار خصم), per document
+ * and per line — the same cap the stock replay applies: a notice draws only on
+ * that supplier's net purchases of that item still undiscounted at its point in
+ * the chronology (date, createdAt, id). A legacy notice written beyond its
+ * eligible purchases (or dated before them, or naming an item that no longer
+ * exists when `items` is given) applies only up to the eligible amount, so the
+ * supplier balance, aging, statement and reports never invent the excess as a
+ * benefit. Amounts only: quantity eligibility is a save-time refusal, and the
+ * replay caps money the same way.
+ *
+ * A legacy notice can also be STRANDED after the fact: it was eligible when
+ * issued, then a later purchase return took the goods (and their amount) back,
+ * so refund + full discount would double-count. New saves that strand a
+ * notice are refused (purchaseCreditExcess), but old data is capped here by
+ * the FINAL net purchased amount of that supplier/item: total applied over
+ * the whole book never exceeds final net, earliest notices keeping their
+ * share first — the same order the save-time final-basis check flags them.
+ * This one figure feeds the supplier balance, the stock replay, profit and
+ * every report, so stock + customer − supplier = profit cannot drift apart
+ * by the stranded excess.
+ *
+ * Historical readings pass a cutoff so a later stranding return does not
+ * rewrite the past: `asOf` keeps only documents dated on/before that day
+ * (the cap is then the net as of that day), `throughDocument` keeps the
+ * chronology up to and including that document, `beforeDocument` strictly
+ * before it. No cutoff = the whole book, the final-net cap above.
+ * Returns Map(documentId -> { total, lines: Map(lineIndex -> applied) }).
+ */
+export function purchaseCreditApplied({ documents, items, asOf, throughDocument, beforeDocument } = {}) {
+  const itemIds = Array.isArray(items) ? new Set(items.map((item) => item && item.id)) : null;
+  const pools = new Map();
+  const applied = new Map();
+  const noticeLinesByPool = new Map();
+  const keyOf = (document) => [String(document.date || ''), String(document.createdAt || ''), String(document.id)];
+  const compareKey = (a, b) => (a[0] !== b[0] ? (a[0] < b[0] ? -1 : 1)
+    : a[1] !== b[1] ? (a[1] < b[1] ? -1 : 1)
+      : (a[2] < b[2] ? -1 : a[2] > b[2] ? 1 : 0));
+  const throughKey = throughDocument ? keyOf(throughDocument) : null;
+  const beforeKey = beforeDocument ? keyOf(beforeDocument) : null;
+  const ordered = (documents || [])
+    .filter((document) => document && !document.deletedAt && document.status !== 'draft'
+      && ['purchase', 'purchaseReturn', 'purchaseCredit'].includes(document.type)
+      && (!asOf || String(document.date || '') <= asOf)
+      && (!throughKey || compareKey(keyOf(document), throughKey) <= 0)
+      && (!beforeKey || compareKey(keyOf(document), beforeKey) < 0))
+    .slice()
+    .sort((a, b) => (a.date !== b.date ? (a.date < b.date ? -1 : 1)
+      : String(a.createdAt || '') !== String(b.createdAt || '')
+        ? (String(a.createdAt || '') < String(b.createdAt || '') ? -1 : 1)
+        : (String(a.id) < String(b.id) ? -1 : 1)));
+  for (const document of ordered) {
+    const totals = computeDocumentTotals(document);
+    for (const line of totals.lines) {
+      if (itemIds && !itemIds.has(line.itemId)) continue;
+      const key = `${document.partyId}\u0000${line.itemId}`;
+      if (!pools.has(key)) pools.set(key, { amount: 0, credited: 0 });
+      const pool = pools.get(key);
+      const net = Math.trunc(line.netAfterInvoiceDiscount || 0);
+      if (document.type === 'purchase') pool.amount += net;
+      else if (document.type === 'purchaseReturn') pool.amount -= net;
+      else {
+        const requested = Math.max(0, net);
+        const lineApplied = Math.min(requested, Math.max(0, pool.amount - pool.credited));
+        pool.credited += lineApplied;
+        if (!applied.has(document.id)) applied.set(document.id, { total: 0, lines: new Map() });
+        const entry = applied.get(document.id);
+        entry.total += lineApplied;
+        entry.lines.set(line.index, lineApplied);
+        if (!noticeLinesByPool.has(key)) noticeLinesByPool.set(key, []);
+        noticeLinesByPool.get(key).push({ documentId: document.id, index: line.index });
+      }
+    }
+  }
+  // Final-net cap for stranded legacy notices (see above): trim the excess
+  // off the latest notices first by re-allocating the final net in
+  // chronological order over what each line applied at its own moment.
+  for (const [key, pool] of pools) {
+    const finalNet = Math.max(0, pool.amount);
+    if (pool.credited <= finalNet) continue;
+    let remaining = finalNet;
+    for (const ref of noticeLinesByPool.get(key) || []) {
+      const entry = applied.get(ref.documentId);
+      const was = entry.lines.get(ref.index) || 0;
+      const now = Math.min(was, remaining);
+      remaining -= now;
+      if (now !== was) {
+        entry.lines.set(ref.index, now);
+        entry.total -= was - now;
+      }
+    }
+  }
+  return applied;
+}
+
+/**
+ * How much the APPLIED amount of each notice dated BEFORE a period changed
+ * DURING that period: applied as of the period end minus applied as of the
+ * day before the period starts. A purchase return inside the period that
+ * strands an earlier notice makes this negative (the trim); a later
+ * purchase that un-strands one makes it positive again. Period readings
+ * book a notice inside the period at its as-of-period-end amount, so
+ * without this delta the return's period kept the full refund and return
+ * gain while the earlier period kept the full discount — the two periods
+ * summed past the whole book by the trim. Booking the delta in the period
+ * where it happens (partySummary already did for the supplier balance)
+ * makes any partition of the timeline sum to the whole book. No `from`
+ * (the period reaches back to the start) or an empty range: no delta.
+ * Returns Map(documentId -> { total, lines: Map(lineIndex ->
+ * { before, end, delta }) }), only for notices whose applied amount moved.
+ */
+export function purchaseCreditPeriodDelta({ documents, items, from, to } = {}) {
+  const deltas = new Map();
+  if (!from || (to && String(from) > String(to))) return deltas;
+  // Cheap exit for the common book: the applied amount of an earlier
+  // notice can only move when a purchase or purchase return inside the
+  // period moves its pool.
+  let hasEarlierNotice = false;
+  let hasPoolMovement = false;
+  for (const document of documents || []) {
+    if (!document || document.deletedAt || document.status === 'draft') continue;
+    const date = String(document.date || '');
+    if (document.type === 'purchaseCredit' && date < String(from)) hasEarlierNotice = true;
+    if ((document.type === 'purchase' || document.type === 'purchaseReturn')
+      && date >= String(from) && (!to || date <= String(to))) hasPoolMovement = true;
+  }
+  if (!hasEarlierNotice || !hasPoolMovement) return deltas;
+  const dayBefore = (() => {
+    const time = Date.parse(`${from}T00:00:00Z`);
+    return Number.isFinite(time) ? new Date(time - DAY_MS).toISOString().slice(0, 10) : String(from);
+  })();
+  const appliedBefore = purchaseCreditApplied({ documents, items, asOf: dayBefore });
+  const appliedEnd = purchaseCreditApplied({ documents, items, asOf: to || undefined });
+  for (const document of documents || []) {
+    if (!document || document.type !== 'purchaseCredit' || document.deletedAt
+      || document.status === 'draft' || String(document.date || '') >= String(from)) continue;
+    const beforeEntry = appliedBefore.get(document.id);
+    const endEntry = appliedEnd.get(document.id);
+    if (!beforeEntry && !endEntry) continue;
+    const indexes = new Set([
+      ...(beforeEntry ? beforeEntry.lines.keys() : []),
+      ...(endEntry ? endEntry.lines.keys() : []),
+    ]);
+    const lines = new Map();
+    let total = 0;
+    for (const index of indexes) {
+      const before = beforeEntry ? (beforeEntry.lines.get(index) || 0) : 0;
+      const end = endEntry ? (endEntry.lines.get(index) || 0) : 0;
+      if (end === before) continue;
+      lines.set(index, { before, end, delta: end - before });
+      total += end - before;
+    }
+    if (lines.size) deltas.set(document.id, { total, lines });
+  }
+  return deltas;
+}
+
+/**
+ * The COGS share of a discount notice at a given applied amount, from the
+ * split basis the stock replay recorded on the notice's doc-cost line
+ * (on-hand vs net-purchased quantity and stock value at the notice moment).
+ * Profit and item-profitability book the final-net applied amount normally;
+ * a historical period ending before a stranding return books the applied
+ * amount as of the period end, and its COGS share must be re-split at that
+ * amount — scaling the final share would misstate it whenever the inventory
+ * share was capped by the stock value. Lines recorded without the basis
+ * (untracked items, older shapes) take the whole applied amount to COGS
+ * when untracked, else scale the recorded share.
+ */
+export function purchaseCreditCogsShare(line, applied) {
+  const amount = Math.max(0, Math.trunc(applied || 0));
+  if (!line || amount === 0) return 0;
+  if (line.noStock) return amount;
+  if (Number.isInteger(line.creditNetPurchasedQty3) && line.creditNetPurchasedQty3 > 0) {
+    const inventoryShare = divRoundHalfUp(amount * Math.max(0, line.creditOnHandQty3 || 0),
+      line.creditNetPurchasedQty3);
+    const inventoryReduction = Math.min(Math.max(0, line.creditStockValueBefore || 0), inventoryShare);
+    return amount - inventoryReduction;
+  }
+  const recordedApplied = Math.trunc(line.creditApplied || 0);
+  if (recordedApplied > 0 && Number.isInteger(line.cogsReduction)) {
+    return divRoundHalfUp(line.cogsReduction * amount, recordedApplied);
+  }
+  return amount;
+}
+
+/** Which balance side a document moves, and its sign. `creditApplied` is the
+ * applied (not written) total of a purchaseCredit, from purchaseCreditApplied;
+ * without it the written total stands, as before. */
+export function balanceEffect(document, creditApplied) {
   const totals = computeDocumentTotals(document);
   switch (document.type) {
     case 'sale':
@@ -81,7 +269,7 @@ export function balanceEffect(document) {
     case 'purchaseReturn':
       return { side: 'supplier', amount: -totals.total + Math.trunc(document.paidNow || 0) };
     case 'purchaseCredit':
-      return { side: 'supplier', amount: -totals.total };
+      return { side: 'supplier', amount: -(creditApplied === undefined ? totals.total : Math.trunc(creditApplied || 0)) };
     default:
       return { side: 'none', amount: 0 };
   }
@@ -92,12 +280,25 @@ export function isOpenInvoiceType(type) {
 }
 
 /**
+ * Whether a party has any live movement at all — a document, a voucher or an
+ * opening balance on either side. This is the exact test the store applies
+ * before refusing a division change (validation.partyDivisionHasMovements),
+ * shared so the party editor can offer the division picker to an idle party
+ * only and lock it, with that Arabic message, for a party with movements.
+ * Deleted rows do not count, matching store.list().
+ */
+export function partyHasMovements(partyId, { documents = [], payments = [], openingBalances = [] } = {}) {
+  const live = (rows) => (rows || []).some((row) => row && !row.deletedAt && row.partyId === partyId);
+  return live(documents) || live(payments) || live(openingBalances);
+}
+
+/**
  * Party balances per role.
  * Customer = opening + sales - sale returns - compensations - paidNow(sales) + refunds - collections - discount.
  * Supplier = opening + purchases - purchase returns - purchase credits - paidNow(purchases) + refunds - payments - discount.
  * The two sides are never netted.
  */
-export function computePartyBalances({ parties, openingBalances, documents, payments }, options = {}) {
+export function computePartyBalances({ parties, openingBalances, documents, payments, items }, options = {}) {
   const result = new Map();
   const mode = normaliseChequeMode(options.chequeBalanceAt);
   const ensure = (partyId) => {
@@ -119,9 +320,11 @@ export function computePartyBalances({ parties, openingBalances, documents, paym
     if (opening.role === 'supplier') entry.supplier += Math.trunc(opening.amount || 0);
     else entry.customer += Math.trunc(opening.amount || 0);
   }
+  const creditApplied = purchaseCreditApplied({ documents, items });
   for (const document of documents || []) {
     const entry = ensure(document.partyId);
-    const effect = balanceEffect(document);
+    const effect = balanceEffect(document,
+      document.type === 'purchaseCredit' ? (creditApplied.get(document.id) || { total: 0 }).total : undefined);
     if (effect.side === 'customer') entry.customer += effect.amount;
     if (effect.side === 'supplier') entry.supplier += effect.amount;
     entry.documentCount += 1;
@@ -165,6 +368,48 @@ export const AGING_BUCKETS = ['notDue', 'd1_7', 'd8_30', 'd31_60', 'd61plus'];
  * This is what the invoice's «المتبقي» is measured against: a voucher that points at an
  * invoice settles it, and deleting that voucher gives the amount back.
  */
+/**
+ * Whether a voucher's money settles debt on its role's side: a customer
+ * collection (in) or a supplier payment (out). The opposite direction is a
+ * refund — money handed back — and allocations written on it settle nothing.
+ * A legacy voucher with no role recorded keeps the old reading (it settles),
+ * because the balance already ignores it and its invoice remaining was
+ * always read this way.
+ */
+export function paymentSettles(payment) {
+  if (!payment) return false;
+  if (payment.role === 'customer') return payment.direction === 'in';
+  if (payment.role === 'supplier') return payment.direction === 'out';
+  return true;
+}
+
+/**
+ * The allocations of one voucher that can actually settle, in stored order.
+ * Legacy data can carry anomalous allocations — pointed beyond the
+ * voucher's own value (amount + settlement discount), or written on a
+ * refund voucher — and counting them whole invented settlement money that
+ * never arrived: aging read 700 where the balance was 900 (a 100 voucher
+ * pointed 300 at a 1,000 invoice), and a refund voucher pointed at an
+ * invoice closed it while handing the money back. The excess is not money,
+ * so it settles nothing here; checkIntegrity and the store validator flag
+ * the rows themselves so they are fixed, not silently absorbed.
+ */
+export function effectiveAllocations(payment) {
+  const rows = [];
+  if (!payment || !Array.isArray(payment.allocations)) return rows;
+  let budget = paymentSettles(payment)
+    ? Math.max(0, Math.trunc(payment.amount || 0) + Math.trunc(payment.discount || 0))
+    : 0;
+  for (const allocation of payment.allocations) {
+    const amount = Math.trunc((allocation && allocation.amount) || 0);
+    if (!allocation || !allocation.documentId || amount <= 0) continue;
+    const effective = Math.min(amount, budget);
+    budget -= effective;
+    if (effective > 0) rows.push({ documentId: allocation.documentId, amount: effective });
+  }
+  return rows;
+}
+
 export function allocationsByDocument(payments, options = {}) {
   const mode = normaliseChequeMode(options.chequeBalanceAt);
   const map = new Map();
@@ -172,13 +417,87 @@ export function allocationsByDocument(payments, options = {}) {
     // the same rule that decides whether a voucher counts for the party balance decides
     // whether its allocation settles an invoice: a pending cheque in «عند التحصيل» does neither
     if (!chequeCountsForParty(payment, mode)) continue;
-    for (const allocation of payment.allocations || []) {
-      const amount = Math.trunc((allocation && allocation.amount) || 0);
-      if (!allocation || !allocation.documentId || amount <= 0) continue;
-      map.set(allocation.documentId, (map.get(allocation.documentId) || 0) + amount);
+    for (const allocation of effectiveAllocations(payment)) {
+      map.set(allocation.documentId, (map.get(allocation.documentId) || 0) + allocation.amount);
     }
   }
   return map;
+}
+
+/**
+ * Anomalous allocations in a book, one entry per defect: pointed beyond the
+ * voucher's value, written on a refund voucher, a non-positive or
+ * non-integer amount, a missing target, a target belonging to another
+ * party, or a target that is not an invoice of the voucher's side (a
+ * return, a compensation, a discount notice, the other side's invoice).
+ * Read-only: the integrity check reports these and the store validator
+ * refuses to write new ones; the readings above cap them so no equation
+ * breaks while they sit in old data. A voucher with no role recorded is
+ * only checked for shape and value — its side is unknown, so no target
+ * verdict is invented for it.
+ */
+export function allocationAnomalies({ documents, payments, checkTargets = true } = {}) {
+  const documentById = new Map((documents || [])
+    .filter((document) => document && !document.deletedAt)
+    .map((document) => [document.id, document]));
+  const anomalies = [];
+  for (const payment of payments || []) {
+    if (!payment || payment.deletedAt) continue;
+    const allocations = payment.allocations;
+    if (allocations === undefined || allocations === null) continue;
+    const label = payment.number || payment.id || '';
+    if (!Array.isArray(allocations)) {
+      anomalies.push({ paymentId: payment.id, paymentNumber: label, kind: 'not-array' });
+      continue;
+    }
+    if (!allocations.length) continue;
+    const settles = payment.role === 'customer' || payment.role === 'supplier'
+      ? paymentSettles(payment) : null;
+    if (settles === false) {
+      anomalies.push({ paymentId: payment.id, paymentNumber: label, kind: 'on-refund' });
+    }
+    let pointed = 0;
+    for (const allocation of allocations) {
+      if (!allocation || !allocation.documentId
+        || !Number.isInteger(allocation.amount) || allocation.amount <= 0) {
+        anomalies.push({ paymentId: payment.id, paymentNumber: label, kind: 'bad-amount' });
+        continue;
+      }
+      pointed += allocation.amount;
+      if (!checkTargets) continue;
+      const target = documentById.get(allocation.documentId);
+      if (!target) {
+        anomalies.push({
+          paymentId: payment.id, paymentNumber: label, kind: 'target-missing',
+          documentId: allocation.documentId, amount: allocation.amount,
+        });
+        continue;
+      }
+      if (target.partyId !== payment.partyId) {
+        anomalies.push({
+          paymentId: payment.id, paymentNumber: label, kind: 'target-other-party',
+          documentId: target.id, documentNumber: target.number || '', amount: allocation.amount,
+        });
+        continue;
+      }
+      const wantedType = payment.role === 'customer' ? 'sale'
+        : payment.role === 'supplier' ? 'purchase' : null;
+      if (wantedType && target.type !== wantedType) {
+        anomalies.push({
+          paymentId: payment.id, paymentNumber: label, kind: 'target-wrong-type',
+          documentId: target.id, documentNumber: target.number || '', amount: allocation.amount,
+        });
+      }
+    }
+    const value = Math.trunc(payment.amount || 0) + Math.trunc(payment.discount || 0);
+    if (settles !== false && pointed > Math.max(0, value)) {
+      anomalies.push({
+        paymentId: payment.id, paymentNumber: label, kind: 'exceeds-voucher',
+        pointed, value: Math.max(0, value),
+      });
+    }
+  }
+  return anomalies;
 }
 
 /**
@@ -292,12 +611,19 @@ export function canonicalAllocations(rows) {
     .map(([documentId, amount]) => ({ documentId, amount }));
 }
 
-export function planAllocationRepair({ partyId, role, documents, payments, openingBalances, asOf }, options = {}) {
+export function planAllocationRepair({ partyId, role, documents, payments, openingBalances, asOf, items }, options = {}) {
   const mode = normaliseChequeMode(options.chequeBalanceAt);
-  const aging = computeAging({ partyId, role, documents, payments, openingBalances, asOf }, options);
+  const aging = computeAging({ partyId, role, documents, payments, openingBalances, asOf, items }, options);
   const open = aging.items
     .filter((item) => item.kind === 'document')
-    .map((item) => ({ documentId: item.documentId, number: item.number, date: item.date, remaining: item.remaining }))
+    // Gross remaining: aging may already have netted unallocated credit
+    // against this invoice oldest-first (compound refund case), but the
+    // voucher itself is still unpointed — spreading it onto the invoice
+    // is exactly the repair, so the plan reads what the invoice can absorb.
+    .map((item) => ({
+      documentId: item.documentId, number: item.number, date: item.date,
+      remaining: item.grossRemaining ?? item.remaining,
+    }))
     .sort(compareOpenItems);
   const openBefore = open.reduce((sum, item) => sum + item.remaining, 0);
   const money = [];
@@ -309,7 +635,12 @@ export function planAllocationRepair({ partyId, role, documents, payments, openi
     if (!chequeCountsForParty(payment, mode)) continue;
     const existing = canonicalAllocations(payment.allocations);
     const pointed = existing.reduce((sum, row) => sum + row.amount, 0);
-    const free = Math.max(0, Math.trunc(payment.amount || 0) - pointed);
+    // The settlement discount settles debt exactly like the cash on a
+    // reducing voucher (computePartyBalances / computeAging both count
+    // amount + discount), so it is distributable too: 900 + 100 closes a
+    // 1,000 invoice. Spreading only the amount left it open by the discount.
+    const free = Math.max(0, Math.trunc(payment.amount || 0)
+      + Math.trunc(payment.discount || 0) - pointed);
     if (free <= 0) continue;
     money.push({
       paymentId: payment.id,
@@ -362,7 +693,7 @@ export function planAllocationRepair({ partyId, role, documents, payments, openi
  * owner needs after an import whose vouchers carry no allocations. Pure: it reads and returns
  * a plan, it never writes. The screen shows this plan and writes only when he presses.
  */
-export function planBulkAllocationRepair({ parties, documents, payments, openingBalances, asOf, allow }, options = {}) {
+export function planBulkAllocationRepair({ parties, documents, payments, openingBalances, asOf, allow, items }, options = {}) {
   const rows = [];
   const byParty = [];
   let openBefore = 0;
@@ -376,7 +707,7 @@ export function planBulkAllocationRepair({ parties, documents, payments, opening
       // A user who may not collect for this division, or may not pay for it, must not have
       // that side of the book moved — not in the preview and not in the write.
       if (typeof allow === 'function' && !allow(party, role)) continue;
-      const plan = planAllocationRepair({ partyId: party.id, role, documents, payments, openingBalances, asOf }, options);
+      const plan = planAllocationRepair({ partyId: party.id, role, documents, payments, openingBalances, asOf, items }, options);
       if (plan.rows.length === 0) continue;
       rows.push(...plan.rows);
       byParty.push({
@@ -411,26 +742,54 @@ export function planBulkAllocationRepair({ parties, documents, payments, opening
   };
 }
 
-export function computeAging({ partyId, role, documents, payments, openingBalances, asOf }, options = {}) {
+export function computeAging({ partyId, role, documents, payments, openingBalances, asOf, items: itemRows, partyDivision }, options = {}) {
   const asOfTime = new Date(`${asOf || new Date().toISOString().slice(0, 10)}T00:00:00Z`).getTime();
   const mode = normaliseChequeMode(options.chequeBalanceAt);
   const type = role === 'supplier' ? 'purchase' : 'sale';
   const items = [];
   const asOfDate = String(asOf || new Date().toISOString().slice(0, 10));
+  // Whole-party reading, division attribution: allocations and credit
+  // documents are read across every division of the party (a voucher or a
+  // return booked in one division settles an invoice booked in another),
+  // and each open item keeps the division of the invoice/opening it came
+  // from, so a division report is a slice of this one reading — never a
+  // re-run on division-filtered records, which dropped the cross-division
+  // settlement from the invoice's division and counted it again as credit
+  // in the voucher's. Legacy records with no division of their own fall
+  // back to the party's current division when the caller knows it.
+  const divisionOf = (record) => (record && record.division) || partyDivision || null;
+  const documentById = new Map((documents || []).map((document) => [document.id, document]));
+  // Signed party credit by the division it was booked in: positive is
+  // credit held for the party, negative (a refund, an over-refunded
+  // return) re-opens debt in its own division even when another
+  // division's credit covers it at party level. Entries keep their
+  // source date/number: a refund debt AGES from the day the money was
+  // handed back, it is not born «not due» on the day of the reading.
+  const creditEntries = [];
+  const addCredit = (division, amount, source = {}) => {
+    if (!amount) return;
+    creditEntries.push({ division, amount, ...source });
+  };
   // a voucher that names an invoice settles it explicitly; only the rest of the voucher is
   // free credit to spread oldest-first
   const allocated = new Map();
   const allocatedOfPayment = new Map();
+  const allocationSources = [];
   for (const payment of payments || []) {
     if (payment.partyId !== partyId || payment.role !== role) continue;
     if (String(payment.date || '') > asOfDate) continue;
     let pointed = 0;
     const counted = chequeCountsForParty(payment, mode);
-    for (const allocation of payment.allocations || []) {
-      const amount = Math.trunc((allocation && allocation.amount) || 0);
-      if (!allocation || !allocation.documentId || amount <= 0) continue;
-      if (counted) allocated.set(allocation.documentId, (allocated.get(allocation.documentId) || 0) + amount);
-      pointed += amount;
+    // Effective allocations only: a legacy voucher pointed beyond its own
+    // value, or a refund voucher carrying allocations, must not invent
+    // settlement — total - creditRemaining = balance has to hold even on
+    // anomalous old data (the rows are flagged, not absorbed, elsewhere).
+    for (const allocation of effectiveAllocations(payment)) {
+      if (counted) {
+        allocated.set(allocation.documentId, (allocated.get(allocation.documentId) || 0) + allocation.amount);
+        allocationSources.push({ documentId: allocation.documentId, amount: allocation.amount, division: divisionOf(payment) });
+      }
+      pointed += allocation.amount;
     }
     allocatedOfPayment.set(payment.id, pointed);
   }
@@ -449,6 +808,7 @@ export function computeAging({ partyId, role, documents, payments, openingBalanc
     const openingDate = openingDateOf(opening);
     items.push({
       kind: 'opening',
+      division: divisionOf(opening),
       documentId: opening.id,
       number: null,
       date: openingDate,
@@ -458,7 +818,6 @@ export function computeAging({ partyId, role, documents, payments, openingBalanc
       remaining: Math.trunc(opening.amount),
     });
   }
-  let allocationExcess = 0;
   for (const document of documents || []) {
     if (document.partyId !== partyId || document.type !== type) continue;
     if (String(document.date || '') > asOfDate) continue;
@@ -468,10 +827,13 @@ export function computeAging({ partyId, role, documents, payments, openingBalanc
     // excess fall back to party credit instead of vanishing.
     const absorbable = Math.max(0, totals.total - Math.trunc(document.paidNow || 0));
     const applied = Math.min(allocated.get(document.id) || 0, absorbable);
-    allocationExcess += (allocated.get(document.id) || 0) - applied;
+    // Excess pointed at this invoice stays with the invoice's division:
+    // the money was pointed here, whichever division the voucher sits in.
+    addCredit(divisionOf(document), (allocated.get(document.id) || 0) - applied);
     const paid = Math.trunc(document.paidNow || 0) + applied;
     items.push({
       kind: 'document',
+      division: divisionOf(document),
       documentId: document.id,
       number: document.number,
       date: document.date,
@@ -486,17 +848,16 @@ export function computeAging({ partyId, role, documents, payments, openingBalanc
   // never arrived) still settled money against the party balance; their whole
   // amount is excess credit here, or aging overstates the debt by that much.
   const seenDocumentIds = new Set(items.filter((item) => item.kind === 'document').map((item) => item.documentId));
-  for (const [documentId, amount] of allocated) {
-    if (!seenDocumentIds.has(documentId)) allocationExcess += amount;
+  for (const source of allocationSources) {
+    if (!seenDocumentIds.has(source.documentId)) addCredit(source.division, source.amount);
   }
-  let credit = allocationExcess;
   // A negative opening balance is money held for the party: credit, not debt.
   for (const opening of openings) {
-    if (Math.trunc(opening.amount || 0) < 0) credit += -Math.trunc(opening.amount);
+    if (Math.trunc(opening.amount || 0) < 0) addCredit(divisionOf(opening), -Math.trunc(opening.amount));
   }
   // paidNow beyond an invoice total is party credit too, never lost.
   for (const item of items) {
-    if (item.remaining < 0) credit += -item.remaining;
+    if (item.remaining < 0) addCredit(item.division, -item.remaining);
   }
   for (const payment of payments || []) {
     if (payment.partyId !== partyId || payment.role !== role) continue;
@@ -509,7 +870,21 @@ export function computeAging({ partyId, role, documents, payments, openingBalanc
     const amount = Math.max(0, Math.trunc(payment.amount || 0)
       + (isCredit ? Math.trunc(payment.discount || 0) : 0)
       - (allocatedOfPayment.get(payment.id) || 0));
-    credit += isCredit ? amount : -amount;
+    // Unpointed money sits in the voucher's division; a legacy voucher
+    // with none belongs to the division of the invoice it pointed at.
+    let paymentDivision = divisionOf(payment);
+    if (!payment.division) {
+      for (const allocation of payment.allocations || []) {
+        const target = allocation && documentById.get(allocation.documentId);
+        if (target && target.division) { paymentDivision = target.division; break; }
+      }
+    }
+    addCredit(paymentDivision, isCredit ? amount : -amount, isCredit ? {} : {
+      date: String(payment.date || '').slice(0, 10) || asOfDate,
+      number: payment.number || null,
+      sourceKind: 'refundVoucher',
+      paymentId: payment.id,
+    });
   }
   // An invoice is settled by money pointed at it, not by leftover credit: the party's
   // unallocated credit stays a party-level number (creditRemaining) so that the invoice's
@@ -521,7 +896,17 @@ export function computeAging({ partyId, role, documents, payments, openingBalanc
   // items joins creditRemaining so aging.total - creditRemaining still equals the
   // party balance. This only shapes the aging view; documentRemaining is untouched.
   const creditTypes = role === 'supplier' ? ['purchaseReturn', 'purchaseCredit'] : ['saleReturn', 'compensation'];
+  // A legacy notice beyond its eligible purchases settles only what applied:
+  // aging must tie to the supplier balance, which counts the applied amount.
+  // Historical aging caps by the net AS OF asOf: a stranding return dated
+  // after asOf had not happened yet in that reading, so it must not trim
+  // the notice there (the whole-book final cap read 950 where the balance
+  // on that day was 900).
+  const creditApplied = role === 'supplier'
+    ? purchaseCreditApplied({ documents, items: itemRows || options.items, asOf: asOfDate })
+    : null;
   let documentCredit = 0;
+  const creditContributions = [];
   for (const document of documents || []) {
     if (document.partyId !== partyId || !creditTypes.includes(document.type)) continue;
     if (String(document.date || '') > asOfDate) continue;
@@ -531,8 +916,28 @@ export function computeAging({ partyId, role, documents, payments, openingBalanc
       : 0;
     // Signed: refunding more than the return total (paidNow above it) is a
     // debit back to the party, not zero — clamping it broke the equation.
-    documentCredit += totals.total - refunded;
+    const contribution = (document.type === 'purchaseCredit'
+      ? (creditApplied.get(document.id) || { total: 0 }).total
+      : totals.total) - refunded;
+    documentCredit += contribution;
+    creditContributions.push({
+      division: divisionOf(document), amount: contribution,
+      // The gross the summary's returns column carries: a return's total
+      // (its refunded paidNow rides the same settlement path), a notice's
+      // applied amount.
+      gross: document.type === 'purchaseCredit'
+        ? (creditApplied.get(document.id) || { total: 0 }).total
+        : totals.total,
+      date: document.date, createdAt: document.createdAt, id: document.id,
+      number: document.number || null,
+    });
   }
+  // Where the document credit landed, in order: the FIFO-consumed part in
+  // each open item's division first, then the leftover in the credit
+  // documents' own divisions. The party summary attributes its returns
+  // column along these segments, so its division ending is this reading's
+  // slice — settlement follows the invoice, not the return's booking.
+  const creditSegments = [];
   let creditLeft = documentCredit;
   for (const item of items) {
     if (creditLeft <= 0) break;
@@ -540,25 +945,157 @@ export function computeAging({ partyId, role, documents, payments, openingBalanc
     const take = Math.min(creditLeft, item.remaining);
     item.remaining -= take;
     item.returnApplied = take;
+    creditSegments.push({ division: item.division, amount: take });
     creditLeft -= take;
   }
-  credit += creditLeft;
-  if (credit < 0) {
-    // Money handed back by a separate refund voucher (or refunded above a
-    // return's total) re-opens debt the FIFO pass already netted away. Show
-    // it as an explicit adjustment item so buckets sum to the total and
-    // total - creditRemaining equals the party balance in every case.
-    items.push({
-      kind: 'adjustment',
-      documentId: null,
-      number: null,
-      date: asOfDate,
-      dueDate: asOfDate,
-      total: -credit,
-      paid: 0,
-      remaining: -credit,
-    });
-    credit = 0;
+  // Only the leftover is party credit: the part the FIFO pass consumed
+  // already reduced the open items in THEIR divisions, whichever division
+  // the return/notice was booked in. The leftover belongs to the latest
+  // credit documents (the earlier ones are the ones that got consumed);
+  // a net-negative leftover belongs to the over-refunded returns.
+  if (creditLeft !== 0) {
+    const wanted = creditLeft > 0
+      ? creditContributions.filter((row) => row.amount > 0)
+      : creditContributions.filter((row) => row.amount < 0);
+    wanted.sort((a, b) => compareChronological(b, a)
+      || (String(a.id) < String(b.id) ? 1 : -1));
+    let left = Math.abs(creditLeft);
+    for (const row of wanted) {
+      if (left <= 0) break;
+      const take = Math.min(left, Math.abs(row.amount));
+      addCredit(row.division, creditLeft > 0 ? take : -take, creditLeft > 0 ? {} : {
+        date: String(row.date || '').slice(0, 10) || asOfDate,
+        number: row.number || null,
+        sourceKind: 'overRefundedReturn',
+        documentId: row.id,
+      });
+      creditSegments.push({ division: row.division, amount: creditLeft > 0 ? take : -take });
+      left -= take;
+    }
+    if (left > 0) {
+      addCredit(partyDivision || null, creditLeft > 0 ? left : -left, creditLeft > 0 ? {} : {
+        date: asOfDate, number: null, sourceKind: 'overRefundedReturn',
+      });
+      creditSegments.push({ division: partyDivision || null, amount: creditLeft > 0 ? left : -left });
+    }
+  }
+  // Money handed back by a separate refund voucher (or refunded above a
+  // return's total) re-opens debt the FIFO pass already netted away. Show
+  // it as an explicit adjustment item in the division it was booked in,
+  // dated the day the money went back, so it ages into its bucket and
+  // turns overdue like any other debt.
+  //
+  // Positive credit in a division is allocated OLDEST FIRST across every
+  // overdue debt in that division — invoice, opening balance and refund
+  // debt alike — the same allocation the badge, the overdue list and the
+  // aging report read, so every screen agrees on WHICH debt is still
+  // owing. (Refund-first read a 90-day invoice as the survivor when the
+  // credit had in fact covered it and the 10-day refund debt was what
+  // remained.) Credit booked in another division never touches this
+  // division's debt here; only the consolidated readings net across
+  // divisions. A division with no refund debt keeps the established
+  // presentation untouched: open items gross, unallocated credit beside
+  // them as creditRemaining. Where credit does land on an invoice/opening
+  // item, the item keeps grossRemaining/creditApplied so allocation
+  // screens can still point the actual voucher at the invoice itself.
+  // Buckets sum to the total, each division's slice ties on its own, and
+  // total - creditRemaining equals the party balance in every case.
+  const creditByDivision = new Map();
+  const creditCoveredAdjustments = [];
+  let credit = 0;
+  const entriesByDivision = new Map();
+  for (const entry of creditEntries) {
+    const division = entry.division || partyDivision || null;
+    if (!entriesByDivision.has(division)) entriesByDivision.set(division, []);
+    entriesByDivision.get(division).push(entry);
+  }
+  const daysOverdueOf = (dueDate, date) => {
+    let dueTime = new Date(`${String(dueDate || '').slice(0, 10)}T00:00:00Z`).getTime();
+    if (!Number.isFinite(dueTime)) {
+      dueTime = new Date(`${String(date || '').slice(0, 10)}T00:00:00Z`).getTime();
+      if (!Number.isFinite(dueTime)) dueTime = asOfTime;
+    }
+    return Math.floor((asOfTime - dueTime) / DAY_MS);
+  };
+  for (const [division, entries] of entriesByDivision) {
+    let positive = entries.reduce((sum, entry) => sum + Math.max(0, entry.amount), 0);
+    const refundDebts = entries.filter((entry) => entry.amount < 0);
+    if (refundDebts.length === 0) {
+      if (positive > 0) {
+        creditByDivision.set(division, positive);
+        credit += positive;
+      }
+      continue;
+    }
+    const debts = [];
+    for (const item of items) {
+      if ((item.division || partyDivision || null) !== division) continue;
+      if (item.remaining <= 0) continue;
+      const daysOverdue = daysOverdueOf(item.dueDate, item.date);
+      if (daysOverdue <= 0) continue;
+      debts.push({ item, gross: item.remaining, daysOverdue, dueDate: item.dueDate, date: item.date, covered: 0 });
+    }
+    for (const debt of refundDebts) {
+      const debtDate = String(debt.date || '').slice(0, 10) || asOfDate;
+      debts.push({
+        entry: debt, gross: -debt.amount, daysOverdue: daysOverdueOf(debtDate, debtDate),
+        dueDate: debtDate, date: debtDate, covered: 0,
+      });
+    }
+    // Overdue debts first, oldest first; a refund debt not yet overdue is
+    // covered only after every overdue debt, and a not-yet-due invoice is
+    // never reduced here (it stays gross beside the credit column).
+    debts.sort((a, b) => (b.daysOverdue > 0) - (a.daysOverdue > 0)
+      || b.daysOverdue - a.daysOverdue
+      || String(a.dueDate || '').localeCompare(String(b.dueDate || ''))
+      || compareChronological(a, b)
+      || (a.entry ? 1 : 0) - (b.entry ? 1 : 0));
+    for (const debt of debts) {
+      if (positive <= 0) break;
+      debt.covered = Math.min(positive, debt.gross);
+      positive -= debt.covered;
+    }
+    for (const debt of debts) {
+      if (debt.item) {
+        if (debt.covered > 0) {
+          debt.item.grossRemaining = debt.gross;
+          debt.item.creditApplied = debt.covered;
+          debt.item.remaining = debt.gross - debt.covered;
+        }
+        continue;
+      }
+      const entry = debt.entry;
+      const remaining = debt.gross - debt.covered;
+      creditCoveredAdjustments.push({
+        division,
+        date: debt.date,
+        dueDate: debt.date,
+        paymentId: entry.paymentId || null,
+        documentId: entry.documentId || null,
+        sourceKind: entry.sourceKind || 'refundVoucher',
+        total: debt.gross, covered: debt.covered, remaining,
+      });
+      if (remaining <= 0) continue;
+      items.push({
+        kind: 'adjustment',
+        sourceKind: entry.sourceKind || 'refundVoucher',
+        division,
+        documentId: entry.documentId || null,
+        paymentId: entry.paymentId || null,
+        number: entry.number || null,
+        date: debt.date,
+        dueDate: debt.date,
+        total: remaining,
+        grossRemaining: debt.gross,
+        creditApplied: debt.covered,
+        paid: 0,
+        remaining,
+      });
+    }
+    if (positive > 0) {
+      creditByDivision.set(division, positive);
+      credit += positive;
+    }
   }
 
   const buckets = { notDue: 0, d1_7: 0, d8_30: 0, d31_60: 0, d61plus: 0 };
@@ -567,7 +1104,11 @@ export function computeAging({ partyId, role, documents, payments, openingBalanc
   let maxDaysOverdue = 0;
   const detail = [];
   for (const item of items) {
-    if (item.remaining <= 0) continue;
+    // A net-zero item fully covered by unallocated credit stays visible
+    // (remaining 0, grossRemaining/creditApplied set) so allocation
+    // screens can still point the voucher at it; every money reading
+    // sums its remaining, which is zero.
+    if (item.remaining <= 0 && !(item.creditApplied > 0)) continue;
     let dueTime = new Date(`${item.dueDate}T00:00:00Z`).getTime();
     if (!Number.isFinite(dueTime)) {
       // Corrupt dueDate: fall back to the document's own date, then to asOf
@@ -579,66 +1120,326 @@ export function computeAging({ partyId, role, documents, payments, openingBalanc
     const bucket = bucketFor(daysOverdue);
     buckets[bucket] += item.remaining;
     total += item.remaining;
-    if (daysOverdue > 0) {
+    if (daysOverdue > 0 && item.remaining > 0) {
       overdueTotal += item.remaining;
       if (daysOverdue > maxDaysOverdue) maxDaysOverdue = daysOverdue;
     }
     detail.push({ ...item, daysOverdue, bucket });
   }
-  return { buckets, total, overdueTotal, maxDaysOverdue, creditRemaining: Math.max(0, credit), items: detail };
+  // Unallocated credit (a collection not pointed at any invoice) covers the
+  // oldest overdue debt first: «إجمالي المتأخر» must never silently exceed
+  // what is actually due (total - creditRemaining). The gross stays
+  // available, and the credit itself is shown beside the net figure.
+  const overdueGrossTotal = overdueTotal;
+  let creditLeftForOverdue = credit;
+  let netMaxDaysOverdue = 0;
+  for (const item of detail.filter((row) => row.daysOverdue > 0)
+    .sort((a, b) => b.daysOverdue - a.daysOverdue)) {
+    const covered = Math.min(creditLeftForOverdue, item.remaining);
+    creditLeftForOverdue -= covered;
+    if (item.remaining - covered > 0 && item.daysOverdue > netMaxDaysOverdue) {
+      netMaxDaysOverdue = item.daysOverdue;
+    }
+  }
+  overdueTotal = Math.max(0, overdueGrossTotal - credit);
+  maxDaysOverdue = overdueTotal > 0 ? netMaxDaysOverdue : 0;
+  return {
+    buckets, total, overdueTotal, overdueGrossTotal, maxDaysOverdue,
+    creditRemaining: credit, creditByDivision, creditCoveredAdjustments,
+    items: detail, creditContributions, creditSegments,
+  };
+}
+
+// Records grouped by party once, so a per-party whole-party aging runs on
+// that party's own rows instead of rescanning the book per party. The
+// purchase-credit pool is per party+item, so the slice reads the same.
+function groupRecordsByParty(documents, payments, openingBalances) {
+  const group = (rows) => {
+    const map = new Map();
+    for (const row of rows || []) {
+      if (!row || !row.partyId) continue;
+      if (!map.has(row.partyId)) map.set(row.partyId, []);
+      map.get(row.partyId).push(row);
+    }
+    return map;
+  };
+  return {
+    documents: group(documents),
+    payments: group(payments),
+    openingBalances: group(openingBalances),
+  };
+}
+
+// Only the items a party's documents name: a missing item stays missing
+// (its discount notice applies 0), a present one is present.
+function referencedItems(partyDocuments, itemById) {
+  // No item list at all keeps the old reading (no missing-item cap);
+  // an empty list is a book with no items and caps every notice to 0.
+  if (!itemById) return undefined;
+  const partyItems = [];
+  const seen = new Set();
+  for (const document of partyDocuments) {
+    for (const line of document.lines || []) {
+      if (itemById.has(line.itemId) && !seen.has(line.itemId)) {
+        seen.add(line.itemId);
+        partyItems.push(itemById.get(line.itemId));
+      }
+    }
+  }
+  return partyItems;
 }
 
 /**
- * Every party with an open amount past its due date, biggest first.
+ * Party balances split by DOCUMENT division, for a division dashboard: the
+ * same whole-party aging reading, sliced by the division each open item
+ * was booked in, less the party credit booked in that division. Pointed
+ * money and credit documents follow the invoice they settled (so a meds
+ * voucher allocated to a feed invoice lowers the feed figure, exactly as
+ * in the aging report); unpointed money stays in its voucher's division.
+ * The slices sum to computePartyBalances for every party and role. Read
+ * with no as-of cutoff, like the balance itself: a future-dated invoice
+ * is in the balance today and stays in its division's figure.
+ * Returns Map(partyId -> Map(division -> { customer, supplier })).
+ */
+export function computePartyBalancesByDivision({ parties, openingBalances, documents, payments, items }, options = {}) {
+  const byParty = groupRecordsByParty(documents, payments, openingBalances);
+  const documentsByParty = byParty.documents;
+  const paymentsByParty = byParty.payments;
+  const openingsByParty = byParty.openingBalances;
+  const itemById = Array.isArray(items) ? new Map(items.map((item) => [item && item.id, item])) : null;
+  const partyById = new Map((parties || []).map((party) => [party.id, party]));
+  const partyIds = new Set([
+    ...partyById.keys(), ...documentsByParty.keys(),
+    ...paymentsByParty.keys(), ...openingsByParty.keys(),
+  ]);
+  const result = new Map();
+  for (const partyId of partyIds) {
+    const party = partyById.get(partyId);
+    const partyDocuments = documentsByParty.get(partyId) || [];
+    const partyItems = referencedItems(partyDocuments, itemById);
+    const byDivision = new Map();
+    const bucket = (division) => {
+      const key = division || (party && party.division) || null;
+      if (!byDivision.has(key)) byDivision.set(key, { customer: 0, supplier: 0 });
+      return byDivision.get(key);
+    };
+    for (const role of ['customer', 'supplier']) {
+      const aging = computeAging({
+        partyId, role,
+        documents: partyDocuments,
+        payments: paymentsByParty.get(partyId) || [],
+        openingBalances: openingsByParty.get(partyId) || [],
+        items: partyItems,
+        partyDivision: party && party.division,
+        asOf: '9999-12-31',
+      }, options);
+      for (const item of aging.items) bucket(item.division)[role] += item.remaining;
+      for (const [division, amount] of aging.creditByDivision) bucket(division)[role] -= amount;
+    }
+    result.set(partyId, byDivision);
+  }
+  return result;
+}
+
+/**
+ * Every party with an open amount past its due date, biggest first, one row
+ * per party and DOCUMENT division: a legacy moved party's overdue feed
+ * invoices are a feed row even though the party now sits in meds, and a
+ * division reading keeps only that division's items (the aging itself is
+ * still read whole-party, so a cross-division voucher/return has already
+ * reduced the invoice it settled). Unallocated credit nets ONLY where it
+ * was booked: a division's overdue is its own documents less its own
+ * settlements/credit, never silently reduced by another division's
+ * unallocated credit. The consolidated reading is the one place the
+ * party's whole credit nets, so it closes with the party balance.
  * role: 'customer' | 'supplier'.
  */
-export function computeOverdueList({ parties, documents, payments, openingBalances, role, asOf }, options = {}) {
+export function computeOverdueList({ parties, documents, payments, openingBalances, role, asOf, items, division }, options = {}) {
   const rows = [];
+  const byParty = groupRecordsByParty(documents, payments, openingBalances);
+  const itemById = Array.isArray(items) ? new Map(items.map((item) => [item && item.id, item])) : null;
   for (const party of parties || []) {
-    if (role === 'supplier' && !party.isSupplier) continue;
-    if (role === 'customer' && !party.isCustomer) continue;
-    const aging = computeAging({ partyId: party.id, role, documents, payments, openingBalances, asOf }, options);
-    if (!aging.overdueTotal) continue;
-    rows.push({
-      partyId: party.id,
-      name: party.name,
-      division: party.division,
-      amount: aging.overdueTotal,
-      daysLate: aging.maxDaysOverdue,
-      invoices: aging.items.filter((item) => item.daysOverdue > 0),
-    });
+    // No role-flag filter: legacy data with a removed role still owes, and
+    // a party with no movements on this side ages to zero anyway.
+    const partyDocuments = byParty.documents.get(party.id) || [];
+    const aging = computeAging({
+      partyId: party.id, role, asOf,
+      documents: partyDocuments,
+      payments: byParty.payments.get(party.id) || [],
+      openingBalances: byParty.openingBalances.get(party.id) || [],
+      items: referencedItems(partyDocuments, itemById),
+      partyDivision: party.division,
+    }, options);
+    // Unallocated credit covers the oldest overdue items first, so the
+    // list never overstates what is due — but a division reading nets
+    // only that division's own credit slice (exactly as supplier dues
+    // already did); another division's credit must not quietly shrink
+    // this division's overdue. Consolidated nets the whole party credit.
+    const scoped = division && division !== 'consolidated';
+    let creditLeft = scoped
+      ? (aging.creditByDivision.get(division) || 0)
+      : (aging.creditRemaining || 0);
+    const netItems = aging.items
+      .filter((item) => item.daysOverdue > 0)
+      .filter((item) => !scoped || (item.division || party.division || null) === division)
+      .sort((a, b) => b.daysOverdue - a.daysOverdue)
+      .map((item) => {
+        const covered = Math.min(creditLeft, item.remaining);
+        creditLeft -= covered;
+        return { ...item, remaining: item.remaining - covered };
+      })
+      .filter((item) => item.remaining > 0);
+    const byDivision = new Map();
+    for (const item of netItems) {
+      const itemDivision = item.division || party.division || null;
+      if (division && division !== 'consolidated' && itemDivision !== division) continue;
+      if (!byDivision.has(itemDivision)) {
+        byDivision.set(itemDivision, {
+          partyId: party.id, name: party.name, division: itemDivision,
+          amount: 0, daysLate: 0, invoices: [],
+        });
+      }
+      const row = byDivision.get(itemDivision);
+      row.amount += item.remaining;
+      row.daysLate = Math.max(row.daysLate, item.daysOverdue);
+      row.invoices.push(item);
+    }
+    rows.push(...byDivision.values());
   }
   rows.sort((a, b) => b.amount - a.amount);
   return rows;
 }
 
 /**
- * Supplier invoices due within the next `withinDays` days (not yet due), and the
- * overdue ones, from each invoice's dueDate.
+ * The customers/suppliers list rows for one division (or consolidated):
+ * balance and overdue by DOCUMENT division, the same slice the aging
+ * report and the division dashboard read. A party that now sits in meds
+ * but owes on feed invoices is a feed row here with the feed balance —
+ * filtering by the party's current division hid that debt from feed and
+ * showed the whole book on meds. A party of the division itself stays
+ * listed even with no movements yet, and a settled party with movements
+ * booked in the division stays listed at zero. Consolidated keeps one
+ * row per party at the whole balance. The Excel export reads these same
+ * rows, so screen and file can never disagree.
+ * Returns [{ party, division, balance, overdue, lastActivity }].
  */
-export function computeSupplierDues({ parties, documents, payments, openingBalances, asOf, withinDays = 7 }, options = {}) {
+export function partyDivisionListRows({
+  parties, documents, payments, openingBalances, items, division, role, asOf, partyBalances,
+}, options = {}) {
+  const consolidated = !division || division === 'consolidated';
+  const roleTypes = role === 'supplier'
+    ? ['purchase', 'purchaseReturn', 'purchaseCredit'] : ['sale', 'saleReturn', 'compensation'];
+  const byDivision = computePartyBalancesByDivision(
+    { parties, documents, payments, openingBalances, items }, options);
+  const overdueByParty = new Map();
+  for (const row of computeOverdueList({
+    parties, documents, payments, openingBalances, items, role, asOf,
+    division: consolidated ? 'consolidated' : division,
+  }, options)) {
+    overdueByParty.set(row.partyId, (overdueByParty.get(row.partyId) || 0) + row.amount);
+  }
+  const documentById = new Map((documents || []).map((document) => [document.id, document]));
+  const rows = [];
+  for (const party of parties || []) {
+    const hasRole = role === 'supplier' ? party.isSupplier : party.isCustomer;
+    const sideMovements = (documents || []).some((doc) => doc.partyId === party.id && roleTypes.includes(doc.type))
+      || (payments || []).some((pay) => pay.partyId === party.id && pay.role === role)
+      || (openingBalances || []).some((row) => row.partyId === party.id && row.role === role);
+    // Legacy data where a role was removed under movements: the balance
+    // must stay visible in its list, never hidden by the missing flag.
+    if (!hasRole && !sideMovements) continue;
+    const slices = byDivision.get(party.id) || new Map();
+    const whole = partyBalances && partyBalances.get(party.id);
+    const balance = consolidated
+      ? (whole ? whole[role] : [...slices.values()].reduce((sum, entry) => sum + entry[role], 0))
+      : ((slices.get(division) || {})[role] || 0);
+    const overdue = overdueByParty.get(party.id) || 0;
+    if (!consolidated && (party.division !== division || !hasRole)) {
+      const bookedHere = (documents || []).some((doc) => doc.partyId === party.id
+        && roleTypes.includes(doc.type) && (doc.division || party.division) === division)
+        || (openingBalances || []).some((row) => row.partyId === party.id && row.role === role
+          && (row.division || party.division) === division)
+        || (payments || []).some((pay) => pay.partyId === party.id && pay.role === role
+          && ((pay.division || party.division) === division
+            || (pay.allocations || []).some((allocation) => {
+              const target = allocation && documentById.get(allocation.documentId);
+              return target && (target.division || party.division) === division;
+            })));
+      if (!bookedHere && !balance && !overdue) continue;
+    }
+    rows.push({
+      party,
+      division: consolidated ? party.division : division,
+      balance,
+      overdue,
+      lastActivity: whole ? whole.lastActivity : null,
+    });
+  }
+  rows.sort((a, b) => Math.abs(b.balance) - Math.abs(a.balance));
+  return rows;
+}
+
+/**
+ * Supplier amounts due within the next `withinDays` days (not yet due), and
+ * the overdue ones, from each open item's dueDate: purchase invoices, the
+ * opening balance (due the day it was struck) and refund debt (due the day
+ * the money was handed back) — everything the supplier balance is made of,
+ * not invoices alone.
+ */
+export function computeSupplierDues({ parties, documents, payments, openingBalances, asOf, withinDays = 7, items, division }, options = {}) {
   const asOfTime = new Date(`${asOf}T00:00:00Z`).getTime();
   const soon = [];
   const overdue = [];
+  const byParty = groupRecordsByParty(documents, payments, openingBalances);
+  const itemById = Array.isArray(items) ? new Map(items.map((item) => [item && item.id, item])) : null;
   for (const party of parties || []) {
-    if (!party.isSupplier) continue;
-    const aging = computeAging({ partyId: party.id, role: 'supplier', documents, payments, openingBalances, asOf }, options);
+    // As above: a removed supplier flag must not hide due invoices.
+    const partyDocuments = byParty.documents.get(party.id) || [];
+    const aging = computeAging({
+      partyId: party.id, role: 'supplier', asOf,
+      documents: partyDocuments,
+      payments: byParty.payments.get(party.id) || [],
+      openingBalances: byParty.openingBalances.get(party.id) || [],
+      items: referencedItems(partyDocuments, itemById),
+      partyDivision: party.division,
+    }, options);
+    const candidates = [];
     for (const item of aging.items) {
-      if (item.kind !== 'document') continue;
+      const itemDivision = item.division || party.division || null;
+      if (division && division !== 'consolidated' && itemDivision !== division) continue;
       const dueTime = new Date(`${item.dueDate}T00:00:00Z`).getTime();
       const daysLeft = Number.isFinite(dueTime) ? Math.floor((dueTime - asOfTime) / DAY_MS) : 0;
-      const row = {
+      candidates.push({
         partyId: party.id,
         name: party.name,
-        division: party.division,
+        division: itemDivision,
+        kind: item.kind,
+        // What the amount IS, so an alert never calls an opening balance
+        // or a refund debt an invoice.
+        label: item.kind === 'opening' ? 'رصيد افتتاحي'
+          : item.kind === 'adjustment' ? 'دين رد نقدي' : '',
         number: item.number,
         documentId: item.documentId,
         dueDate: item.dueDate,
         daysLeft,
         amount: item.remaining,
-      };
-      if (daysLeft < 0) overdue.push(row);
-      else if (daysLeft <= withinDays) soon.push(row);
+      });
+    }
+    // Unallocated credit covers the oldest-due invoices first, so the
+    // dues lists never read gross while the supplier balance netted the
+    // credit away. A division reading nets that division's credit slice,
+    // tying to the aging slice; consolidated nets the whole credit.
+    let creditLeft = division && division !== 'consolidated'
+      ? (aging.creditByDivision.get(division) || 0)
+      : (aging.creditRemaining || 0);
+    candidates.sort((a, b) => a.daysLeft - b.daysLeft);
+    for (const row of candidates) {
+      const covered = Math.min(creditLeft, row.amount);
+      creditLeft -= covered;
+      row.amount -= covered;
+      if (row.amount <= 0) continue;
+      if (row.daysLeft < 0) overdue.push(row);
+      else if (row.daysLeft <= withinDays) soon.push(row);
     }
   }
   soon.sort((a, b) => a.daysLeft - b.daysLeft);
@@ -820,6 +1621,9 @@ export function buildStatement({ partyId, role, documents, payments, openingBala
   const wanted = role === 'supplier'
     ? ['purchase', 'purchaseReturn', 'purchaseCredit']
     : ['sale', 'saleReturn', 'compensation'];
+  const creditApplied = role === 'supplier'
+    ? purchaseCreditApplied({ documents, items })
+    : null;
   for (const document of documents || []) {
     if (document.partyId !== partyId || !wanted.includes(document.type)) continue;
     const totals = computeDocumentTotals(document);
@@ -831,14 +1635,26 @@ export function buildStatement({ partyId, role, documents, payments, openingBala
         if (paidNow) push({ date: document.date, kind: 'paidNow', refId: document.id, number: document.number, label: 'paidNow', debit: 0, credit: paidNow }, document);
       } else {
         push({ date: document.date, kind: 'document', refId: document.id, number: document.number, documentType: document.type, label: document.type, debit: 0, credit: totals.total, details }, document);
-        if (paidNow) push({ date: document.date, kind: 'paidNow', refId: document.id, number: document.number, label: 'refundPaid', debit: paidNow, credit: 0 }, document);
+        // Only a real sale return hands cash back. A legacy compensation
+        // carrying paidNow never moved the party balance (balanceEffect
+        // ignores it), so a paidNow row here made the statement disagree
+        // with the balance by exactly that amount.
+        if (paidNow && document.type === 'saleReturn') push({ date: document.date, kind: 'paidNow', refId: document.id, number: document.number, label: 'refundPaid', debit: paidNow, credit: 0 }, document);
       }
     } else if (document.type === 'purchase') {
       push({ date: document.date, kind: 'document', refId: document.id, number: document.number, documentType: document.type, label: 'purchase', debit: 0, credit: totals.total, details }, document);
       if (paidNow) push({ date: document.date, kind: 'paidNow', refId: document.id, number: document.number, label: 'paidNow', debit: paidNow, credit: 0 }, document);
     } else {
-      push({ date: document.date, kind: 'document', refId: document.id, number: document.number, documentType: document.type, label: document.type, debit: totals.total, credit: 0, details }, document);
-      if (paidNow) push({ date: document.date, kind: 'paidNow', refId: document.id, number: document.number, label: 'refundReceived', debit: 0, credit: paidNow }, document);
+      // A discount notice debits the supplier by what APPLIED, not what was
+      // written: a legacy excess notice must not drive the statement negative.
+      const debit = document.type === 'purchaseCredit'
+        ? (creditApplied.get(document.id) || { total: 0 }).total
+        : totals.total;
+      push({ date: document.date, kind: 'document', refId: document.id, number: document.number, documentType: document.type, label: document.type, debit, credit: 0, details }, document);
+      // Same rule on the supplier side: only a purchase return refunds cash
+      // now; a legacy discount notice carrying paidNow never moved the
+      // balance, so it gets no paidNow row on the statement either.
+      if (paidNow && document.type === 'purchaseReturn') push({ date: document.date, kind: 'paidNow', refId: document.id, number: document.number, label: 'refundReceived', debit: 0, credit: paidNow }, document);
     }
   }
   for (const payment of payments || []) {
@@ -856,11 +1672,11 @@ export function buildStatement({ partyId, role, documents, payments, openingBala
     const moved = reduces ? amount + discount : amount;
     const cheque = isChequePayment(payment) ? payment.cheque : null;
     const label = cheque
-      ? (counts ? (payment.direction === 'in' ? 'chequeReceived' : 'chequeIssued') : `cheque.${cheque.status}`)
+      ? (counts ? (payment.direction === 'in' ? 'chequeReceived' : 'chequeIssued') : `cheque.${chequeStatus(payment)}`)
       : (payment.direction === 'in' ? 'collection' : 'payment');
     if (!counts) {
       // A bounced or cancelled cheque is shown for the record but moves nothing.
-      push({ date: payment.date, kind: 'chequeVoid', refId: payment.id, label, debit: 0, credit: 0, chequeNumber: cheque ? cheque.number : '', chequeStatus: cheque ? cheque.status : '' }, payment);
+      push({ date: payment.date, kind: 'chequeVoid', refId: payment.id, label, debit: 0, credit: 0, chequeAmount: amount, chequeNumber: cheque ? cheque.number : '', chequeStatus: cheque ? chequeStatus(payment) : '' }, payment);
       continue;
     }
     if (isCredit) {
@@ -885,13 +1701,38 @@ export function buildStatement({ partyId, role, documents, payments, openingBala
  * «الرصيد السابق» on a printed invoice is historical: movements that happen after
  * the document never change it, unlike recomputing today's balance without it.
  */
-export function movementHistoricalBalance({ partyId, role, refId, documents, payments, openingBalances }, options = {}) {
-  const rows = buildStatement({ partyId, role, documents, payments, openingBalances }, options);
+export function movementHistoricalBalance({ partyId, role, refId, documents, payments, openingBalances, items }, options = {}) {
+  const rows = buildStatement({ partyId, role, documents, payments, openingBalances, items }, options);
   const own = rows.filter((row) => row.refId === refId);
   if (!own.length) return null;
   const firstAt = rows.indexOf(own[0]);
-  const previous = firstAt > 0 ? rows[firstAt - 1].balanceAfter : 0;
-  const current = own[own.length - 1].balanceAfter;
+  const lastAt = rows.indexOf(own[own.length - 1]);
+  // The statement values a discount notice at its FINAL applied amount, so
+  // its running balance is today's reading, not the day's. «الرصيد السابق»
+  // must be the balance as it stood then: a notice stranded by a later
+  // return still counted in full before that return. Revalue notice rows
+  // at the applied amount of the chronology up to the movement (before it
+  // for `previous`, through it for `current`); every other row stands.
+  const target = (documents || []).find((row) => row && row.id === refId)
+    || (payments || []).find((row) => row && row.id === refId)
+    || { id: refId, date: own[0].date, createdAt: own[0].createdAt };
+  const appliedBefore = role === 'supplier'
+    ? purchaseCreditApplied({ documents, items, beforeDocument: target }) : null;
+  const appliedThrough = role === 'supplier'
+    ? purchaseCreditApplied({ documents, items, throughDocument: target }) : null;
+  const balanceUpTo = (endIndex, appliedMap) => {
+    let balance = 0;
+    for (let index = 0; index <= endIndex; index += 1) {
+      const row = rows[index];
+      const debit = row.documentType === 'purchaseCredit' && appliedMap
+        ? (appliedMap.get(row.refId) || { total: 0 }).total
+        : row.debit;
+      balance += role === 'supplier' ? row.credit - debit : debit - row.credit;
+    }
+    return balance;
+  };
+  const previous = firstAt > 0 ? balanceUpTo(firstAt - 1, appliedBefore) : 0;
+  const current = balanceUpTo(lastAt, appliedThrough);
   return { previous, current, side: role };
 }
 

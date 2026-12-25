@@ -22,16 +22,41 @@ function fnv(text) {
  * Every synced record gets one outbox row (existing pending rows are left alone).
  * Untouched default settings rows are skipped: they are not this device's data.
  */
-export async function enqueueAllRecords(db, store) {
+export async function enqueueAllRecords(db, store, options = {}) {
+  // A monotonic seed-attempt counter in meta: the SECOND re-verification
+  // must not rebuild the first retry's batch id. Rows acknowledged by the
+  // first retry are gone from the outbox, so deriving attempt from the
+  // queued rows alone restarted at 1 and the server answered the second
+  // retry from the first retry's stored result without re-checking.
+  let retryAttempt = 0;
+  if (options.retry) {
+    const row = await db.get('meta', 'seedAttempt');
+    retryAttempt = (Number(row && row.value) || 0) + 1;
+    await db.put('meta', { key: 'seedAttempt', value: retryAttempt });
+  }
   const existing = await db.getAll('outbox');
-  const pending = new Set(existing.filter((row) => !row.rejected).map((row) => `${row.store}\u0000${row.recordId}`));
+  const byKey = new Map(existing.map((row) => [`${row.store}\u0000${row.recordId}`, row]));
   const rows = [];
   for (const storeName of SYNCED_STORES) {
     const records = await db.getAll(storeName);
     for (const record of records) {
       if (storeName === 'settings' && isDefaultSettings(record)) continue;
-      if (pending.has(`${storeName}\u0000${record.id}`)) continue;
-      rows.push(store.outboxRow(storeName, record, record.deletedAt ? 'delete' : 'put'));
+      const queued = byKey.get(`${storeName}\u0000${record.id}`);
+      if (queued && !queued.rejected) {
+        // A re-seed after a failed verification is a NEW attempt, not a replay of
+        // the batch the server already judged: bump `attempt` on rows still
+        // queued so batchIdFor() cannot reproduce the original batch id and
+        // the server cannot answer from its stored result without re-checking.
+        if (options.retry) rows.push({ ...queued, attempt: Math.max((Number(queued.attempt) || 0) + 1, retryAttempt) });
+        continue;
+      }
+      const row = store.outboxRow(storeName, record, record.deletedAt ? 'delete' : 'put');
+      // Re-queueing a rejected (or previously acknowledged but missing) record
+      // must also move the attempt forward for the same reason: a fresh row
+      // with attempt 0 and the record's old `at` rebuilds the original batch
+      // id byte for byte, and the stored replay would refuse it forever.
+      if (queued || options.retry) row.attempt = Math.max((Number(queued && queued.attempt) || 0) + 1, retryAttempt);
+      rows.push(row);
     }
   }
   if (rows.length) await db.putMany('outbox', rows);
@@ -135,8 +160,8 @@ export async function verifySeeded(db, session, options = {}) {
 }
 
 /** Uploads everything this device holds, then verifies it against the server. */
-export async function seedDevice({ db, store, engine, session, onProgress, exact }) {
-  const enqueued = await enqueueAllRecords(db, store);
+export async function seedDevice({ db, store, engine, session, onProgress, exact, retry }) {
+  const enqueued = await enqueueAllRecords(db, store, { retry: retry === true });
   if (onProgress) onProgress({ phase: 'enqueue', enqueued });
   const pushed = await engine.pushAll(session, { onProgress });
   const verification = await verifySeeded(db, session, { exact: exact !== false });

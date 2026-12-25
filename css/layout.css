@@ -124,6 +124,11 @@
   color: var(--color-warning);
 }
 
+.status-pill[data-state='rejected'] {
+  background: var(--color-negative-weak);
+  color: var(--color-negative);
+}
+
 .status-pill[data-state='error'] {
   background: var(--color-negative-weak);
   color: var(--color-negative);

@@ -11,12 +11,16 @@
 
 import { el, card, pageHeader, emptyState, listRow, button, tabs } from '../components.js';
 import { confirmSheet } from '../sheet.js';
-import { t } from '../../i18n/ar.js';
+import { t, hasKey } from '../../i18n/ar.js';
 import * as api from '../../sync/api.js';
 import { getSession } from '../../auth/session.js';
 import { toast } from '../toast.js';
 import { dateTime } from '../format.js';
-import { listRejected, retryRejected, discardRejected, discardAllRejected } from '../../sync/outbox.js';
+import { listRejected } from '../../sync/outbox.js';
+import { pullOutcomeToast } from '../../sync/engine.js';
+import { rejectedReasonText } from '../../sync/status.js';
+
+export { rejectedReasonText };
 import { navigate } from '../../router.js';
 
 export const MILESTONE = 2;
@@ -172,9 +176,9 @@ async function restoreVersion({ ctx, store, conflict, which }) {
       toast(t('conflicts.restoreRefusedStock', shortage.params || {}), { tone: 'error', duration: 8000 });
     } else if (errors.length) {
       const first = errors[0];
-      toast(t(first.code, { ...(first.params || {}), line: Number.isInteger(first.index) ? first.index + 1 : '' }), { tone: 'error', duration: 8000 });
+      toast(hasKey(first.code) ? t(first.code, { ...(first.params || {}), line: Number.isInteger(first.index) ? first.index + 1 : '' }) : t('conflicts.errorHint'), { tone: 'error', duration: 8000 });
     } else {
-      toast(t((error && error.code) || 'conflicts.errorHint'), { tone: 'error' });
+      toast(t(error && error.code && hasKey(error.code) ? error.code : 'conflicts.errorHint'), { tone: 'error' });
     }
     return;
   }
@@ -190,15 +194,23 @@ async function restoreVersion({ ctx, store, conflict, which }) {
 }
 
 /**
- * «إغلاق الكل» on the rejected tab: discards every rejected row in one pass, then runs ONE full
- * re-pull so the device holds the server's copy again. It refuses to run while a sync is in
- * flight, so it can never race a push that is still deciding those rows.
+ * The honest toast after one of those actions: the action's own success
+ * message only when the pull actually completed; a blocked or incomplete
+ * pull warns with its reason instead (3.3.27).
  */
-async function dismissAllRejected({ ctx, store, app, count }) {
-  if (app && app.engine && app.engine.state && app.engine.state.running) {
-    toast(t('conflicts.syncBusy'), { tone: 'warning' });
-    return;
-  }
+function toastPullOutcome(outcome, successKey, params) {
+  const notice = pullOutcomeToast(outcome);
+  toast(t(notice.tone === 'success' ? successKey : notice.key, params), { tone: notice.tone });
+}
+
+/**
+ * «إغلاق الكل» on the rejected tab. Discard + verification re-pull run as
+ * ONE operation under the engine's single sync lock, so they can never race
+ * a push that is still deciding those rows — they queue behind it instead.
+ * Nothing discarded (the rows changed under us) is a warning, never the
+ * success message with a zero count.
+ */
+async function dismissAllRejected({ ctx, app, count }) {
   const confirmed = await confirmSheet({
     title: t('conflicts.dismissAllRejectedTitle'),
     message: t('conflicts.dismissAllRejectedConfirm', { count }),
@@ -206,17 +218,17 @@ async function dismissAllRejected({ ctx, store, app, count }) {
     tone: 'danger',
   });
   if (!confirmed) return;
-  if (app && app.engine && app.engine.state && app.engine.state.running) {
-    toast(t('conflicts.syncBusy'), { tone: 'warning' });
+  if (!app || !app.engine || !app.engine.discardAllRejectedAndRepull) {
+    toast(t('conflicts.errorHint'), { tone: 'warning' });
     return;
   }
-  const discarded = await discardAllRejected(store.db);
-  try {
-    if (app && app.engine) await app.engine.fullRepull();
-  } catch {
-    /* the pull reports its own failure through the status pill */
+  const { discarded, outcome } = await app.engine.discardAllRejectedAndRepull();
+  if (!discarded) {
+    toast(t('conflicts.syncBusy'), { tone: 'warning' });
+    ctx.rerender();
+    return;
   }
-  toast(t('conflicts.dismissAllRejectedDone', { count: discarded }), { tone: 'success' });
+  toastPullOutcome(outcome, 'conflicts.dismissAllRejectedDone', { count: discarded });
   ctx.rerender();
 }
 
@@ -233,7 +245,7 @@ async function renderRejected({ container, ctx, store, app }) {
       button({
         label: t('conflicts.dismissAllRejected'),
         tone: 'danger',
-        onClick: () => dismissAllRejected({ ctx, store, app, count: rows.length }),
+        onClick: () => dismissAllRejected({ ctx, app, count: rows.length }),
       })));
   }
   for (const row of rows) {
@@ -244,9 +256,21 @@ async function renderRejected({ container, ctx, store, app }) {
         label: t('conflicts.retry'),
         tone: 'primary',
         onClick: async () => {
-          await retryRejected(store.db, row.id);
-          if (app && app.engine) app.engine.noteChange();
-          toast(t('conflicts.retryQueued'), { tone: 'success' });
+          // Retry under the engine's single lock: a pull-side row re-pulls,
+          // a push-side row is un-flagged and queued. A row that is no
+          // longer rejected was NOT retried and must not toast success.
+          if (!app || !app.engine || !app.engine.retryRejectedAndRepull) {
+            toast(t('conflicts.errorHint'), { tone: 'warning' });
+            return;
+          }
+          const { retried, outcome } = await app.engine.retryRejectedAndRepull(row.id);
+          if (!retried) {
+            toast(t('conflicts.syncBusy'), { tone: 'warning' });
+          } else if (outcome) {
+            toastPullOutcome(outcome, 'conflicts.retryQueued');
+          } else {
+            toast(t('conflicts.retryQueued'), { tone: 'success' });
+          }
           ctx.rerender();
         },
       }),
@@ -254,19 +278,25 @@ async function renderRejected({ container, ctx, store, app }) {
         label: t('conflicts.ignoreAndPull'),
         tone: 'ghost',
         onClick: async () => {
-          await discardRejected(store.db, row.id);
-          try {
-            if (app && app.engine) await app.engine.fullRepull();
-          } catch {
-            /* the pull reports its own failure through the status pill */
+          // Discard + re-pull as one locked operation. discarded:false (a
+          // newer pending edit replaced the row) is a warning, never
+          // «تم التجاهل وتم سحب نسخة السيرفر».
+          if (!app || !app.engine || !app.engine.discardRejectedAndRepull) {
+            toast(t('conflicts.errorHint'), { tone: 'warning' });
+            return;
           }
-          toast(t('conflicts.ignored'), { tone: 'success' });
+          const { discarded, outcome } = await app.engine.discardRejectedAndRepull(row.id);
+          if (!discarded) {
+            toast(t('conflicts.syncBusy'), { tone: 'warning' });
+          } else {
+            toastPullOutcome(outcome, 'conflicts.ignored');
+          }
           ctx.rerender();
         },
       }));
     container.appendChild(card({
       title: `${storeLabel(row.store)} · ${label}`,
-      subtitle: t('conflicts.rejectedReason', { reason: t(`conflicts.reasons.${String(row.reason || '').split(':')[0]}`) === `conflicts.reasons.${String(row.reason || '').split(':')[0]}` ? String(row.reason || '') : t(`conflicts.reasons.${String(row.reason || '').split(':')[0]}`) }),
+      subtitle: t('conflicts.rejectedReason', { reason: rejectedReasonText(row) }),
       children: el('div', { class: 'stack' },
         el('p', { class: 'muted' }, row.rejectedAt ? dateTime(row.rejectedAt) : ''),
         actions),

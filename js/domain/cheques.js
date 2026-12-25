@@ -30,7 +30,13 @@ export const CHEQUE_BALANCE_MODES = ['receipt', 'clearing'];
 export const CHEQUE_ACTIONS = ['clear', 'bounce', 'cancel', 'undo'];
 
 export function isChequePayment(payment) {
-  return Boolean(payment && payment.method === 'cheque' && payment.cheque && payment.cheque.status);
+  return Boolean(payment && payment.method === 'cheque' && payment.cheque);
+}
+
+/** A legacy cheque with no status recorded reads as pending everywhere. */
+export function chequeStatus(payment) {
+  const status = payment && payment.cheque ? payment.cheque.status : null;
+  return CHEQUE_STATUSES.includes(status) ? status : 'pending';
 }
 
 export function chequeOf(payment) {
@@ -44,7 +50,7 @@ export function normaliseChequeMode(mode) {
 /** Does this payment still move the party's balance, given the cheque setting? */
 export function chequeCountsForParty(payment, mode) {
   if (!isChequePayment(payment)) return true;
-  const status = payment.cheque.status;
+  const status = chequeStatus(payment);
   if (status === 'bounced' || status === 'cancelled') return false;
   if (normaliseChequeMode(mode) === 'clearing') return status === 'cleared';
   return status === 'pending' || status === 'cleared';
@@ -99,7 +105,7 @@ const ALLOWED_TRANSITIONS = {
 export function applyChequeAction(payment, { action, date, accountId } = {}) {
   if (!isChequePayment(payment)) return { ok: false, error: 'cheque.missing' };
   const cheque = { ...payment.cheque };
-  const current = cheque.status;
+  const current = chequeStatus(payment);
   if (action === 'clear') {
     if (current !== 'pending') return { ok: false, error: 'cheque.notPending' };
     if (!accountId) return { ok: false, error: 'validation.accountRequired' };
@@ -151,7 +157,13 @@ export function applyChequeAction(payment, { action, date, accountId } = {}) {
 }
 
 export function chequeStatusLabelKey(status) {
-  return `cheque.status.${status}`;
+  // Missing status (undefined, null or empty) is the legacy pending
+  // cheque; an unknown stored code is named unknown on every screen and
+  // paper — never a raw code, never a silent «pending» lie, and the
+  // cheque actions still work on it (chequeStatus reads it pending for
+  // the balance, and the first action writes a known status).
+  if (status === undefined || status === null || status === '') return 'cheque.status.pending';
+  return CHEQUE_STATUSES.includes(status) ? `cheque.status.${status}` : 'cheque.status.unknown';
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -171,7 +183,7 @@ export function chequeAlerts(payments, asOf, { withinDays = 7 } = {}) {
   const result = { received: { dueSoon: [], overdue: [] }, issued: { dueSoon: [], overdue: [] } };
   if (todayNumber === null) return result;
   for (const payment of payments || []) {
-    if (!isChequePayment(payment) || payment.cheque.status !== 'pending') continue;
+    if (!isChequePayment(payment) || chequeStatus(payment) !== 'pending') continue;
     const due = dayNumber(payment.cheque.dueDate);
     if (due === null) continue;
     const daysLeft = due - todayNumber;

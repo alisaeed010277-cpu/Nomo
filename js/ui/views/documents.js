@@ -12,10 +12,10 @@ import { t } from '../../i18n/ar.js';
 import { money, qty, qtyPlain, date as fmtDate, today, addDays, digits } from '../format.js';
 import {
   el, frag, clear, pageHeader, card, button, iconButton, field, textInput, numberInput, textArea,
-  searchSelect, emptyState, chip, dataTable, segmented, sectionTitle, inlineError, printBlock, afterSave,
+  searchSelect, emptyState, chip, dataTable, segmented, sectionTitle, inlineError, printBlock, afterSave, consumeNewRoute,
   dateInput, monthInput,
 } from '../components.js';
-import { openSheet, confirmSheet, closeTopSheet, closeSheetSilently, setUnsaved, requirePasswordSheet, EDIT_DELETE_PASSWORD } from '../sheet.js';
+import { openSheet, confirmSheet, setUnsaved, sheetDepth, requirePasswordSheet, EDIT_DELETE_PASSWORD } from '../sheet.js';
 import { buildInvoicePlan, documentTitle } from '../../docs/documents.js';
 import { openDocumentPreview } from '../../docs/preview.js';
 import { documentFileName } from '../../docs/files.js';
@@ -126,6 +126,18 @@ export async function renderList(ctx, { types, listKey = 'sales' }) {
     clear(listNode);
     const rows = filtered();
     if (rows.length === 0) {
+      // A search or a date range that matched nothing is not an empty book:
+      // «لا توجد فواتير مبيعات / ابدأ بإنشاء أول فاتورة» over existing
+      // invoices misleads on every list this view serves — sales, purchases,
+      // both returns and both compensations. The empty-book state (naming
+      // the active type) is only for no search and no date filter at all.
+      if (state.search.trim() !== '' || state.from || state.to) {
+        listNode.appendChild(emptyState({
+          title: t('common.noResults'),
+          hint: t(state.from || state.to ? 'common.noResultsFilterHint' : 'common.noResultsHint'),
+        }));
+        return;
+      }
       listNode.appendChild(emptyState({
         title: typeText('empty'),
         hint: t('documents.emptyHint', { noun: nounOne(activeType()) }),
@@ -299,12 +311,26 @@ export async function renderList(ctx, { types, listKey = 'sales' }) {
   renderRows();
 
   if (route.id === 'new') {
+    consumeNewRoute(ctx);
     openEditor(ctx, { type: activeType() });
   }
 }
 
 /** The document editor sheet. */
-export async function openEditor(ctx, { type, existing, division }) {
+let editorOpening = false;
+export async function openEditor(ctx, { type, existing, division, reuseHistoryEntry }) {
+  // Double-tap on «جديد» (or edit) while the dataset loads must not stack
+  // two editors: the second call is dropped until the first sheet is open.
+  if (editorOpening) return;
+  editorOpening = true;
+  try {
+    return await openEditorInner(ctx, { type, existing, division, reuseHistoryEntry });
+  } finally {
+    editorOpening = false;
+  }
+}
+
+async function openEditorInner(ctx, { type, existing, division, reuseHistoryEntry }) {
   const { store } = ctx;
   const targetDivision = division || (existing ? existing.division : (ctx.route.division === 'consolidated' ? DIVISION_IDS[0] : ctx.route.division));
   const dataset = await store.loadDataset();
@@ -324,6 +350,9 @@ export async function openEditor(ctx, { type, existing, division }) {
   const settings = await store.settings();
 
   const draft = {
+    // The rev this editor opened at: updateDocument refuses a stale save
+    // (another tab saved first) instead of overwriting it silently.
+    ...(existing ? { rev: existing.rev } : {}),
     type: docType,
     division: targetDivision,
     partyId: existing ? existing.partyId : null,
@@ -368,9 +397,13 @@ export async function openEditor(ctx, { type, existing, division }) {
   const totalsNode = el('div', { class: 'totals-bar' });
   const linesNode = el('div', { class: 'stack' });
 
-  const parties = dataset.parties.filter((party) => party.division === draft.division && (isPurchaseSide ? party.isSupplier : party.isCustomer));
-  const items = dataset.items.filter((item) => item.division === draft.division && item.active !== false);
-  const accounts = dataset.accounts.filter((account) => account.division === 'shared' || account.division === draft.division);
+  const parties = dataset.parties.filter((party) => party.division === draft.division
+    && ((isPurchaseSide ? party.isSupplier : party.isCustomer) || party.id === draft.partyId));
+  const lineItemIds = new Set(draft.lines.map((line) => line.itemId));
+  const items = dataset.items.filter((item) => item.division === draft.division
+    && (item.active !== false || lineItemIds.has(item.id)));
+  const accounts = dataset.accounts.filter((account) => (account.division === 'shared' || account.division === draft.division) && (account.active !== false || account.id === draft.paidAccountId));
+  const accountItems = () => accountsForMethod(accounts, draft.paidMethod).map((account) => ({ value: account.id, label: account.name, sub: t(`accounts.${account.kind}`) }));
 
   const partyPicker = searchSelect({
     items: parties.map((party) => ({
@@ -394,11 +427,7 @@ export async function openEditor(ctx, { type, existing, division }) {
   });
 
   const accountPicker = searchSelect({
-    items: accountsForMethod(accounts, draft.paidMethod).map((account) => ({
-      value: account.id,
-      label: account.name,
-      sub: t(`accounts.${account.kind}`),
-    })),
+    items: accountItems(),
     value: draft.paidAccountId,
     placeholder: t('documents.chooseAccount'),
     title: t('documents.paidAccount'),
@@ -414,7 +443,7 @@ export async function openEditor(ctx, { type, existing, division }) {
     clear(totalsNode);
     totalsNode.appendChild(el('div', { class: 'totals-bar__row' },
       el('span', {}, t('documents.subtotal')),
-      el('strong', {}, money(totals.subtotal))));
+      el('strong', {}, money(totals.subtotal + totals.lineDiscountTotal))));
     if (totals.discountTotal) {
       totalsNode.appendChild(el('div', { class: 'totals-bar__row' },
         el('span', {}, t('documents.discount')),
@@ -431,6 +460,28 @@ export async function openEditor(ctx, { type, existing, division }) {
         el('span', {}, t('documents.remaining')),
         el('strong', {}, money(totals.total - draft.paidNow))));
     }
+    // Visible BEFORE saving, not only as a toast after it: a discount or a
+    // paid-now beyond the total, and a zero-price line, are usually typing
+    // slips. They warn, they never block a genuine advance or gift line.
+    const liveWarnings = [];
+    if (draft.invoiceDiscount && draft.invoiceDiscount.type === 'amount'
+      && Number.isInteger(draft.invoiceDiscount.value)
+      && draft.invoiceDiscount.value > totals.subtotal && totals.subtotal >= 0
+      && draft.lines.some((line) => line.itemId)) {
+      liveWarnings.push(t('validation.discountExceedsTotal'));
+    }
+    if (draft.paidNow && draft.paidNow > totals.total) {
+      liveWarnings.push(t('validation.paidNowExceedsTotal'));
+    }
+    draft.lines.forEach((line, index) => {
+      if (!line.itemId || line.unitPrice !== 0) return;
+      const item = items.find((row) => row.id === line.itemId);
+      liveWarnings.push(t('validation.zeroPrice', { line: digits(String(index + 1)), item: item ? item.name : '' }));
+    });
+    for (const warning of liveWarnings) {
+      totalsNode.appendChild(el('div', { class: 'totals-bar__row totals-bar__row--warning' },
+        el('span', {}, warning)));
+    }
   }
 
   function renderLines() {
@@ -445,7 +496,7 @@ export async function openEditor(ctx, { type, existing, division }) {
         items: items.map((row) => ({
           value: row.id,
           label: itemDisplayName(row),
-          sub: `${row.baseUnit}${row.tracksStock === false ? ` · ${t('items.noStock')}` : ''}`,
+          sub: `${row.baseUnit}${row.tracksStock === false ? ` · ${t('items.noStock')}` : ''}${row.active === false ? ` · ${t('common.disabled')}` : ''}`,
           meta: money((isPurchaseSide ? (lastPurchasePrice(row) || row.defaultCost) : row.defaultSalePrice) || 0),
         })),
         value: line.itemId,
@@ -473,6 +524,10 @@ export async function openEditor(ctx, { type, existing, division }) {
           draft.lines.splice(index, 1);
           renderLines();
           updateTotals();
+          // Deleting a line alone is a draft edit with no input/change
+          // event: mark it, or × dropped the deletion silently (3.3.27).
+          // From linesNode, which stays attached across renderLines().
+          linesNode.dispatchEvent(new Event('change', { bubbles: true }));
         })));
       const units = item ? unitsForItem(item) : [{ name: line.unit || '', factor: 1 }];
       const unitPicker = searchSelect({
@@ -594,6 +649,9 @@ export async function openEditor(ctx, { type, existing, division }) {
         draft.lines.push({ itemId: null, qty3: null, unit: '', unitPrice: null, expiry: '' });
         renderLines();
         updateTotals();
+        // Adding a line alone is a draft edit with no input/change event:
+        // mark it, or × dropped the new line silently (3.3.27).
+        linesNode.dispatchEvent(new Event('change', { bubbles: true }));
       },
     }));
   }
@@ -668,6 +726,7 @@ export async function openEditor(ctx, { type, existing, division }) {
       onChange: (value) => {
         draft.paidMethod = value;
         draft.paidAccountId = null;
+        accountPicker.setItems(accountItems());
         accountPicker.setValue(null);
         renderMethod();
       },
@@ -698,7 +757,11 @@ export async function openEditor(ctx, { type, existing, division }) {
   renderLines();
   updateTotals();
 
-  const save = async (andNew) => {
+  // This editor's own unsaved-guard key (3.3.27): marking/clearing it must
+  // never touch another owner's guard, and closing the editor — saved,
+  // cancelled or discarded — releases exactly this key via onClose below.
+  const unsavedKey = 'documents-editor';
+  const saveOnce = async (andNew) => {
     // A new attempt replaces the previous error instead of stacking under it.
     body.querySelectorAll('.inline-error, .error-list').forEach((node) => node.remove());
     try {
@@ -776,39 +839,60 @@ export async function openEditor(ctx, { type, existing, division }) {
       // «لديك تعديلات غير محفوظة» over a record that is already saved.
       saved = true;
       dirty = false;
-      setUnsaved(false);
+      setUnsaved(false, unsavedKey);
       sheet.setDirty(false);
       globalThis.document.dispatchEvent(new CustomEvent('pt:saved'));
       if (andNew) {
-        // Collapse this sheet's history entry and close it without a pop, the same way afterSave
-        // leaves the list: a deferred history.back() racing the new editor is what left the fresh
-        // sheet looking dirty.
-        history.replaceState(null, '', location.hash);
-        closeSheetSilently();
-        await openEditor(ctx, { type: docType, division: draft.division });
+        // Close without a pop and let the fresh editor reuse this sheet's
+        // history entry: a deferred history.back() racing the new editor
+        // is what left the fresh sheet looking dirty, and a second entry
+        // would leave a dead Back under the fresh editor (3.3.27). Only
+        // when this editor is the top sheet — with a picker still over it,
+        // the entries cannot collapse into one.
+        const reuseHistoryEntry = sheetDepth() === 1;
+        sheet.closeSilently();
+        await openEditor(ctx, { type: docType, division: draft.division, reuseHistoryEntry });
         // the next document starts empty, so nothing is pending: clear the flag the closing
         // sheet may have set on its way out
-        setUnsaved(false);
+        setUnsaved(false, unsavedKey);
       } else {
-        afterSave(ctx, listViewFor(docType));
+        afterSave(ctx, listViewFor(docType), sheet);
       }
     } catch (error) {
-      const message = error && error.code ? t(error.code) : String(error && error.message ? error.message : error);
+      // The headline names the actual field/line to fix, not the generic
+      // «بيانات الفاتورة غير مكتملة»: the specific validation messages were
+      // already computed and sat in a list under a generic toast.
+      const messages = documentErrorMessages(error);
+      const message = messages[0];
       const errorNode = inlineError(message);
       body.insertBefore(errorNode, body.firstChild);
+      sheet.showError(message);
       // A failed save must never look silent (3.3.18): toast it and bring
       // the inline error into view wherever the sheet was scrolled.
       toast(message, { tone: 'danger', duration: 6000 });
       if (errorNode.scrollIntoView) errorNode.scrollIntoView({ block: 'start' });
-      if (error && error.details && error.details.errors) {
+      if (messages.length > 1) {
         const list = el('ul', { class: 'error-list' });
-        for (const item of error.details.errors) {
-          // A line error carries its index, so the message can say which line to fix.
-          const line = Number.isInteger(item.index) ? digits(String(item.index + 1)) : null;
-          list.appendChild(el('li', {}, t(item.code, { ...(item.params || {}), line })));
+        for (const text of messages.slice(1)) {
+          list.appendChild(el('li', {}, text));
         }
         body.insertBefore(list, body.firstChild.nextSibling);
       }
+    }
+  };
+
+  // Re-entry guard for the save itself (3.3.24): «حفظ» and «حفظ وجديد» call this
+  // one function, so a double tap across the two buttons — or any second call
+  // while the first is still confirming/writing — must not create the document
+  // twice. The sheet-level busy flag is the first line; this is the second.
+  let saving = false;
+  const save = async (andNew) => {
+    if (saving) return;
+    saving = true;
+    try {
+      await saveOnce(andNew);
+    } finally {
+      saving = false;
     }
   };
 
@@ -819,7 +903,7 @@ export async function openEditor(ctx, { type, existing, division }) {
     // from must not mark it dirty again
     if (saved || dirty) return;
     dirty = true;
-    setUnsaved(true);
+    setUnsaved(true, unsavedKey);
     sheet.setDirty(true);
   };
 
@@ -831,9 +915,13 @@ export async function openEditor(ctx, { type, existing, division }) {
     size: 'full',
     content: body,
     summary: totalsNode,
+    reuseHistoryEntry: reuseHistoryEntry === true,
+    // However this editor leaves — saved, «إلغاء» discarding the draft, or
+    // closed by a route change — its guard key goes with it, and only it.
+    onClose: () => setUnsaved(false, unsavedKey),
     actions: [
       // the explicit way out of a dirty editor: discard on purpose
-      { label: t('common.cancel'), closeOnClick: false, onClick: () => closeTopSheet(false, true) },
+      { label: t('common.cancel'), closeOnClick: false, onClick: () => sheet.close(true) },
       // save() closes this sheet itself; letting the button wrapper close it first is what made
       // the dirty guard toast «لديك تعديلات غير محفوظة» over a record that had just been saved
       isEdit ? null : { label: t('documents.saveAndNew'), closeOnClick: false, onClick: () => save(true) },
@@ -879,9 +967,29 @@ export function listViewFor(type) {
   return 'sales';
 }
 
+/** One validation entry as a sentence naming its field and line. */
+export function validationEntryText(entry) {
+  const line = Number.isInteger(entry && entry.index) ? digits(String(entry.index + 1)) : null;
+  const text = t(entry.code, { ...(entry.params || {}), line });
+  const prefix = line ? t('validation.linePrefix', { line }) : '';
+  return line && !text.startsWith(prefix) ? `${prefix}: ${text}` : text;
+}
+
+/** Every specific reason a document save was refused, field by field. */
+export function documentErrorMessages(error) {
+  const errors = (error && error.details && error.details.errors) || [];
+  if (errors.length) return errors.map((entry) => validationEntryText(entry));
+  if (error && error.code && t(error.code) !== error.code) return [t(error.code)];
+  return [String(error && error.message ? error.message : error)];
+}
+
 function showWarnings(warnings) {
   if (!warnings || warnings.length === 0) return;
-  toast(t(warnings[0].code), { tone: 'warning', duration: 4200 });
+  // Every warning, not only the first: discount-beyond-total, paid-beyond-
+  // total and a zero-price line can all ride on one save.
+  for (const warning of warnings) {
+    toast(validationEntryText(warning), { tone: 'warning', duration: 6000 });
+  }
 }
 
 export async function renderDetail(ctx) {
@@ -937,7 +1045,7 @@ export async function renderDetail(ctx) {
             tone: 'danger',
           });
           if (!confirmed) return;
-          await store.deleteDocument(document.id, EDIT_DELETE_PASSWORD, { allowNegativeStockTimeline: negative.length > 0 });
+          await store.deleteDocument(document.id, EDIT_DELETE_PASSWORD, { allowNegativeStockTimeline: negative.length > 0, expectedRev: document.rev });
           toast(t('documents.deleted', { noun: noun(document.type) }), { tone: 'success' });
           // back to the list the document came from, not always to sales
           navigate(document.type === 'purchase' ? 'purchases'
@@ -1002,7 +1110,8 @@ export async function renderDetail(ctx) {
     title: t('documents.lines'),
     children: frag(linesTable,
       el('div', { class: 'totals-summary' },
-        summaryRow(t('documents.subtotal'), money(totals.subtotal)),
+        summaryRow(t('documents.subtotal'), money(totals.subtotal + (totals.lineDiscountTotal || 0))),
+        totals.lineDiscountTotal ? summaryRow(t('documents.lineDiscount'), money(-totals.lineDiscountTotal)) : null,
         totals.invoiceDiscountAmount ? summaryRow(t('documents.invoiceDiscount'), money(-totals.invoiceDiscountAmount)) : null,
         summaryRow(t('common.total'), money(totals.total), true))),
   }));
@@ -1067,6 +1176,7 @@ export async function documentBalance(ctx, document, party) {
     documents: dataset.documents,
     payments: dataset.payments,
     openingBalances: dataset.openingBalances,
+          items: dataset.items,
   }, { chequeBalanceAt: settings.private.chequeBalanceAt });
 }
 

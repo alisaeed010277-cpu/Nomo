@@ -388,9 +388,27 @@
   font-weight: 700;
 }
 
-.grid-split th,
 .grid-split td {
   white-space: nowrap;
+}
+
+/* Headers wrap inside their own column: at 320px a lane column is ~68px and
+   «إجمالي مبيعات» on one nowrap line spilled over the next column's header.
+   The two header rows are height-synced in splitTable(), so wrapping the
+   lane header never misaligns the pinned party column. */
+/* Specificity must beat `.table thead th { white-space: nowrap }`. */
+.grid-split table thead th {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  vertical-align: bottom;
+}
+
+@media (max-width: 380px) {
+  /* Give the value lane the width back on the narrowest phones: the party
+     name wraps in the pinned cell, money figures cannot. */
+  .grid-split__pinned {
+    flex-basis: 96px;
+  }
 }
 
 .grid-split .cell-stack {
@@ -457,6 +475,14 @@
     justify-content: space-between;
     gap: var(--space-3);
     padding: var(--space-1) var(--space-3);
+    /* A long label («رصيد دائن غير مخصص») beside a long figure at 320px:
+       both sides may shrink and wrap instead of pushing past the card. */
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .table:not(.table--split) td > * {
+    min-width: 0;
   }
 
   .table:not(.table--split) td::before {
@@ -464,6 +490,8 @@
     font-size: var(--font-size-xs);
     color: var(--color-muted);
     font-weight: 600;
+    flex: 0 1 auto;
+    min-width: 0;
   }
 
   .table td:empty {
@@ -722,6 +750,37 @@
   height: 64px;
 }
 
+.demo-seeding {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-4, 16px);
+  background: var(--color-bg, #fff);
+  color: var(--color-text, #111);
+}
+
+.demo-seeding__spinner {
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  border: 5px solid var(--color-surface-3, #ddd);
+  border-top-color: var(--color-primary, #082820);
+  animation: demo-seeding-spin 0.9s linear infinite;
+}
+
+.demo-seeding__text {
+  margin: 0;
+  font-weight: 700;
+}
+
+@keyframes demo-seeding-spin {
+  to { transform: rotate(360deg); }
+}
+
 @keyframes skeleton {
   0% {
     background-position: 100% 50%;
@@ -832,6 +891,14 @@
 
 .sheet__footer .button {
   flex: 1;
+}
+
+/* Save errors sit directly above the footer buttons that produced them. */
+.sheet__save-error {
+  margin: 0;
+  padding: var(--space-2) var(--space-4);
+  border-block-start: 1px solid var(--color-border);
+  background: var(--color-surface);
 }
 
 .sheet__message {
@@ -1017,6 +1084,11 @@
   font-weight: 700;
   border-block-start: 1px solid var(--color-border);
   padding-block-start: var(--space-1);
+}
+
+.totals-bar__row--warning {
+  color: var(--color-warning);
+  font-weight: 700;
 }
 
 .totals-summary {

@@ -18,7 +18,7 @@ export function pairingBase() {
 // /health, /me and every sync response; a client below that minimum pauses sync (reads
 // and local work keep working) and shows 'يلزم تحديث التطبيق'. Bump this together with
 // SYNC_LIMITS.protocolVersion in js/sync/rules.js.
-export const PROTOCOL_VERSION = 4;
+export const PROTOCOL_VERSION = 5;
 
 let cached = '';
 

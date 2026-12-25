@@ -3,6 +3,7 @@
 
 import { t } from '../i18n/ar.js';
 import { buildWorkbook, excelDate } from './xlsx.js';
+import { csvCell, csvText } from './csv.js';
 import { downloadBytes } from './canvas.js';
 import { toast } from '../ui/toast.js';
 
@@ -28,6 +29,51 @@ function toCell(cell, column = {}) {
     return serial === null ? { value: String(value.value), type: 'text' } : { value: serial, type: 'date' };
   }
   return { value: value.value === null || value.value === undefined ? '' : String(value.value), type: 'text' };
+}
+
+/**
+ * One «تاريخ الصنف» summary line (إجمالي المشتريات / المبيعات / المتبقي…) as a
+ * spreadsheet row. The quantity and the money are real numbers — base units
+ * and pounds — so the client can sum and check them like every other figure;
+ * the unit rides in the label, since a bare number would not say شيكارة or
+ * عبوة. A line with no quantity (إشعار خصم) or no money (المتبقي) leaves that
+ * cell empty, never zero.
+ */
+function summaryLabel(line, label) {
+  return line && line.qty3 !== null && line.qty3 !== undefined && line.unit
+    ? `${label} (${line.unit})`
+    : label;
+}
+
+export function summaryExcelRow(columns, line, label) {
+  const cells = (columns || []).map(() => '');
+  const qtyIndex = (columns || []).findIndex((column) => column.key === 'qty3');
+  const totalIndex = (columns || []).findIndex((column) => column.key === 'total');
+  // The label sits in the date column: force text, or the workbook writes it
+  // as a date serial and Excel cannot open the file.
+  if (cells.length) cells[0] = { value: summaryLabel(line, label), type: 'text' };
+  if (qtyIndex >= 0 && line.qty3 !== null && line.qty3 !== undefined) {
+    cells[qtyIndex] = { value: Number(line.qty3) / 1000, type: 'number' };
+  }
+  if (totalIndex >= 0 && line.money !== null && line.money !== undefined) {
+    cells[totalIndex] = { value: Number(line.money) / 100, type: 'number' };
+  }
+  return cells;
+}
+
+/** The same summary line for CSV: unquoted numbers Excel reads as numbers. */
+export function summaryCsvRow(columns, line, label) {
+  const cells = (columns || []).map(() => '');
+  const qtyIndex = (columns || []).findIndex((column) => column.key === 'qty3');
+  const totalIndex = (columns || []).findIndex((column) => column.key === 'total');
+  if (cells.length) cells[0] = csvText(summaryLabel(line, label));
+  if (qtyIndex >= 0 && line.qty3 !== null && line.qty3 !== undefined) {
+    cells[qtyIndex] = csvCell({ type: 'qty' }, line.qty3);
+  }
+  if (totalIndex >= 0 && line.money !== null && line.money !== undefined) {
+    cells[totalIndex] = csvCell({ type: 'money' }, line.money);
+  }
+  return cells;
 }
 
 export function exportExcel({ fileName, title, period, columns, rows, totals, settings }) {

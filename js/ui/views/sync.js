@@ -8,7 +8,8 @@ import { el, clear, card, field, textInput, button, listRow, pageHeader, emptySt
 import { t } from '../../i18n/ar.js';
 import { navigate } from '../../router.js';
 import { requestStatsSnapshot } from '../../sync/api.js';
-import { downloadText } from '../../backup.js';
+import { downloadText, buildBackupFile, backupFileName } from '../../backup.js';
+import { SYNCED_STORES, SCHEMA_VERSION } from '../../db.js';
 import { today, date as fmtDate } from '../format.js';
 import * as api from '../../sync/api.js';
 import { apiBase, validateBase, setApiBase } from '../../config/backend.js';
@@ -16,11 +17,13 @@ import { getSession, clearSession, isSignedIn } from '../../auth/session.js';
 import { openSetupFlow, openDeviceLogin, openPairIssue, openPairRedeem } from './login.js';
 import { toast } from '../toast.js';
 import { dateTime, digits } from '../format.js';
-import { pendingCount, rejectedCount } from '../../sync/outbox.js';
-import { confirmSheet } from '../sheet.js';
+import { pendingCount, rejectedCount, listDiscardVerify, DISCARD_VERIFY_META_KEY } from '../../sync/outbox.js';
+import { pullOutcomeToast } from '../../sync/engine.js';
+import { confirmSheet, setUnsaved } from '../sheet.js';
 
 function stateLabel(status) {
   if (!status) return t('status.local');
+  if (status.rejectedChanges > 0 && status.state !== 'locked') return t('status.rejected', { count: digits(status.rejectedChanges) });
   if (status.pendingChanges > 0 && status.state !== 'locked') return t('status.pending', { count: digits(status.pendingChanges) });
   return t(`status.${status.state}`);
 }
@@ -50,13 +53,16 @@ export async function render(ctx) {
         el('p', { class: 'muted' }, t('sync.localSteps'))),
     }));
     const addressCard = el('div', { class: 'stack' });
-    const addressState = { base: apiBase() };
+    const addressState = { base: apiBase(), savedBase: apiBase() };
     const input = textInput({
       value: addressState.base,
       placeholder: 'https://nomo.example.workers.dev',
       dir: 'ltr',
       onInput: (value) => {
         addressState.base = value;
+        // A typed-but-unsaved server address is a page draft like the
+        // settings cards: leaving used to drop it without a word.
+        setUnsaved(value.trim() !== String(addressState.savedBase || '').trim(), 'sync:server');
       },
     });
     const note = el('div', {});
@@ -72,6 +78,8 @@ export async function render(ctx) {
             // Show the normalized address that was actually saved, so a
             // trailing slash in the field never looks like a saved error.
             addressState.base = result.value;
+            addressState.savedBase = result.value;
+            setUnsaved(false, 'sync:server');
             input.value = result.value;
             toast(t('sync.serverSaved'), { tone: 'success' });
           }
@@ -115,6 +123,8 @@ export async function render(ctx) {
           toast(t('sync.serverInvalid'), { tone: 'error' });
           return;
         }
+        addressState.savedBase = result.value;
+        setUnsaved(false, 'sync:server');
         openSetupFlow({ db: store.db, store, engine: app.engine, session, onDone: () => ctx.rerender() });
       },
     },
@@ -130,6 +140,8 @@ export async function render(ctx) {
           toast(t('sync.serverInvalid'), { tone: 'error' });
           return;
         }
+        addressState.savedBase = result.value;
+        setUnsaved(false, 'sync:server');
         openDeviceLogin({ db: store.db, store, engine: app.engine, onDone: () => ctx.rerender() });
       },
     },
@@ -142,12 +154,29 @@ export async function render(ctx) {
 
   /* ------------------------------------------------------------- linked */
 
-  const pending = await pendingCount(store.db);
-  const rejected = await rejectedCount(store.db);
+  // An unreadable queue must not crash the sync screen (it is the screen
+  // that explains the problem): counts read as unknown, unlink stays shut.
+  let pending = null;
+  let rejected = null;
+  let verifyPending = null;
+  try {
+    [pending, rejected] = await Promise.all([pendingCount(store.db), rejectedCount(store.db)]);
+    verifyPending = (await listDiscardVerify(store.db)).length;
+  } catch {
+    pending = null;
+    rejected = null;
+    verifyPending = null;
+  }
+  const queueUnknown = pending === null;
+  const owner = session.role === 'owner';
+  const revoked = status?.message === 'device-revoked';
   const rows = el('div', { class: 'stack' });
   rows.appendChild(listRow({ title: t('sync.stateLabel'), subtitle: stateLabel(status) }));
   rows.appendChild(listRow({ title: t('sync.lastSync'), subtitle: status && status.lastSyncAt ? dateTime(status.lastSyncAt) : t('sync.never') }));
-  rows.appendChild(listRow({ title: t('sync.pendingLabel'), subtitle: digits(pending) }));
+  rows.appendChild(listRow({
+    title: t('sync.pendingLabel'),
+    subtitle: queueUnknown ? t('sync.queueUnknown') : digits(pending + rejected + verifyPending),
+  }));
   if (status && status.message) rows.appendChild(listRow({ title: t('sync.lastError'), subtitle: t(`sync.errors.${status.message}`) === `sync.errors.${status.message}` ? String(status.message) : t(`sync.errors.${status.message}`) }));
   container.appendChild(card({ title: t('sync.stateCard'), children: rows }));
 
@@ -177,31 +206,81 @@ export async function render(ctx) {
       confirmLabel: t('sync.fullRepullGo'),
       onConfirm: async () => {
         try {
-          await app.fullRepull();
-          toast(t('sync.pullDone'), { tone: 'success' });
+          const outcome = await app.fullRepull();
+          // Success only for a completed pull: a conversion-locked or
+          // incomplete one warns instead of claiming «تم سحب البيانات».
+          const notice = pullOutcomeToast(outcome);
+          toast(t(notice.key), { tone: notice.tone });
         } catch (error) {
-          toast(String((error && error.code) || error), { tone: 'error' });
+          const code = error && error.code;
+          const known = code ? t(`sync.errors.${code}`) : '';
+          toast(known && known !== `sync.errors.${code}` ? known : t('sync.errorUnknown'), { tone: 'error' });
         }
         ctx.rerender();
       },
     }),
   }));
-  if (status?.message === 'device-revoked') {
+  if (revoked) {
     actionRows.appendChild(el('p', { class: 'muted' }, t('sync.reconnectRevoked')));
+    // A revoked device's pending queue is not a life sentence: export the
+    // local book, drop the queue (records stay), or unlink below — the
+    // owner unrevoking from the devices screen is the way back to sync.
+    actionRows.appendChild(listRow({
+      title: t('sync.revokedExport'),
+      onClick: async () => {
+        try {
+          const data = await store.db.readSnapshot(SYNCED_STORES);
+          const file = buildBackupFile({ data, createdAt: new Date().toISOString(), schemaVersion: SCHEMA_VERSION });
+          const name = backupFileName(today(), 'manual');
+          downloadText(name, JSON.stringify(file));
+          toast(t('sync.backupDone', { file: name }), { tone: 'success' });
+        } catch {
+          toast(t('sync.notEmptyBackupFailed'), { tone: 'error' });
+        }
+      },
+    }));
+    actionRows.appendChild(listRow({
+      title: t('sync.revokedClearQueue'),
+      onClick: () => confirmSheet({
+        title: t('sync.revokedClearQueue'),
+        message: t('sync.revokedClearQueueConfirm', {
+          count: digits(queueUnknown ? 0 : pending + rejected + verifyPending),
+        }),
+        confirmLabel: t('sync.revokedClearQueue'),
+        tone: 'danger',
+        onConfirm: async () => {
+          await store.db.tx(['outbox', 'meta'], 'readwrite', async (tx) => {
+            await tx.clear('outbox');
+            await tx.put('meta', { key: DISCARD_VERIFY_META_KEY, value: [] });
+          });
+          toast(t('sync.revokedQueueCleared'), { tone: 'success' });
+          ctx.rerender();
+        },
+      }),
+    }));
   } else if (app.needsLogin && app.needsLogin()) {
     actionRows.appendChild(listRow({ title: t('sync.reconnect'), subtitle: t('sync.reconnectHint'), onClick: () => app.openLogin('expired') }));
   }
   container.appendChild(card({ title: t('sync.actionsCard'), children: actionRows }));
 
   const adminRows = el('div', { class: 'stack' });
-  adminRows.appendChild(listRow({ title: t('sync.devicesTitle'), subtitle: t('sync.devicesSubtitle'), onClick: () => navigate('consolidated', 'devices') }));
+  if (owner) adminRows.appendChild(listRow({ title: t('sync.devicesTitle'), subtitle: t('sync.devicesSubtitle'), onClick: () => navigate('consolidated', 'devices') }));
   adminRows.appendChild(listRow({ title: t('nav.conflicts'), subtitle: t('sync.conflictsSubtitle'), onClick: () => navigate('consolidated', 'conflicts') }));
-  if (rejected > 0) adminRows.appendChild(listRow({ title: t('sync.rejectedTitle'), subtitle: t('sync.rejectedCount', { count: digits(rejected) }), onClick: () => navigate('consolidated', 'conflicts', 'rejected') }));
+  if (rejected > 0 || verifyPending > 0) {
+    // Verification markers alone must not read «0 rejected»: the row exists
+    // because something still needs the member's eye, so it says what.
+    const subtitle = rejected > 0 && verifyPending > 0
+      ? t('sync.rejectedMixedCount', { rejected: digits(rejected), verify: digits(verifyPending) })
+      : verifyPending > 0
+        ? t('sync.rejectedVerifyCount', { count: digits(verifyPending) })
+        : t('sync.rejectedCount', { count: digits(rejected) });
+    adminRows.appendChild(listRow({ title: t('sync.rejectedTitle'), subtitle, onClick: () => navigate('consolidated', 'conflicts', 'rejected') }));
+  }
   // The owner's own copy of what the server holds, and a nudge once a week.
-  const lastServerExport = await store.getMeta('lastServerExportAt', null);
+  const lastServerExport = owner ? await store.getMeta('lastServerExportAt', null) : null;
   const daysSinceExport = lastServerExport ? Math.floor((Date.now() - Date.parse(lastServerExport)) / 86400000) : null;
   const dueExport = daysSinceExport === null || daysSinceExport >= 7;
-  adminRows.appendChild(listRow({
+  if (owner) adminRows.appendChild(listRow({
     title: t('sync.serverExport'),
     subtitle: daysSinceExport === null
       ? t('sync.serverExportNever')
@@ -232,13 +311,17 @@ export async function render(ctx) {
       label: t('sync.unlink'),
       tone: 'danger',
       onClick: () => {
-        if (pending > 0) {
-          toast(t('sync.unlinkBlocked', { count: digits(pending) }), { tone: 'error' });
+        if (queueUnknown && !revoked) {
+          toast(t('sync.queueUnknown'), { tone: 'error' });
+          return;
+        }
+        if (!revoked && (pending > 0 || rejected > 0 || verifyPending > 0)) {
+          toast(t('sync.unlinkBlocked', { count: digits(pending + rejected + verifyPending) }), { tone: 'error' });
           return;
         }
         confirmSheet({
           title: t('sync.unlink'),
-          message: t('sync.unlinkConfirm'),
+          message: revoked ? t('sync.revokedUnlinkConfirm') : t('sync.unlinkConfirm'),
           confirmLabel: t('sync.unlink'),
           tone: 'danger',
           onConfirm: async () => {

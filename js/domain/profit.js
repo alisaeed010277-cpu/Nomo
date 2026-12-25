@@ -10,7 +10,9 @@
 // Shared expenses live only under المجمّع; a division holds only its own direct expenses.
 
 import { DIVISION_IDS } from '../config/divisions.js';
-import { computeDocumentTotals } from './ledger.js';
+import {
+  computeDocumentTotals, purchaseCreditApplied, purchaseCreditCogsShare, purchaseCreditPeriodDelta,
+} from './ledger.js';
 
 export function inRange(date, range) {
   if (!range) return true;
@@ -25,18 +27,31 @@ export function filterByRange(records, range, dateField = 'date') {
 }
 
 /** Revenue, cost of goods sold, direct expenses and division profit for one period. */
-export function computeDivisionRevenue({ division, documents, docCosts, expenses, range }) {
+export function computeDivisionRevenue({ division, documents, docCosts, expenses, range, items }) {
   let sales = 0;
   let discounts = 0;
   let saleReturns = 0;
   let compensations = 0;
   let purchases = 0;
+  let purchaseReturnGain = 0;
+  let purchaseCreditPeriodCorrection = 0;
   let cogs = 0;
+  // A period ending before a purchase return that strands a legacy notice
+  // reads the notice at what applied AS OF the period end: the final-net
+  // cap in docCosts belongs to the whole book, and booking it into the
+  // earlier period understated that period's discount (and its COGS share)
+  // by the stranded excess. No period end = the whole book, final cap.
+  // Items ride along so a notice on a missing item applies 0 here exactly
+  // as it does on the supplier balance/summary, which always pass them.
+  const creditAppliedAsOf = range && range.to
+    ? purchaseCreditApplied({ documents, items, asOf: range.to })
+    : null;
   for (const document of documents || []) {
     if (document.division !== division) continue;
     if (!inRange(document.date, range)) continue;
     const totals = computeDocumentTotals(document);
-    const cost = docCosts && docCosts.get(document.id) ? docCosts.get(document.id).totalCost : 0;
+    const costEntry = docCosts && docCosts.get(document.id) ? docCosts.get(document.id) : null;
+    const cost = costEntry ? costEntry.totalCost : 0;
     if (document.type === 'sale') {
       // `sales` is the GROSS line value, before any discount: the income statement prints
       // sales, then discounts as a negative line, then net sales, and the three have to
@@ -55,10 +70,81 @@ export function computeDivisionRevenue({ division, documents, docCosts, expenses
       cogs += cost;
     } else if (document.type === 'purchase') {
       purchases += totals.total;
+    } else if (document.type === 'purchaseCredit') {
+      // Net purchases fall by the APPLIED discount only: a legacy notice
+      // beyond its eligible purchases (or stranded by a later return in old
+      // data) must not invent a benefit in the figures. Without docCosts
+      // there is no applied figure, so the written total stands. In a
+      // period with an end date the applied amount is the as-of-period-end
+      // cap (creditAppliedAsOf above), re-split into its COGS share at that
+      // amount from the basis the replay recorded.
+      if (costEntry && creditAppliedAsOf) {
+        const asOfEntry = creditAppliedAsOf.get(document.id);
+        for (const line of costEntry.lines) {
+          const applied = asOfEntry ? (asOfEntry.lines.get(line.index) || 0) : (line.creditApplied || 0);
+          purchases -= applied;
+          cogs -= purchaseCreditCogsShare(line, applied);
+        }
+      } else {
+        const applied = costEntry
+          ? costEntry.lines.reduce((sum, line) => sum + (line.creditApplied || 0), 0)
+          : totals.total;
+        purchases -= applied;
+        // cost is the negative COGS share of the applied discount (the rest
+        // lowered stock value in the replay), so this raises gross profit by
+        // exactly the share for goods already sold — all of it for an item
+        // that does not track stock.
+        cogs += cost;
+      }
     } else if (document.type === 'purchaseReturn') {
       // Net purchases: the dashboard card sits beside net sales, so a purchase
       // return must come off it instead of leaving the gross figure standing.
       purchases -= totals.total;
+      // Returning goods for more than the cost they leave stock at is a gain
+      // (for less, a loss): it belongs in profit, through COGS, in the
+      // return's own period. Buy 10 @ 100, return 4 @ 120: the 80.00 gain
+      // used to vanish — stock fell by the 400.00 cost, purchases by the
+      // 480.00 refund, and profit saw neither. Only when the replay cost is
+      // known; without docCosts there is no honest gain to book.
+      if (costEntry) {
+        const gain = totals.total - cost;
+        purchaseReturnGain += gain;
+        cogs -= gain;
+      }
+    }
+  }
+  // The stranding correction, in the period where it happens: a return in
+  // THIS period that trims a notice from an earlier period reverses the
+  // excess discount here — purchases rise by the trim and COGS by its COGS
+  // share (re-split at the before/end applied amounts, like the historical
+  // reading above) — instead of leaving the earlier period's full discount
+  // standing beside this period's full refund, which summed the two
+  // periods past the whole book by the trim. A later purchase un-stranding
+  // a notice reverses symmetrically (negative correction). Only with
+  // docCosts: without the replay there is no applied figure or split basis
+  // to correct against, and the written totals above stand as before.
+  if (range && range.from && docCosts) {
+    const deltas = purchaseCreditPeriodDelta({ documents, items, from: range.from, to: range.to });
+    for (const document of documents || []) {
+      if (document.division !== division) continue;
+      const delta = deltas.get(document.id);
+      if (!delta) continue;
+      const costEntry = docCosts.get(document.id);
+      if (!costEntry) continue;
+      // Only lines the replay actually costed can carry a correction: a
+      // notice line on a missing item has no cost line and applied 0 in
+      // every reading, so its phantom trim must not book here even when a
+      // caller did not pass items.
+      let deltaTotal = 0;
+      for (const [index, change] of delta.lines) {
+        const costLine = costEntry.lines.find((entry) => entry.index === index);
+        if (!costLine) continue;
+        deltaTotal += change.delta;
+        cogs -= purchaseCreditCogsShare(costLine, change.end)
+          - purchaseCreditCogsShare(costLine, change.before);
+      }
+      purchases -= deltaTotal;
+      purchaseCreditPeriodCorrection -= deltaTotal;
     }
   }
   let directExpenses = 0;
@@ -77,6 +163,11 @@ export function computeDivisionRevenue({ division, documents, docCosts, expenses
     saleReturns,
     compensations,
     purchases,
+    purchaseReturnGain,
+    // The purchases-side stranding correction booked in this period
+    // (positive = an earlier notice was trimmed here); already inside
+    // purchases and, by its COGS share, inside cogs.
+    purchaseCreditPeriodCorrection,
     netSales,
     cogs,
     grossProfit,
@@ -107,10 +198,10 @@ export function netSalesByMonth(documents, range) {
 }
 
 /** Full profit picture for a period: every division plus the company. */
-export function computeProfit({ documents, docCosts, expenses, range }) {
+export function computeProfit({ documents, docCosts, expenses, range, items }) {
   const divisions = {};
   for (const division of DIVISION_IDS) {
-    divisions[division] = computeDivisionRevenue({ division, documents, docCosts, expenses, range });
+    divisions[division] = computeDivisionRevenue({ division, documents, docCosts, expenses, range, items });
   }
   const periodExpenses = filterByRange(expenses, range);
   const sharedExpenses = periodExpenses
@@ -140,8 +231,8 @@ export function profitIdentityHolds(profit) {
 }
 
 /** Income statement for one division. */
-export function incomeStatement({ division, documents, docCosts, expenses, range }) {
-  const profit = computeProfit({ documents, docCosts, expenses, range });
+export function incomeStatement({ division, documents, docCosts, expenses, range, items }) {
+  const profit = computeProfit({ documents, docCosts, expenses, range, items });
   const figures = profit.divisions[division];
   const rows = [
     { key: 'sales', amount: figures.sales },
@@ -158,8 +249,8 @@ export function incomeStatement({ division, documents, docCosts, expenses, range
 }
 
 /** Consolidated income statement: the three divisions side by side, shared, company net. */
-export function companyIncomeStatement({ documents, docCosts, expenses, range }) {
-  const profit = computeProfit({ documents, docCosts, expenses, range });
+export function companyIncomeStatement({ documents, docCosts, expenses, range, items }) {
+  const profit = computeProfit({ documents, docCosts, expenses, range, items });
   return {
     range,
     divisions: DIVISION_IDS.map((division) => ({

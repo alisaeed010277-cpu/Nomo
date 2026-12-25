@@ -8,12 +8,13 @@ import { t } from '../../i18n/ar.js';
 import { money, date as fmtDate, today, digits, monthLabel, startOfMonth, endOfMonth } from '../format.js';
 import {
   el, frag, clear, pageHeader, card, button, field, textInput, numberInput, textArea,
-  searchSelect, emptyState, dataTable, segmented, sectionTitle, chip, checkbox, afterSave,
+  searchSelect, emptyState, dataTable, segmented, sectionTitle, chip, checkbox, afterSave, consumeNewRoute,
   dateInput, monthInput,
 } from '../components.js';
-import { openSheet, closeTopSheet, confirmSheet, EDIT_DELETE_PASSWORD } from '../sheet.js';
+import { openSheet, confirmSheet, EDIT_DELETE_PASSWORD } from '../sheet.js';
 import { toast } from '../toast.js';
 import { confirmNegativeTreasury } from '../treasury-warning.js';
+import { accountsForDivision } from '../../domain/treasury.js';
 
 export async function render(ctx) {
   const { store, route, container } = ctx;
@@ -155,7 +156,7 @@ export async function render(ctx) {
   renderTabs();
   renderBody();
 
-  if (route.id === 'new') openExpenseSheet(ctx, { division, settings });
+  if (route.id === 'new') { consumeNewRoute(ctx); openExpenseSheet(ctx, { division, settings }); }
 }
 
 async function deleteExpenseRow(ctx, expense) {
@@ -168,7 +169,7 @@ async function deleteExpenseRow(ctx, expense) {
     tone: 'danger',
   });
   if (!confirmed) return;
-  await ctx.store.deleteExpense(expense.id, EDIT_DELETE_PASSWORD);
+  await ctx.store.deleteExpense(expense.id, EDIT_DELETE_PASSWORD, { expectedRev: expense.rev });
   toast(t('expenses.deleted'), { tone: 'success' });
   ctx.rerender();
 }
@@ -183,7 +184,7 @@ async function deleteTemplateRow(ctx, template) {
   });
   if (!confirmed) return;
   try {
-    await ctx.store.remove('recurringExpenseTemplates', template.id, { confirmText: EDIT_DELETE_PASSWORD });
+    await ctx.store.remove('recurringExpenseTemplates', template.id, { confirmText: EDIT_DELETE_PASSWORD, expectedRev: template.rev });
     toast(t('expenses.templateDeleted'), { tone: 'success' });
     ctx.rerender();
   } catch (error) {
@@ -218,6 +219,22 @@ export async function openExpenseSheet(ctx, { division, settings }) {
       onSelect: (value) => { draft.category = value; },
     }).node);
   };
+  const accountNode = el('div');
+  const renderAccount = () => {
+    clear(accountNode);
+    // The scope's own accounts plus the shared ones, disabled excluded —
+    // never another division's treasury.
+    const options = accountsForDivision(dataset.accounts, draft.scope);
+    if (draft.accountId && !options.some((account) => account.id === draft.accountId)) {
+      draft.accountId = null;
+    }
+    accountNode.appendChild(searchSelect({
+      items: options.map((account) => ({ value: account.id, label: account.name, sub: t(`accounts.${account.kind}`) })),
+      value: draft.accountId,
+      placeholder: t('documents.chooseAccount'),
+      onSelect: (value) => { draft.accountId = value; },
+    }).node);
+  };
   // the scope is fixed inside a division: shared costs are entered in المجمّع only
   if (division === 'consolidated') {
     body.appendChild(field({ label: t('expenses.scope'), control: segmented({
@@ -226,6 +243,7 @@ export async function openExpenseSheet(ctx, { division, settings }) {
       onChange: (value) => {
         draft.scope = value;
         renderCategory();
+        renderAccount();
       },
     }) }));
   }
@@ -233,19 +251,12 @@ export async function openExpenseSheet(ctx, { division, settings }) {
   body.appendChild(el('div', { class: 'grid-2' },
     field({ label: t('common.amount'), control: numberInput({ value: draft.amount, scale: 2, onChange: (value) => { draft.amount = value || 0; } }) }),
     field({ label: t('common.date'), control: dateInput({ value: draft.date, onChange: (value) => { draft.date = value || ''; } }) })));
-  body.appendChild(field({
-    label: t('accounts.name'),
-    control: searchSelect({
-      items: dataset.accounts.map((account) => ({ value: account.id, label: account.name, sub: account.kind === 'cash' ? t('accounts.cash') : t('accounts.bank') })),
-      value: null,
-      placeholder: t('documents.chooseAccount'),
-      onSelect: (value) => { draft.accountId = value; },
-    }).node,
-  }));
+  body.appendChild(field({ label: t('accounts.name'), control: accountNode }));
   body.appendChild(field({ label: t('common.notes'), control: textArea({ value: draft.note, onInput: (value) => { draft.note = value; } }) }));
   renderCategory();
+  renderAccount();
 
-  openSheet({
+  const sheet = openSheet({
     title: t('expenses.new'),
     content: body,
     actions: [
@@ -259,10 +270,10 @@ export async function openExpenseSheet(ctx, { division, settings }) {
             if (!(await confirmNegativeTreasury(store, [{ accountId: draft.accountId, amount: draft.amount }]))) return;
             await store.create('expenses', draft);
             toast(t('expenses.created'), { tone: 'success' });
-            afterSave(ctx, 'expenses');
+            afterSave(ctx, 'expenses', sheet);
           } catch (error) {
             const message = error && error.code ? t(error.code) : String(error && error.message ? error.message : error);
-            body.insertBefore(el('p', { class: 'inline-error' }, message), body.firstChild);
+            sheet.showError(message);
           }
         },
       },
@@ -274,6 +285,7 @@ async function openTemplateSheet(ctx, { division, settings, template }) {
   const { store } = ctx;
   const draft = template
     ? {
+      rev: template.rev,
       scope: template.scope, category: template.category, amount: template.amount,
       dayOfMonth: template.dayOfMonth, accountId: template.accountId || null,
       active: template.active !== false,
@@ -295,27 +307,48 @@ async function openTemplateSheet(ctx, { division, settings, template }) {
       }).node,
     }));
   }
+  // The account the edited template already points at stays listed even if
+  // it was disabled or belongs to another division, so an edit of other
+  // fields never silently loses it; every other disabled/other-division
+  // account is excluded.
+  const linkedAccountId = template ? template.accountId || null : null;
+  const accountNode = el('div');
+  function renderTemplateAccount() {
+    clear(accountNode);
+    const options = accountsForDivision(dataset.accounts, draft.scope, { linkedAccountId });
+    if (draft.accountId && draft.accountId !== linkedAccountId
+      && !options.some((account) => account.id === draft.accountId)) {
+      draft.accountId = null;
+    }
+    accountNode.appendChild(searchSelect({
+      items: options.map((account) => ({
+        value: account.id,
+        label: account.name,
+        sub: [
+          t(`accounts.${account.kind}`),
+          account.active === false ? t('accounts.disabled') : null,
+          account.division && account.division !== 'shared' && account.division !== draft.scope
+            ? t(`divisions.${account.division}`) : null,
+        ].filter(Boolean).join(' · '),
+      })),
+      value: draft.accountId,
+      placeholder: t('documents.chooseAccount'),
+      onSelect: (value) => { draft.accountId = value; },
+    }).node);
+  }
   body.appendChild(field({ label: t('expenses.scope'), control: segmented({
     options: [{ value: 'shared', label: t('common.shared') }, ...DIVISION_IDS.map((id) => ({ value: id, label: t(`divisions.${id}`) }))],
     value: draft.scope,
-    onChange: (value) => { draft.scope = value; renderTemplateCategory(); },
+    onChange: (value) => { draft.scope = value; renderTemplateCategory(); renderTemplateAccount(); },
   }) }));
   body.appendChild(categoryNode);
   renderTemplateCategory();
   body.appendChild(el('div', { class: 'grid-2' },
     field({ label: t('common.amount'), control: numberInput({ value: draft.amount, scale: 2, onChange: (value) => { draft.amount = value || 0; } }) }),
     field({ label: t('expenses.dayOfMonth'), control: numberInput({ value: draft.dayOfMonth, scale: 0, onChange: (value) => { draft.dayOfMonth = Math.min(28, Math.max(1, value || 1)); } }) })));
-  body.appendChild(field({
-    label: t('accounts.name'),
-    control: searchSelect({
-      items: dataset.accounts.filter((account) => account.active !== false)
-        .map((account) => ({ value: account.id, label: account.name, sub: account.kind === 'cash' ? t('accounts.cash') : t('accounts.bank') })),
-      value: draft.accountId,
-      placeholder: t('documents.chooseAccount'),
-      onSelect: (value) => { draft.accountId = value; },
-    }).node,
-  }));
-  openSheet({
+  body.appendChild(field({ label: t('accounts.name'), control: accountNode }));
+  renderTemplateAccount();
+  const sheet = openSheet({
     title: t(template ? 'expenses.editTemplate' : 'expenses.newTemplate'),
     content: body,
     actions: [
@@ -329,11 +362,11 @@ async function openTemplateSheet(ctx, { division, settings, template }) {
             if (template) await store.update('recurringExpenseTemplates', template.id, draft);
             else await store.create('recurringExpenseTemplates', draft);
             toast(t('expenses.templateSaved'), { tone: 'success' });
-            closeTopSheet();
+            sheet.close();
             ctx.rerender();
           } catch (error) {
             const message = error && error.code ? t(error.code) : String(error && error.message ? error.message : error);
-            body.insertBefore(el('p', { class: 'inline-error' }, message), body.firstChild);
+            sheet.showError(message);
           }
         },
       },
@@ -374,7 +407,7 @@ async function openPostMonthSheet(ctx, { templates, settings }) {
         el('span', { class: 'checkbox__label' }, t('expenses.include'))));
     body.appendChild(row);
   }
-  openSheet({
+  const sheet = openSheet({
     title: t('expenses.postMonth'),
     subtitle: monthLabel(month),
     content: body,
@@ -402,11 +435,11 @@ async function openPostMonthSheet(ctx, { templates, settings }) {
             });
           }
           toast(t('expenses.posted', { count: digits(chosen.length) }), { tone: 'success' });
-          closeTopSheet();
+          sheet.close();
           ctx.rerender();
           } catch (error) {
             const message = error && error.code ? t(error.code) : String(error && error.message ? error.message : error);
-            body.insertBefore(el('p', { class: 'inline-error' }, message), body.firstChild);
+            sheet.showError(message);
           }
         },
       },

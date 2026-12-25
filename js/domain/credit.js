@@ -34,37 +34,44 @@ export function dueDateFor(isoDate, days) {
 }
 
 /** Customers with an open invoice past its due date, biggest first. */
-export function overdueCustomers(dataset, asOf, options = {}) {
+export function overdueCustomers(dataset, asOf, options = {}, division) {
   return computeOverdueList({
     parties: dataset.parties,
     documents: dataset.documents,
     payments: dataset.payments,
     openingBalances: dataset.openingBalances,
+    items: dataset.items,
     role: 'customer',
     asOf,
+    division,
   }, options);
 }
 
 /** Supplier invoices due within 7 days (or overdue). */
-export function supplierDues(dataset, asOf, withinDays = 7, options = {}) {
+export function supplierDues(dataset, asOf, withinDays = 7, options = {}, division) {
   return computeSupplierDues({
     parties: dataset.parties,
     documents: dataset.documents,
     payments: dataset.payments,
     openingBalances: dataset.openingBalances,
+    items: dataset.items,
     asOf,
     withinDays,
+    division,
   }, options);
 }
 
 /** One party's aging, with the cheque setting applied. */
 export function partyAging(dataset, partyId, role, asOf, options = {}) {
+  const party = (dataset.parties || []).find((row) => row.id === partyId);
   return computeAging({
     partyId,
     role,
     documents: dataset.documents,
     payments: dataset.payments,
     openingBalances: dataset.openingBalances,
+    items: dataset.items,
     asOf,
+    partyDivision: party && party.division,
   }, options);
 }

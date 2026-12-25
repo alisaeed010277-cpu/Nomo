@@ -7,6 +7,7 @@ import { createLayout, canvasMeasure, DIVISION_COLOR, DOC_BLUE, DOC_TITLE, PAGE,
 import { amountInWords } from './amount-words.js';
 import { toWesternDigits } from '../domain/money.js';
 import { chequeStatusLabelKey } from '../domain/cheques.js';
+import { cairoDayOf } from '../domain/stock.js';
 import { t } from '../i18n/ar.js';
 
 /** Arabic label for a stored cheque status; the raw code is never printed. */
@@ -140,7 +141,10 @@ export function buildInvoicePlan({ document, party, items, settings, balance, di
 
   const extras = [];
   if (totals.discountTotal) {
-    extras.push(`الإجمالي قبل الخصم: ${moneyText(totals.subtotal, digits)} جنيه`);
+    // totals.subtotal is already net of any legacy line discount, so the
+    // gross before EVERY discount is subtotal + lineDiscountTotal; printing
+    // subtotal alone read «قبل الخصم 900 / الخصم −100 / الإجمالي 900».
+    extras.push(`الإجمالي قبل الخصم: ${moneyText(totals.subtotal + totals.lineDiscountTotal, digits)} جنيه`);
     extras.push(`الخصم: -${moneyText(totals.discountTotal, digits)} جنيه`);
   }
   if (extras.length) infoLines(layout, extras);
@@ -249,39 +253,79 @@ export function buildStatementPlan({
   infoLines(layout, [
     `كشف حساب${partyRole === 'supplier' ? ' مورد' : ''}: ${party ? party.name : '—'}`,
     party && party.phone ? `الهاتف: ${party.phone}` : '',
-    `تاريخ الكشف: ${statementDate || new Date().toISOString().slice(0, 10)}`,
+    `تاريخ الكشف: ${statementDate || cairoDayOf(new Date().toISOString())}`,
     period ? `الفترة: ${period}` : '',
     scope ? `النطاق: ${scope}` : '',
   ]);
 
   // Summary cards exactly as the reference: invoices / paid / returns / due.
-  const kindOf = (movement) => movement.kind || ((movement.details || []).length
-    ? (partyRole === 'supplier' ? 'purchase' : 'sale')
-    : 'payment');
+  // «المدفوع» is only money that settles this side (a customer collection or a
+  // supplier payment, including paid-with-invoice); money handed BACK — a
+  // refund voucher or a return's paidNow — is not paid, it gets its own card
+  // when present. The returns card carries every deduction of the side:
+  // returns, a supplier discount notice (at its applied amount, as the row
+  // shows) and a customer compensation, so the cards reconcile with the
+  // closing balance instead of implying a different due.
+  const kindOf = (movement) => movement.kind
+    || (String(movement.label || '').includes('افتتاحي') ? 'opening'
+      : (movement.details || []).length
+        ? (partyRole === 'supplier' ? 'purchase' : 'sale')
+        : 'payment');
   const sumKind = (kinds) => movements
     .filter((movement) => kinds.includes(kindOf(movement)))
     .reduce((sum, movement) => sum + Math.max(movement.debit || 0, movement.credit || 0), 0);
   const totalInvoices = sumKind(['sale', 'purchase']);
-  const totalPaid = sumKind(['paidNow', 'payment']);
-  const totalReturns = sumKind(['saleReturn', 'purchaseReturn']);
+  const cashMovements = movements.filter((movement) => ['paidNow', 'payment'].includes(kindOf(movement)));
+  const settlingSide = partyRole === 'supplier' ? 'debit' : 'credit';
+  const refundSide = partyRole === 'supplier' ? 'credit' : 'debit';
+  const totalPaid = cashMovements.reduce((sum, movement) => sum + (movement[settlingSide] || 0), 0);
+  const totalRefunded = cashMovements.reduce((sum, movement) => sum + (movement[refundSide] || 0), 0);
+  const totalReturnsOnly = sumKind(['saleReturn', 'purchaseReturn']);
+  const totalDiscountNotices = sumKind(['purchaseCredit']);
+  const totalCompensations = sumKind(['compensation']);
+  const totalReturns = totalReturnsOnly + totalDiscountNotices + totalCompensations;
   const balLabel = closing > 0
     ? (partyRole === 'supplier' ? 'مستحق للمورد' : 'مستحق عليه')
     : closing < 0 ? 'له رصيد' : 'الحساب صافي';
-  const cards = [
+  // The opening balance is its own card under its own name: it is not money
+  // refunded or paid, and the cards must read opening + invoices - paid
+  // - returns + refunded = closing.
+  const openingMovements = movements.filter((movement) => kindOf(movement) === 'opening');
+  const totalOpening = openingMovements.length
+    ? openingMovements.reduce((sum, movement) => sum + (partyRole === 'supplier'
+      ? (movement.credit || 0) - (movement.debit || 0)
+      : (movement.debit || 0) - (movement.credit || 0)), 0)
+    : Math.trunc(opening || 0);
+  const cards = [];
+  if (totalOpening !== 0) {
+    cards.push({ value: moneyText(totalOpening, digits), label: 'الرصيد الافتتاحي' });
+  }
+  cards.push(
     { value: moneyText(totalInvoices, digits), label: partyRole === 'supplier' ? 'إجمالي المشتريات' : 'إجمالي الفواتير' },
     { value: moneyText(totalPaid, digits), label: 'إجمالي المدفوع' },
-  ];
+  );
   if (totalReturns > 0) {
-    cards.push({ value: moneyText(totalReturns, digits), label: partyRole === 'supplier' ? 'إجمالي مردود المشتريات' : 'إجمالي المرتجع' });
+    const returnsLabel = partyRole === 'supplier'
+      ? (totalDiscountNotices > 0 ? 'إجمالي المردود وإشعارات الخصم' : 'إجمالي مردود المشتريات')
+      : (totalCompensations > 0 ? 'إجمالي المرتجع والتعويضات' : 'إجمالي المرتجع');
+    cards.push({ value: moneyText(totalReturns, digits), label: returnsLabel });
+  }
+  if (totalRefunded > 0) {
+    cards.push({
+      value: moneyText(totalRefunded, digits),
+      label: partyRole === 'supplier' ? 'إجمالي المردود من المورد' : 'إجمالي المردود للعميل',
+    });
   }
   cards.push({ value: moneyText(Math.abs(closing), digits), label: balLabel });
   layout.summaryCards(cards);
 
   const rows = movements.map((movement) => ({
     date: movement.date || '',
-    label: movement.reference && movement.reference !== '—'
+    label: (movement.reference && movement.reference !== '—'
       ? `${movement.label || ''} ${movement.reference}`
-      : (movement.label || ''),
+      : (movement.label || ''))
+      + (movement.chequeAmount && !movement.debit && !movement.credit
+        ? ` — ${moneyText(movement.chequeAmount, digits)} جنيه (لا يؤثر في الرصيد)` : ''),
     debit: movement.debit ? moneyText(movement.debit, digits) : '—',
     credit: movement.credit ? moneyText(movement.credit, digits) : '—',
     balance: movement.balance === null || movement.balance === undefined ? '' : moneyText(movement.balance, digits),
@@ -318,7 +362,7 @@ export function buildStatementPlan({
   layout.space(14);
   layout.docTotal(`${balLabel}: ${moneyText(Math.abs(closing), digits)} جنيه`);
 
-  if (overdue && (overdue.amount || overdue.count)) {
+  if (overdue && (overdue.amount || overdue.count || overdue.creditRemaining)) {
     layout.space(10);
     const overdueWidth = Math.round(layout.contentWidth * 0.5);
     layout.box({
@@ -326,6 +370,7 @@ export function buildStatementPlan({
       rows: [
         { label: 'إجمالي المتأخر', value: moneyText(overdue.amount || 0, digits), strong: true, color: '#b54708' },
         { label: 'أقدم تأخير', value: overdue.maxDays ? `${toWesternDigits(overdue.maxDays)} يوم` : '—' },
+        ...(overdue.creditRemaining ? [{ label: 'رصيد دائن غير مخصص (خصم من المتأخر)', value: moneyText(overdue.creditRemaining, digits), color: '#1e8449' }] : []),
       ],
       width: overdueWidth,
       x: layout.page.margin + layout.contentWidth - overdueWidth,
@@ -333,20 +378,34 @@ export function buildStatementPlan({
   }
 
   if (pendingCheques.length) {
+    // Keep the cheques title with its table: title + gap + header +
+    // first row must fit, or the whole block starts on the next page.
+    // A cheque whose stored status is unknown is listed and labelled
+    // «حالة غير معروفة» in its own status column — the title names it
+    // too, so the table never calls it pending and never drops it.
+    const hasUnknown = pendingCheques.some(
+      (cheque) => chequeStatusLabelKey(cheque.status) === 'cheque.status.unknown');
+    const hasPending = pendingCheques.some(
+      (cheque) => chequeStatusLabelKey(cheque.status) !== 'cheque.status.unknown');
+    layout.ensure(12 + 51 + 40 + 66 + 70 + 12);
     layout.space(12);
-    layout.text('شيكات معلّقة', { size: 33, weight: 700 });
+    layout.text(hasUnknown
+      ? (hasPending ? 'شيكات معلّقة وحالة غير معروفة' : 'شيكات بحالة غير معروفة')
+      : 'شيكات معلّقة', { size: 33, weight: 700 });
     layout.space(40);
     layout.table({
       columns: [
         { key: 'number', label: 'رقم الشيك', width: 2, render: (row) => row.number },
         { key: 'bank', label: 'البنك', width: 3, render: (row) => row.bank },
         { key: 'dueDate', label: 'الاستحقاق', width: 1.6, render: (row) => row.dueDate },
+        { key: 'status', label: 'الحالة', width: 1.8, render: (row) => row.status },
         { key: 'amount', label: 'المبلغ', width: 1.8, render: (row) => row.amount },
       ],
       rows: pendingCheques.map((cheque) => ({
         number: cheque.number || '—',
         bank: cheque.bank || '—',
         dueDate: formatDate(cheque.dueDate),
+        status: chequeStatusText(cheque.status),
         amount: moneyText(cheque.amount || 0, digits),
       })),
     });

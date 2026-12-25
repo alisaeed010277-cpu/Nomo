@@ -7,10 +7,42 @@
 
 export const OUTBOX_STORE = 'outbox';
 
+/**
+ * Meta key holding the records whose rejected row was discarded and whose
+ * server copy still has to be verified by a reset pull: [{ store, id }].
+ * Discarding a rejected edit of an existing record is repaired by the
+ * re-pull landing the server copy; discarding a rejected NEW record has no
+ * server copy to land, so without this marker the record would stay
+ * local-only forever with nothing showing it (silent divergence). The
+ * engine verifies each marker on the next complete reset scan and
+ * re-flags the record `not-on-server` when the scan proves its absence.
+ */
+export const DISCARD_VERIFY_META_KEY = 'discardVerifyRecords';
+
+export async function listDiscardVerify(db) {
+  const row = await db.get('meta', DISCARD_VERIFY_META_KEY);
+  const list = row && Array.isArray(row.value) ? row.value : [];
+  return list.filter((entry) => entry && entry.store && entry.id);
+}
+
+async function queueDiscardVerification(tx, rows) {
+  const wanted = (rows || []).filter((row) => row && row.direction !== 'pull' && row.store && row.recordId);
+  if (!wanted.length) return;
+  const existingRow = await tx.get('meta', DISCARD_VERIFY_META_KEY);
+  const existing = existingRow && Array.isArray(existingRow.value) ? existingRow.value : [];
+  const byKey = new Map(existing
+    .filter((entry) => entry && entry.store && entry.id)
+    .map((entry) => [`${entry.store}\u0000${entry.id}`, entry]));
+  for (const row of wanted) {
+    byKey.set(`${row.store}\u0000${row.recordId}`, { store: row.store, id: row.recordId });
+  }
+  await tx.put('meta', { key: DISCARD_VERIFY_META_KEY, value: [...byKey.values()] });
+}
+
 /** Local count of changes waiting to be pushed (rejected rows do not count). */
 export async function pendingCount(db) {
   const rows = await db.getAll(OUTBOX_STORE);
-  return rows.filter((row) => !row.rejected).length;
+  return rows.filter((row) => !row.rejected && row.direction !== 'pull').length;
 }
 
 export async function rejectedCount(db) {
@@ -26,7 +58,9 @@ export async function listPending(db) {
   const rows = await db.getAll(OUTBOX_STORE);
   const groups = new Map();
   for (const row of rows) {
-    if (row.rejected) continue;
+    // A pull-direction row is a refused server change, never a local edit
+    // to push back, even if an old build left it unflagged.
+    if (row.rejected || row.direction === 'pull') continue;
     const key = `${row.store}\u0000${row.recordId}`;
     const existing = groups.get(key);
     if (!existing) {
@@ -122,44 +156,129 @@ export async function markRejected(db, rows, reason) {
 /**
  * «إغلاق الكل»: drops every rejected row in one pass. It touches the rejected rows only — no
  * record, no queue entry that is still waiting to be sent — and it sends nothing.
+ *
+ * Two guards keep a discard from silently diverging a record:
+ *  - each row is re-read inside the transaction and only removed while it is
+ *    still rejected: an edit made after the list was read replaces the row
+ *    under the same key with a pending edit, and that edit must survive;
+ *  - every discarded push-side row leaves a verification marker (see
+ *    DISCARD_VERIFY_META_KEY) in the same transaction, so the re-pull that
+ *    follows proves the server copy landed — or re-flags a record the
+ *    server never had instead of leaving it local-only in silence.
+ * Pull-side rows need no marker: the server change exists, and the re-pull
+ * either lands it or recreates the blocked row.
  */
 export async function discardAllRejected(db) {
   const rows = await listRejected(db);
   if (!rows.length) return 0;
-  await db.tx([OUTBOX_STORE], 'readwrite', async (tx) => {
-    for (const row of rows) await tx.remove(OUTBOX_STORE, row.id);
+  let discarded = 0;
+  await db.tx([OUTBOX_STORE, 'meta'], 'readwrite', async (tx) => {
+    const removed = [];
+    for (const row of rows) {
+      const current = await tx.get(OUTBOX_STORE, row.id);
+      if (!current || !current.rejected) continue;
+      await tx.remove(OUTBOX_STORE, current.id);
+      removed.push(current);
+    }
+    await queueDiscardVerification(tx, removed);
+    discarded = removed.length;
   });
-  return rows.length;
+  return discarded;
 }
 
 export async function retryRejected(db, rowId) {
   const row = await db.get(OUTBOX_STORE, rowId);
-  if (!row) return null;
+  if (!row || !row.rejected) return null;
+  // Retrying a pull-side rejection means pulling again (fullRepull), never
+  // un-flagging the server's body into a local push.
+  if (row.direction === 'pull') return null;
   const next = { ...row };
   delete next.rejected;
   delete next.reason;
   delete next.rejectedAt;
+  next.attempt = (Number(next.attempt) || 0) + 1;
   await db.put(OUTBOX_STORE, next);
   return next;
 }
 
+/**
+ * «تجاهل وارجع لنسخة السيرفر» for one row. Returns true only when a still-
+ * rejected row was actually discarded; a row that a newer pending edit has
+ * already replaced is left queued and returns false. The verification
+ * marker is written in the same transaction as the removal, so closing the
+ * app between the discard and the re-pull cannot lose it.
+ */
 export async function discardRejected(db, rowId) {
-  await db.remove(OUTBOX_STORE, rowId);
+  let discarded = false;
+  await db.tx([OUTBOX_STORE, 'meta'], 'readwrite', async (tx) => {
+    const row = await tx.get(OUTBOX_STORE, rowId);
+    if (!row || !row.rejected) return;
+    await tx.remove(OUTBOX_STORE, row.id);
+    await queueDiscardVerification(tx, [row]);
+    discarded = true;
+  });
+  return discarded;
+}
+
+/** Canonical JSON: object keys sorted at every depth, so key order never changes a fingerprint. */
+function canonicalText(value) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'null';
+  if (Array.isArray(value)) return `[${value.map((entry) => canonicalText(entry)).join(',')}]`;
+  const keys = Object.keys(value).filter((key) => value[key] !== undefined).sort();
+  return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalText(value[key])}`).join(',')}}`;
 }
 
 /**
- * A batch id that depends only on what is inside the batch, so retrying the same work
- * after a lost response replays the same id and the server answers from its stored
- * result instead of writing the changes twice.
+ * 128-bit content fingerprint: four independent 32-bit lanes over the same
+ * text. The old single 32-bit FNV hash over `store:id:rev:at:attempt` did
+ * not cover the body at all, so a different body under the same rev/at (an
+ * edit in the same millisecond, a restored copy) rebuilt the same batch id
+ * and the server replayed the stored result over it — the change was
+ * acknowledged without ever being judged.
+ */
+export function contentFingerprint(text) {
+  let laneA = 0x811c9dc5; // FNV-1a
+  let laneB = 0x811c9dc5; // FNV-1
+  let laneC = 5381; // djb2 xor
+  let laneD = 0; // Jenkins one-at-a-time
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    laneA = Math.imul(laneA ^ code, 0x01000193) >>> 0;
+    laneB = (Math.imul(laneB, 0x01000193) ^ code) >>> 0;
+    laneC = (Math.imul(laneC, 33) ^ code) >>> 0;
+    laneD = (laneD + code) >>> 0;
+    laneD = (laneD + (laneD << 10)) >>> 0;
+    laneD ^= laneD >>> 6;
+  }
+  laneD = (laneD + (laneD << 3)) >>> 0;
+  laneD ^= laneD >>> 11;
+  laneD = (laneD + (laneD << 15)) >>> 0;
+  return [laneA, laneB, laneC, laneD]
+    .map((lane) => (lane >>> 0).toString(16).padStart(8, '0'))
+    .join('');
+}
+
+/**
+ * A batch id that depends only on what is inside the batch — bodies included —
+ * so retrying the same work after a lost response replays the same id and the
+ * server answers from its stored result instead of writing the changes twice,
+ * while any different content (body, restore/override flags, attempt) is a
+ * different batch the server must judge. The `batch2-` prefix keeps these ids
+ * from ever matching a stored pre-fingerprint batch.
  */
 export function batchIdFor(rows) {
-  const text = (rows || [])
-    .map((row) => `${row.store}:${row.recordId}:${row.rev || 0}:${row.at || ''}`)
-    .join('|');
-  let hash = 0x811c9dc5;
-  for (let index = 0; index < text.length; index += 1) {
-    hash ^= text.charCodeAt(index);
-    hash = Math.imul(hash, 0x01000193) >>> 0;
-  }
-  return `batch-${hash.toString(16)}-${(rows || []).length}`;
+  const list = rows || [];
+  const text = canonicalText(list.map((row) => ({
+    store: row.store,
+    recordId: row.recordId,
+    rev: row.rev || 0,
+    at: row.at || '',
+    attempt: row.attempt || 0,
+    restore: row.restore === true,
+    stockTimelineOverride: row.stockTimelineOverride === true,
+    logoShrinkOf: row.logoShrinkOf || null,
+    logoShrinkFields: Array.isArray(row.logoShrinkFields) ? row.logoShrinkFields : null,
+    body: row.body ?? null,
+  })));
+  return `batch2-${contentFingerprint(text)}-${list.length}`;
 }

@@ -4,9 +4,11 @@ import { BACKUP_DB_NAME, SCHEMA_VERSION, SYNCED_STORES, migrateSnapshot, isConne
 import { makeAuditRow } from './audit.js';
 import { newId } from './store.js';
 import { storeRule, validateBody, normalizeLegacyBody } from './sync/rules.js';
+import { conversionChangeLocked } from './domain/qty.js';
 
 export const BACKUP_FORMAT = 'pt-app-backup';
 export const BACKUP_FORMAT_VERSION = 1;
+export const SERVER_EXPORT_FORMAT = 'nomo-server-export';
 export const SNAPSHOT_STORE = 'snapshots';
 export const DAILY_SNAPSHOT_LIMIT = 7;
 export const RISKY_SNAPSHOT_LIMIT = 5;
@@ -96,7 +98,7 @@ export function sanitizeForBackup(data) {
     // A backup is his own file: only true secrets are kept out of it. A field that is merely
     // device-local (the id -> name map) stays in, so restoring brings the names back.
     const strip = rule ? (rule.neverBackup || rule.neverSync || []) : [];
-    out[storeName] = strip.length
+    out[storeName] = storeName === 'documents' ? rows.map((row) => ({ ...row, lines: Array.isArray(row.lines) ? row.lines.map((line, index) => ({ ...line, index })) : row.lines })) : strip.length
       ? rows.map((row) => {
         const copy = { ...row };
         for (const key of strip) delete copy[key];
@@ -121,8 +123,76 @@ export function buildBackupFile({ data, createdAt, schemaVersion }) {
   };
 }
 
+
+/**
+ * A server export (`GET /admin/export`, format `nomo-server-export`) is a
+ * flat record list, not a backup file. Convert it to the exact backup shape
+ * the importer already validates, so the recovery runbook's «download the
+ * server copy, then import it» actually works in the app. Anything malformed
+ * (unknown store, duplicate id, body/id mismatch, counts that disagree) is
+ * refused as an invalid file instead of being half-converted. The bodies are
+ * the server's current shapes; legacy shapes are healed by the same
+ * normalisation every import goes through.
+ */
+export function normalizeBackupFile(parsed) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)
+    || parsed.format !== SERVER_EXPORT_FORMAT) return parsed;
+  const invalid = { format: BACKUP_FORMAT, formatVersion: BACKUP_FORMAT_VERSION,
+    schemaVersion: SCHEMA_VERSION, createdAt: parsed.createdAt || null,
+    counts: {}, checksum: '', data: null, serverExportInvalid: true };
+  if (parsed.formatVersion !== 1 || !Array.isArray(parsed.records)) return invalid;
+  const data = {};
+  for (const storeName of SYNCED_STORES) data[storeName] = [];
+  const seen = new Set();
+  for (const record of parsed.records) {
+    if (!record || typeof record !== 'object' || Array.isArray(record)
+      || !SYNCED_STORES.includes(record.store)
+      || typeof record.id !== 'string' || !record.id
+      || !record.body || typeof record.body !== 'object' || Array.isArray(record.body)
+      || record.body.id !== record.id) return invalid;
+    const key = `${record.store}\u0000${record.id}`;
+    if (seen.has(key)) return invalid;
+    seen.add(key);
+    data[record.store].push(record.body);
+  }
+  if (parsed.counts !== undefined) {
+    if (!parsed.counts || typeof parsed.counts !== 'object' || Array.isArray(parsed.counts)) return invalid;
+    for (const [storeName, count] of Object.entries(parsed.counts)) {
+      if (!SYNCED_STORES.includes(storeName) || Number(count) !== data[storeName].length) return invalid;
+    }
+  }
+  const payload = sanitizeForBackup(data);
+  return {
+    format: BACKUP_FORMAT,
+    formatVersion: BACKUP_FORMAT_VERSION,
+    app: 'ptApp',
+    createdAt: parsed.createdAt || null,
+    schemaVersion: SCHEMA_VERSION,
+    counts: countRecords(payload),
+    checksum: checksumOf(payload),
+    data: payload,
+    serverExport: true,
+    workspaceId: parsed.workspaceId || null,
+  };
+}
+
+/**
+ * Whether boot may silently revive a local snapshot into an empty book.
+ * Only an UNLINKED device may: on a linked device whose first pull failed or
+ * is incomplete, the snapshot is an older (possibly wiped) book, and reviving
+ * it would queue it into the workspace and merge two books silently. There
+ * the snapshot stays in the backup centre for an explicit manual decision
+ * and the workspace book arrives by pull, never by resurrection.
+ */
+export function silentRecoveryDecision({ linked, empty, pending, hasSnapshot } = {}) {
+  if (!empty || pending > 0 || !hasSnapshot) return 'none';
+  return linked ? 'blocked-linked' : 'recover';
+}
+
 export function validateBackupFile(parsed) {
+  parsed = normalizeBackupFile(parsed);
   const errors = [];
+  if (parsed && parsed.serverExportInvalid) errors.push('backup.invalidFile');
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     return { ok: false, errors: ['backup.invalidFile'], counts: {} };
   }
@@ -197,7 +267,11 @@ export function validateBackupFile(parsed) {
     }
   }
   const counts = countRecords(parsed.data || {});
-  return { ok: errors.length === 0, errors, counts };
+  return {
+    ok: errors.length === 0, errors, counts,
+    serverExport: Boolean(parsed.serverExport),
+    workspaceId: parsed.workspaceId || null,
+  };
 }
 
 /** Refuses to replace non-empty stores with an empty payload. */
@@ -340,7 +414,14 @@ export async function latestUsableSnapshot(database) {
  * A pre-import snapshot is taken first; imported records get fresh revisions so they
  * sync like any edit and never bypass the outbox.
  */
-export async function importBackup({ dbAccess, store, backupDatabase, parsed, userId, deviceId, clock, mergeOnly = false }) {
+export async function importBackup({ dbAccess, store, backupDatabase, parsed, userId, deviceId, clock, mergeOnly = false, requireSnapshot = false, rollbackSnapshot = false, expectedWorkspaceId = null, allowForeignWorkspace = false }) {
+  // The dedicated pre-merge rollback: only meaningful as a merge on a linked
+  // device. A plain merge restore can never roll a merge back (the merged
+  // rows carry a newer stamp and merge never deletes), so restoring the
+  // pre-import snapshot through this path force-applies its rows and
+  // tombstones what appeared after it — as normal queued edits that sync.
+  parsed = normalizeBackupFile(parsed);
+  const rollback = Boolean(mergeOnly && rollbackSnapshot);
   // An import writes the whole book, so it is refused while the licence is read-only.
   if (store && typeof store.assertWritable === 'function') {
     try {
@@ -351,15 +432,43 @@ export async function importBackup({ dbAccess, store, backupDatabase, parsed, us
   }
   const validation = validateBackupFile(parsed);
   if (!validation.ok) return { ok: false, errors: validation.errors, counts: validation.counts };
+  // A server export names its workspace. Merging a foreign workspace's
+  // export into this linked book would mix two books and upload the
+  // foreign rows here, so it is refused before snapshot or write unless
+  // the caller explicitly confirmed that exact consequence. Replace on
+  // an unlinked device stays allowed (recovery seeding). Ordinary
+  // backups carry no workspaceId and cannot be checked this way.
+  if (mergeOnly && validation.serverExport && expectedWorkspaceId
+    && validation.workspaceId !== expectedWorkspaceId && !allowForeignWorkspace) {
+    return { ok: false, errors: ['backup.foreignWorkspaceRefused'], counts: validation.counts };
+  }
   const currentCounts = await store.counts();
   if (!mergeOnly) assertSafeReplace(currentCounts, validation.counts);
   const current = await dbAccess.readSnapshot(SYNCED_STORES);
+  // A merge over a live book is protected, never silent: the caller (the
+  // backup centre on a linked device) requires the pre-import snapshot, and
+  // without it nothing is written at all.
+  if (rollback && !backupDatabase) {
+    // A rollback without its own fresh pre-rollback snapshot would itself
+    // be irreversible: refuse before anything is written.
+    return { ok: false, errors: ['backup.mergeSnapshotRequired'], counts: {} };
+  }
+  if (mergeOnly && requireSnapshot && !backupDatabase) {
+    return { ok: false, errors: ['backup.mergeSnapshotRequired'], counts: {} };
+  }
   if (backupDatabase) {
-    await saveSnapshot(backupDatabase, {
-      kind: 'pre-import',
-      data: current,
-      note: 'before import',
-    });
+    try {
+      await saveSnapshot(backupDatabase, {
+        kind: 'pre-import',
+        data: current,
+        note: 'before import',
+      });
+    } catch (error) {
+      if (mergeOnly && requireSnapshot) {
+        return { ok: false, errors: ['backup.mergeSnapshotRequired'], counts: {} };
+      }
+      throw error;
+    }
   }
   const now = clock ? clock() : new Date().toISOString();
   // An older backup is migrated to the current schema before anything is written.
@@ -367,21 +476,183 @@ export async function importBackup({ dbAccess, store, backupDatabase, parsed, us
     parsed = { ...parsed, data: migrateSnapshot(parsed.data, Number(parsed.schemaVersion)) };
   }
   const counts = {};
+  const skippedCounts = {};
+  const protectedItems = [];
+  const protectedParties = [];
+  const protectedOpeningBalances = [];
+  // Items whose conversion is locked by movements already on this device: a
+  // merge may complete a missing datum on them, never rewrite a recorded
+  // one — the incoming row is held back and reported, not applied silently.
+  const itemsWithMovements = new Set();
+  for (const document of current.documents || []) {
+    for (const line of document.lines || []) if (line && line.itemId) itemsWithMovements.add(line.itemId);
+  }
+  // The party division lock, judged on the book as the merge will leave it:
+  // a merge (or a pre-import rollback) must not move a party that still has
+  // movements, exactly as the editor, the local store and the server refuse
+  // it — the incoming party row is held back and reported instead of
+  // stranding its documents, vouchers and opening balances in the old
+  // division. Movements the merge itself deletes (a newer tombstone in the
+  // file, or a rollback tombstoning what the snapshot never held) release
+  // the lock, and a brand-new movement the file books in the target
+  // division does not lock a move into that division; a movement that was
+  // already live on this device locks it whatever division it sits in.
+  const finalMovements = [];
+  if (mergeOnly) {
+    const movementStores = ['documents', 'payments', 'openingBalances'];
+    const finalByKey = new Map();
+    for (const storeName of movementStores) {
+      const existing = new Map((current[storeName] || [])
+        .map((row) => [row.id, normalizeLegacyBody(storeName, row)]));
+      for (const row of existing.values()) {
+        if (!row.deletedAt && row.partyId) {
+          finalByKey.set(`${storeName}\u0000${row.id}`, { partyId: row.partyId, division: row.division, preExisting: true });
+        }
+      }
+      const incoming = (sanitizeForBackup(parsed.data)[storeName] || [])
+        .map((row) => normalizeLegacyBody(storeName, row));
+      const incomingIds = new Set(incoming.map((row) => row.id));
+      for (const row of incoming) {
+        const previous = existing.get(row.id);
+        const applies = rollback || !previous
+          || String(row.updatedAt || '') > String(previous.updatedAt || '');
+        if (!applies) continue;
+        const key = `${storeName}\u0000${row.id}`;
+        if (row.deletedAt || !row.partyId) finalByKey.delete(key);
+        else {
+          finalByKey.set(key, {
+            partyId: row.partyId,
+            division: row.division,
+            preExisting: Boolean(previous && !previous.deletedAt),
+          });
+        }
+      }
+      if (rollback) {
+        for (const key of [...finalByKey.keys()]) {
+          const [keyStore, keyId] = key.split('\u0000');
+          if (keyStore === storeName && !incomingIds.has(keyId)) finalByKey.delete(key);
+        }
+      }
+    }
+    finalMovements.push(...finalByKey.values());
+  }
+  const partyMoveLocked = (row) => finalMovements.some((movement) => movement.partyId === row.id
+    && (movement.preExisting
+      || (movement.division !== row.division && movement.division !== 'shared')));
+  const partyDivisionProtected = (storeName, previous, row) => mergeOnly
+    && storeName === 'parties' && previous && !row.deletedAt
+    && row.division && previous.division && row.division !== previous.division
+    && partyMoveLocked(row);
+  // One live opening balance per party+role — the same rule the editor,
+  // the local store and the server enforce, judged on the book as this
+  // import will leave it. A merge/restore/server-export file carrying a
+  // second live row under a different id used to land beside the first
+  // and double the balance silently (the server only refused it later,
+  // on push). The duplicate is held back and reported instead: the row
+  // already on this device wins a merge, the earliest-created row wins
+  // inside a file that itself carries two, and a same-id edit — or a
+  // historical duplicate already live here — is never held. An applying
+  // tombstone for the old row (or a rollback tombstoning it for being
+  // absent from the snapshot) frees the key for its replacement.
+  const heldOpeningIds = new Set();
+  {
+    const incomingOpenings = (sanitizeForBackup(parsed.data).openingBalances || [])
+      .map((row) => normalizeLegacyBody('openingBalances', row));
+    const existingOpenings = new Map((current.openingBalances || [])
+      .map((row) => [row.id, normalizeLegacyBody('openingBalances', row)]));
+    const openingApplies = (row) => {
+      if (rollback) return true;
+      const previous = existingOpenings.get(row.id);
+      if (!mergeOnly || !previous) return true;
+      return String(row.updatedAt || '') > String(previous.updatedAt || '');
+    };
+    const incomingById = new Map(incomingOpenings.map((row) => [row.id, row]));
+    const occupants = new Map();
+    const occupy = (row) => {
+      const key = `${row.partyId}\u0000${row.role}`;
+      if (!occupants.has(key)) occupants.set(key, new Set());
+      occupants.get(key).add(row.id);
+    };
+    if (mergeOnly) {
+      for (const previous of existingOpenings.values()) {
+        if (previous.deletedAt) continue;
+        if (rollback && !incomingById.has(previous.id)) continue;
+        const incoming = incomingById.get(previous.id);
+        if (incoming && openingApplies(incoming)) continue;
+        occupy(previous);
+      }
+    }
+    const alreadyLive = (row) => {
+      const previous = existingOpenings.get(row.id);
+      return Boolean(mergeOnly && previous && !previous.deletedAt
+        && previous.partyId === row.partyId && previous.role === row.role);
+    };
+    const candidates = incomingOpenings
+      .filter((row) => !row.deletedAt && openingApplies(row))
+      .sort((a, b) => (alreadyLive(b) - alreadyLive(a))
+        || String(a.createdAt || a.updatedAt || '').localeCompare(String(b.createdAt || b.updatedAt || ''))
+        || String(a.id).localeCompare(String(b.id)));
+    for (const row of candidates) {
+      const key = `${row.partyId}\u0000${row.role}`;
+      const held = occupants.get(key);
+      if (alreadyLive(row) || !held || held.size === 0 || held.has(row.id)) {
+        occupy(row);
+      } else {
+        heldOpeningIds.add(row.id);
+      }
+    }
+  }
   const changed = [];
   const prepared = new Map();
+  const tombstonedCounts = {};
+  const revivedCounts = {};
   for (const storeName of SYNCED_STORES) {
-    // Rows land as written; legacy shapes heal at sync time (cleanBody and the
-    // Worker normalize identically), so a restore round-trips exactly.
-    const incoming = sanitizeForBackup(parsed.data)[storeName] || [];
-    const existing = new Map((current[storeName] || []).map((row) => [row.id, row]));
+    // Rows land HEALED: the same legacy normalisation sync applies, so an
+    // imported old book reads identically on this device, after sync, and
+    // on a device that never syncs. Comparisons use healed stamps on both
+    // sides, so a date-only stamp never outranks a real timestamp.
+    const incoming = (sanitizeForBackup(parsed.data)[storeName] || [])
+      .map((row) => normalizeLegacyBody(storeName, row));
+    const existing = new Map((current[storeName] || [])
+      .map((row) => [row.id, normalizeLegacyBody(storeName, row)]));
+    // The audit trail is append-only: a rollback never force-applies or
+    // tombstones it. Settings singletons force-apply but are never
+    // tombstoned for being absent from the snapshot.
+    const forceStore = rollback && storeName !== 'auditLog';
     const records = incoming.filter((row) => {
       const previous = existing.get(row.id);
+      if (storeName === 'openingBalances' && heldOpeningIds.has(row.id)) {
+        protectedOpeningBalances.push(row.id);
+        return false;
+      }
+      if (forceStore) {
+        if (storeName === 'items' && previous
+          && itemsWithMovements.has(row.id) && conversionChangeLocked(previous, row)) {
+          protectedItems.push(row.id);
+          return false;
+        }
+        if (partyDivisionProtected(storeName, previous, row)) {
+          protectedParties.push(row.id);
+          return false;
+        }
+        return true;
+      }
       // A merge restore must not resurrect a record deleted after this backup
       // was taken: the incoming copy predates the deletion, so the tombstone
       // stands and nothing is queued. A copy stamped after the deletion is a
       // deliberate later restore and still lands.
+      if (mergeOnly && previous && String(row.updatedAt || '') <= String(previous.updatedAt || '')) return false;
       if (mergeOnly && previous && previous.deletedAt && !row.deletedAt
         && String(row.updatedAt || '') <= String(previous.deletedAt)) return false;
+      if (mergeOnly && storeName === 'items' && previous
+        && itemsWithMovements.has(row.id) && conversionChangeLocked(previous, row)) {
+        protectedItems.push(row.id);
+        return false;
+      }
+      if (partyDivisionProtected(storeName, previous, row)) {
+        protectedParties.push(row.id);
+        return false;
+      }
       return true;
     }).map((row) => {
       const previous = existing.get(row.id);
@@ -394,18 +665,63 @@ export async function importBackup({ dbAccess, store, backupDatabase, parsed, us
         ...row,
         createdAt: keepsIdentity ? previous.createdAt : (row.createdAt || previous && previous.createdAt || now),
         createdBy: keepsIdentity ? previous.createdBy : (row.createdBy || previous && previous.createdBy || userId),
-        updatedAt: now,
-        updatedBy: userId,
-        deviceId,
+        // The row keeps its OWN stamp, author and device: stamping every
+        // merged/rolled-back row «now» made an old backup outrank a newer
+        // edit from another device on push (last-writer-wins by updatedAt).
+        // With the original stamp, a sequential push still applies, and a
+        // genuinely newer server edit wins as a visible conflict instead of
+        // being silently overwritten by the restore. The import itself is
+        // recorded by the audit row below, not by rewriting every stamp.
+        updatedAt: row.updatedAt || now,
+        updatedBy: row.updatedBy || userId,
+        deviceId: row.deviceId || deviceId,
         deletedAt: row.deletedAt || null,
-        rev: (previous ? previous.rev || 1 : row.rev || 1) + (previous ? 1 : 0),
+        rev: Math.max(Number(row.rev) || 1, previous ? (Number(previous.rev) || 1) + 1 : 0),
       };
     });
+    let tombstoned = 0;
+    if (forceStore && storeName !== 'settings') {
+      const incomingIds = new Set(incoming.map((row) => row.id));
+      for (const previous of existing.values()) {
+        if (incomingIds.has(previous.id) || previous.deletedAt) continue;
+        // What the merge (or anything after the snapshot) added is
+        // tombstoned as a normal queued delete, never hard-deleted and
+        // never silently kept: the rollback is visible and syncs.
+        records.push({
+          ...previous,
+          // Same rule as the merged rows: the tombstone keeps the record's
+          // own updatedAt (deletedAt carries the rollback moment), so a
+          // newer edit of this record on another device is protected by
+          // the conflict rule instead of being deleted by an old snapshot.
+          deletedAt: now,
+          rev: (previous.rev || 1) + 1,
+        });
+        tombstoned += 1;
+      }
+    }
+    tombstonedCounts[storeName] = tombstoned;
     counts[storeName] = records.length;
+    skippedCounts[storeName] = incoming.length - (records.length - tombstoned);
     prepared.set(storeName, records);
-    for (const record of records) changed.push({ store: storeName, record });
+    let revived = 0;
+    for (const record of records) {
+      // A record this import brings back over a local tombstone — above all
+      // the pre-import rollback reviving what was deleted after the
+      // snapshot — is a deliberate resurrection. It must queue with the
+      // `restore` flag, or the server's tombstone wins on push
+      // (conflict-lost) and the revival silently reverts on every device
+      // while the rollback toast already claimed it applied.
+      const previous = existing.get(record.id);
+      const isRevival = Boolean(previous && previous.deletedAt && !record.deletedAt);
+      if (isRevival) revived += 1;
+      changed.push({ store: storeName, record, revived: isRevival });
+    }
+    revivedCounts[storeName] = revived;
   }
-  const outboxRows = changed.map(({ store: storeName, record }) => store.outboxRow(storeName, record, record.deletedAt ? 'delete' : 'put'));
+  const outboxRows = changed.map(({ store: storeName, record, revived }) => {
+    const row = store.outboxRow(storeName, record, record.deletedAt ? 'delete' : 'put');
+    return revived ? { ...row, restore: true } : row;
+  });
   const auditRow = makeAuditRow({
     id: newId(),
     at: now,
@@ -415,7 +731,10 @@ export async function importBackup({ dbAccess, store, backupDatabase, parsed, us
     entity: 'backup',
     entityId: parsed.createdAt || now,
     division: null,
-    summary: `import ${Object.entries(counts).map(([key, value]) => `${key}:${value}`).join(' ')}`,
+    summary: `import ${Object.entries(counts).map(([key, value]) => `${key}:${value}`).join(' ')}`
+      + (mergeOnly ? ` skipped:${totalRecords(skippedCounts)} protected:${protectedItems.length + protectedParties.length + protectedOpeningBalances.length} revived:${totalRecords(revivedCounts)}` : '')
+      + (!mergeOnly && protectedOpeningBalances.length ? ` protected:${protectedOpeningBalances.length}` : '')
+      + (rollback ? ` rollback tombstoned:${totalRecords(tombstonedCounts)} revived:${totalRecords(revivedCounts)}` : ''),
   });
   // Seed the document counters past every imported number, so a restored book
   // never reissues a number it already contains.
@@ -455,7 +774,26 @@ export async function importBackup({ dbAccess, store, backupDatabase, parsed, us
   try {
     await store.refreshDerivedStores();
   } catch { /* rebuilt on next load */ }
-  return { ok: true, counts, mergeOnly };
+  // A merge reports exactly what landed and what was held back (newer on
+  // this device, or conversion-protected), so the caller can say so instead
+  // of a silent «تم الاستيراد» over a partly-skipped file.
+  return {
+    ok: true,
+    counts,
+    mergeOnly,
+    rollbackSnapshot: rollback,
+    tombstonedCounts,
+    tombstonedTotal: totalRecords(tombstonedCounts),
+    revivedCounts,
+    revivedTotal: totalRecords(revivedCounts),
+    appliedTotal: totalRecords(counts),
+    skippedCounts,
+    skippedTotal: totalRecords(skippedCounts),
+    protectedItems,
+    protectedParties,
+    protectedOpeningBalances,
+    protectedTotal: protectedItems.length + protectedParties.length + protectedOpeningBalances.length,
+  };
 }
 
 export function downloadText(filename, text) {

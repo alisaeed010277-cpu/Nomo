@@ -4,13 +4,14 @@
 
 import { DIVISION_IDS } from '../config/divisions.js';
 import { replayStock } from './stock.js';
-import { computePartyBalances, computeAccountBalances, computeDocumentTotals, allocationsByDocument } from './ledger.js';
+import { computePartyBalances, computeAccountBalances, computeDocumentTotals, allocationsByDocument, allocationAnomalies } from './ledger.js';
 
 const SEVERITY = {
   orphanReference: 'high',
   divisionMismatch: 'high',
   duplicateNumber: 'high',
   overAllocation: 'high',
+  anomalousAllocation: 'high',
   chequeInconsistent: 'medium',
   negativeStock: 'medium',
   itemWithoutCost: 'low',
@@ -100,6 +101,25 @@ export function checkIntegrity(dataset, options = {}) {
     if (allocated > remaining) over.push(`${invoice.number}: تخصيص ${allocated} > المتبقي ${remaining}`);
   }
   push(findings, 'overAllocation', over);
+
+  // Anomalous allocations in old data: pointed beyond the voucher's own
+  // value, written on a refund voucher, or aimed at a missing / another
+  // party's / non-invoice document. The readings cap these so no equation
+  // breaks silently, but the rows themselves are wrong and must be named
+  // here — a missing target already rides overAllocation above, so it is
+  // not repeated.
+  const anomalyText = {
+    'not-array': (row) => `دفعة ${row.paymentNumber}: تخصيصات غير صالحة`,
+    'bad-amount': (row) => `دفعة ${row.paymentNumber}: مبلغ تخصيص غير صالح`,
+    'on-refund': (row) => `دفعة ${row.paymentNumber}: تخصيص على سند رد لا يسدد فاتورة`,
+    'exceeds-voucher': (row) => `دفعة ${row.paymentNumber}: تخصيص ${row.pointed} أكبر من قيمة السند ${row.value}`,
+    'target-other-party': (row) => `دفعة ${row.paymentNumber} ← فاتورة طرف آخر ${row.documentNumber}`,
+    'target-wrong-type': (row) => `دفعة ${row.paymentNumber} ← مستند ليس فاتورة ${row.documentNumber}`,
+  };
+  push(findings, 'anomalousAllocation',
+    allocationAnomalies({ documents, payments })
+      .filter((row) => anomalyText[row.kind])
+      .map((row) => anomalyText[row.kind](row)));
 
   const cheques = [];
   for (const payment of payments) {

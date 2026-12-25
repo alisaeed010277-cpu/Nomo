@@ -1,17 +1,17 @@
 // Customers and suppliers: one set of components parameterised by role.
 
-import { computePartyBalances, computeAging, computeDocumentTotals, planAllocationRepair, statementLineDetails } from '../../domain/ledger.js';
-import { chequeCountsForParty, normaliseChequeMode } from '../../domain/cheques.js';
+import { computeAging, computeDocumentTotals, planAllocationRepair, statementLineDetails, purchaseCreditApplied, partyHasMovements, partyDivisionListRows } from '../../domain/ledger.js';
+import { chequeCountsForParty, normaliseChequeMode, chequeStatusLabelKey } from '../../domain/cheques.js';
 import { creditDaysFor, DEFAULT_CREDIT_DAYS } from '../../domain/credit.js';
 import { can } from '../../auth/permissions.js';
 import { normalizeArabic } from '../../domain/search.js';
-import { t } from '../../i18n/ar.js';
+import { t, hasKey } from '../../i18n/ar.js';
 import { money, qty, date as fmtDate, digits, today, balanceWords } from '../format.js';
 import {
   el, frag, clear, pageHeader, card, button, iconButton, field, textInput, numberInput, textArea,
-  emptyState, chip, dataTable, segmented, sectionTitle, printBlock, afterSave,
+  emptyState, chip, dataTable, segmented, sectionTitle, printBlock, afterSave, consumeNewRoute,
 } from '../components.js';
-import { openSheet, confirmSheet, closeTopSheet, requirePasswordSheet, EDIT_DELETE_PASSWORD } from '../sheet.js';
+import { openSheet, confirmSheet, requirePasswordSheet, EDIT_DELETE_PASSWORD } from '../sheet.js';
 import { toast } from '../toast.js';
 import { buildStatementPlan } from '../../docs/documents.js';
 import { buildWorkbook, statementSheet } from '../../docs/xlsx.js';
@@ -28,6 +28,28 @@ const TYPE_LABEL = {
   purchaseCredit: 'documents.types.purchaseCredit',
 };
 
+/**
+ * Rows behind the list AND its Excel export — one reading for both.
+ * Balance/overdue are the DOCUMENT-division slice (partyDivisionListRows);
+ * scopeDivision names the division the figure belongs to, while the
+ * party's own registered division stays on the row for the name suffix.
+ */
+export function partyListRows({ dataset, derived, division, role, chequeOptions, asOf }) {
+  return partyDivisionListRows({
+    parties: dataset.parties,
+    documents: dataset.documents,
+    payments: dataset.payments,
+    openingBalances: dataset.openingBalances,
+    items: dataset.items,
+    division,
+    role,
+    asOf: asOf || today(),
+    partyBalances: derived.partyBalances,
+  }, chequeOptions || {}).map(({ party, division: rowDivision, balance, overdue, lastActivity }) => ({
+    ...party, balance, overdue, lastActivity, scopeDivision: rowDivision,
+  }));
+}
+
 export async function renderList(ctx, { role }) {
   const { store, route, container, navigate } = ctx;
   const division = route.division;
@@ -37,40 +59,35 @@ export async function renderList(ctx, { role }) {
   const chequeOptions = { chequeBalanceAt: settings.private.chequeBalanceAt };
   const state = { search: '', page: 1, pageSize: 50 };
 
-  const parties = dataset.parties
-    .filter((party) => (division === 'consolidated' ? true : party.division === division))
-    .filter((party) => (role === 'supplier' ? party.isSupplier : party.isCustomer));
+  // Balance and overdue by DOCUMENT division, the aging/dashboard slice:
+  // a party that now sits in another division but owes on this division's
+  // invoices is listed here with this division's balance, and the Excel
+  // export below reads these same rows.
+  const listRows = partyListRows({ dataset, derived, division, role, chequeOptions });
 
   const listNode = el('div', { class: 'stack' });
 
   function rows() {
     const needle = normalizeArabic(state.search);
-    return parties
-      .filter((party) => {
-        if (!needle) return true;
-        return normalizeArabic(party.name).includes(needle) || String(party.phone || '').includes(state.search.trim());
-      })
-      .map((party) => {
-        const balances = derived.partyBalances.get(party.id) || { customer: 0, supplier: 0, lastActivity: null };
-        const balance = role === 'supplier' ? balances.supplier : balances.customer;
-        const aging = computeAging({
-          partyId: party.id,
-          role,
-          documents: dataset.documents,
-          payments: dataset.payments,
-          openingBalances: dataset.openingBalances,
-          asOf: today(),
-        }, chequeOptions);
-        const overdue = aging.overdueTotal;
-        return { ...party, balance, overdue, lastActivity: balances.lastActivity };
-      })
-      .sort((a, b) => Math.abs(b.balance) - Math.abs(a.balance));
+    if (!needle) return listRows;
+    return listRows.filter((party) => normalizeArabic(party.name).includes(needle)
+      || String(party.phone || '').includes(state.search.trim()));
   }
 
   function renderRows() {
     clear(listNode);
     const all = rows();
     if (all.length === 0) {
+      // A search that matched nothing is not an empty book: «لا يوجد عملاء
+      // بعد» over existing customers (with an add-first hint) misleads.
+      // The empty-book state is only for no search at all (3.3.28).
+      if (state.search.trim() !== '') {
+        listNode.appendChild(emptyState({
+          title: t('common.noResults'),
+          hint: t('common.noResultsHint'),
+        }));
+        return;
+      }
       listNode.appendChild(emptyState({
         title: role === 'supplier' ? t('parties.emptySuppliers') : t('parties.emptyCustomers'),
         hint: t('parties.emptyHint'),
@@ -91,7 +108,8 @@ export async function renderList(ctx, { role }) {
       onRowClick: (party) => navigate('parties', party.id),
       renderCell: (party, column) => {
         if (column.key === 'name') {
-          const suffix = division === 'consolidated' ? ` (${t(`divisions.${party.division}`)})` : '';
+          const suffix = division === 'consolidated' || party.division !== division
+            ? ` (${t(`divisions.${party.division}`)})` : '';
           return `${party.name}${suffix}`;
         }
         if (column.key === 'phone') return party.phone ? digits(party.phone) : '—';
@@ -139,7 +157,7 @@ export async function renderList(ctx, { role }) {
             rows: all.map((party) => [
               party.name,
               party.phone ? digits(party.phone) : '',
-              t(`divisions.${party.division}`),
+              t(`divisions.${party.scopeDivision}`),
               party.balance,
               party.overdue > 0 ? party.overdue : 0,
             ]),
@@ -168,13 +186,14 @@ export async function renderList(ctx, { role }) {
   container.appendChild(listNode);
   renderRows();
 
-  if (route.id === 'new') openEditor(ctx, { role, division: division === 'consolidated' ? 'chicks' : division });
+  if (route.id === 'new') { consumeNewRoute(ctx); openEditor(ctx, { role, division: division === 'consolidated' ? 'chicks' : division }); }
 }
 
 export async function openEditor(ctx, { role, division, party }) {
   const { store } = ctx;
   const isEdit = Boolean(party);
   const draft = {
+    ...(party ? { rev: party.rev } : {}),
     division: party ? party.division : division,
     name: party ? party.name : '',
     phone: party ? party.phone || '' : '',
@@ -185,16 +204,32 @@ export async function openEditor(ctx, { role, division, party }) {
     isCustomer: party ? party.isCustomer : role === 'customer',
     isSupplier: party ? party.isSupplier : role === 'supplier',
   };
+  // An idle party (no document, voucher or opening balance) may move to
+  // another division from here; a party with movements stays locked to its
+  // division, exactly as the store refuses the change on save. The check is
+  // read when the editor opens — if a movement lands meanwhile, the store
+  // guard still refuses with the same Arabic message in the sheet.
+  let divisionLocked = false;
+  if (party) {
+    const [documents, payments, openingBalances] = await Promise.all([
+      store.list('documents'), store.list('payments'), store.list('openingBalances'),
+    ]);
+    divisionLocked = partyHasMovements(party.id, { documents, payments, openingBalances });
+  }
   const body = el('div', { class: 'stack' });
   const divisionPicker = el('div', { class: 'segmented' });
   for (const id of ['chicks', 'feed', 'meds']) {
     divisionPicker.appendChild(el('button', {
       type: 'button',
       class: `segmented__item${draft.division === id ? ' segmented__item--active' : ''}`,
-      disabled: isEdit,
+      disabled: divisionLocked,
       onClick: () => {
-        if (isEdit) return;
+        if (divisionLocked) return;
+        const changed = draft.division !== id;
         draft.division = id;
+        // Hand-built segmented strip: bubble a change so a division-only
+        // edit marks the draft instead of closing silently (3.3.27).
+        if (changed) divisionPicker.dispatchEvent(new Event('change', { bubbles: true }));
         renderDivision();
       },
     }, t(`divisions.${id}`)));
@@ -205,7 +240,15 @@ export async function openEditor(ctx, { role, division, party }) {
     });
   };
 
-  body.appendChild(field({ label: t('parties.division'), control: divisionPicker, hint: t('parties.divisionHint') }));
+  body.appendChild(field({
+    label: t('parties.division'),
+    control: divisionPicker,
+    hint: !isEdit
+      ? t('parties.divisionHint')
+      : divisionLocked
+        ? t('validation.partyDivisionHasMovements')
+        : t('parties.divisionHintIdle'),
+  }));
   body.appendChild(field({
     label: t('parties.name'),
     control: textInput({ value: draft.name, onInput: (value) => { draft.name = value; } }),
@@ -246,7 +289,7 @@ export async function openEditor(ctx, { role, division, party }) {
       el('span', { class: 'checkbox__label' }, t('parties.isSupplier')))));
   body.appendChild(field({ label: t('common.notes'), control: textArea({ value: draft.notes, onInput: (value) => { draft.notes = value; } }) }));
 
-  openSheet({
+  const sheet = openSheet({
     title: isEdit ? t('parties.editTitle') : (role === 'supplier' ? t('parties.newSupplier') : t('parties.newCustomer')),
     content: body,
     actions: [
@@ -265,10 +308,10 @@ export async function openEditor(ctx, { role, division, party }) {
               await store.create('parties', { ...draft, nameNormalized: normalizeArabic(draft.name), linkGroupId: null });
               toast(t(draft.isSupplier && !draft.isCustomer ? 'parties.createdSupplier' : 'parties.createdCustomer'), { tone: 'success' });
             }
-            afterSave(ctx, draft.isSupplier && !draft.isCustomer ? 'suppliers' : 'customers');
+            afterSave(ctx, draft.isSupplier && !draft.isCustomer ? 'suppliers' : 'customers', sheet);
           } catch (error) {
             const message = error && error.code ? t(error.code) : String(error && error.message ? error.message : error);
-            body.insertBefore(el('p', { class: 'inline-error' }, message), body.firstChild);
+            sheet.showError(message);
           }
         },
       },
@@ -297,7 +340,7 @@ function openDistribution(ctx, party, role, plan) {
         el('span', { class: 'muted' }, money(allocation.amount))));
     }
   }
-  openSheet({
+  const sheet = openSheet({
     title: t('parties.distributeTitle'),
     content: body,
     size: 'tall',
@@ -310,15 +353,18 @@ function openDistribution(ctx, party, role, plan) {
         onClick: async () => {
           // Applying allocations edits existing vouchers: password first.
           if (!(await requirePasswordSheet())) return;
-          let applied = 0;
-          for (const row of plan.rows) {
-            const allocations = [...row.existing, ...row.allocations.map((allocation) => ({
-              documentId: allocation.documentId, amount: allocation.amount,
-            }))];
-            await ctx.store.update('payments', row.paymentId, { allocations }, { summary: t('parties.distributeSummary') });
-            applied += row.applied;
-          }
-          closeTopSheet();
+          // One atomic, staleness-checked commit: if the book moved since
+          // the preview, nothing is written and the error shows here, at
+          // the apply button.
+          const applied = await ctx.store.applyPartyAllocation({
+            partyId: party.id,
+            role,
+            plan,
+            asOf: plan.asOf || today(),
+            chequeBalanceAt: plan.chequeBalanceAt,
+            summary: t('parties.distributeSummary'),
+          });
+          sheet.close();
           toast(t('parties.distributed', { amount: money(applied), count: digits(plan.invoiceCount) }), { tone: 'success' });
           ctx.rerender();
         },
@@ -339,7 +385,22 @@ export async function renderDetail(ctx, roleOverride) {
   const settings = await store.settings();
   const chequeOptions = { chequeBalanceAt: settings.private.chequeBalanceAt };
   const balances = derived.partyBalances.get(party.id) || { customer: 0, supplier: 0, lastActivity: null };
-  const role = roleOverride || (party.isSupplier && !party.isCustomer ? 'supplier' : 'customer');
+  // A side exists on this page when the role flag is set OR anything is
+  // booked on it — documents, payments, or an opening balance alone. A
+  // removed role kept only by its opening balance used to get no tab, no
+  // statement and no opening-balance editor here, so that balance was
+  // unreachable from the party's own page (3.3.27).
+  const hasSupplierMovements = dataset.documents.some((doc) => doc.partyId === party.id
+      && ['purchase', 'purchaseReturn', 'purchaseCredit'].includes(doc.type))
+    || dataset.payments.some((pay) => pay.partyId === party.id && pay.role === 'supplier')
+    || dataset.openingBalances.some((row) => row.partyId === party.id && row.role === 'supplier');
+  const hasCustomerMovements = dataset.documents.some((doc) => doc.partyId === party.id
+      && ['sale', 'saleReturn', 'compensation'].includes(doc.type))
+    || dataset.payments.some((pay) => pay.partyId === party.id && pay.role === 'customer')
+    || dataset.openingBalances.some((row) => row.partyId === party.id && row.role === 'customer');
+  const role = roleOverride
+    || ((party.isSupplier || hasSupplierMovements) && !party.isCustomer && !hasCustomerMovements
+      ? 'supplier' : 'customer');
   const balance = role === 'supplier' ? balances.supplier : balances.customer;
   const words = balanceWords(balance, role);
   const aging = computeAging({
@@ -348,6 +409,7 @@ export async function renderDetail(ctx, roleOverride) {
     documents: dataset.documents,
     payments: dataset.payments,
     openingBalances: dataset.openingBalances,
+          items: dataset.items,
     asOf: today(),
   }, chequeOptions);
   const roleTypes = role === 'supplier'
@@ -366,8 +428,11 @@ export async function renderDetail(ctx, roleOverride) {
     documents: dataset.documents,
     payments: dataset.payments,
     openingBalances: dataset.openingBalances,
+    items: dataset.items,
     asOf: today(),
   }, chequeOptions);
+  repair.asOf = today();
+  repair.chequeBalanceAt = chequeOptions.chequeBalanceAt;
 
   container.appendChild(pageHeader({
     title: party.name,
@@ -375,7 +440,7 @@ export async function renderDetail(ctx, roleOverride) {
     actions: frag(
       button({ label: t('common.edit'), tone: 'ghost', onClick: () => openEditor(ctx, { role, division: party.division, party }) }),
       button({ label: t('parties.openingBalance'), tone: 'ghost', onClick: () => openOpeningBalance(ctx, party, role) }),
-      ...(party.isCustomer && party.isSupplier
+      ...((party.isCustomer || hasCustomerMovements) && (party.isSupplier || hasSupplierMovements)
         ? [
           button({ label: t('parties.statementCustomer'), tone: 'ghost', onClick: () => openStatement(ctx, party, 'customer', dataset.documents.filter((d) => d.partyId === party.id), dataset.payments.filter((p) => p.partyId === party.id), dataset) }),
           button({ label: t('parties.statementSupplier'), tone: 'ghost', onClick: () => openStatement(ctx, party, 'supplier', dataset.documents.filter((d) => d.partyId === party.id), dataset.payments.filter((p) => p.partyId === party.id), dataset) }),
@@ -387,7 +452,8 @@ export async function renderDetail(ctx, roleOverride) {
         tone: 'danger',
         onClick: async () => {
           const hasMovements = dataset.documents.some((document) => document.partyId === party.id)
-            || dataset.payments.some((payment) => payment.partyId === party.id);
+            || dataset.payments.some((payment) => payment.partyId === party.id)
+            || dataset.openingBalances.some((row) => row.partyId === party.id);
           if (hasMovements) {
             await confirmSheet({
               title: t('parties.deleteTitle'),
@@ -406,9 +472,9 @@ export async function renderDetail(ctx, roleOverride) {
           });
           if (!confirmed) return;
           try {
-            await store.remove('parties', party.id, { confirmText: EDIT_DELETE_PASSWORD });
+            await store.remove('parties', party.id, { confirmText: EDIT_DELETE_PASSWORD, expectedRev: party.rev });
           } catch (error) {
-            toast(t(error && error.code ? error.code : 'common.error'), { tone: 'danger' });
+            toast(t(error && error.code && hasKey(error.code) ? error.code : 'common.error'), { tone: 'danger' });
             return;
           }
           toast(t('parties.deleted'), { tone: 'success' });
@@ -417,7 +483,7 @@ export async function renderDetail(ctx, roleOverride) {
       })),
   }));
 
-  if (party.isCustomer && party.isSupplier) {
+  if ((party.isCustomer || hasCustomerMovements) && (party.isSupplier || hasSupplierMovements)) {
     container.appendChild(segmented({
       options: [
         { value: 'customer', label: t('parties.statementCustomer') },
@@ -435,7 +501,7 @@ export async function renderDetail(ctx, roleOverride) {
     el('div', { class: 'kpi' },
       el('span', { class: 'kpi__label' }, t('parties.overdue')),
       el('strong', { class: 'kpi__value' }, money(aging.overdueTotal)),
-      el('span', { class: 'kpi__hint' }, t('parties.agingHint'))),
+      el('span', { class: 'kpi__hint' }, aging.creditRemaining > 0 ? t('parties.unallocatedCreditHint', { amount: money(aging.creditRemaining) }) : t('parties.agingHint'))),
     el('div', { class: 'kpi' },
       el('span', { class: 'kpi__label' }, t('parties.creditLimit')),
       el('strong', { class: 'kpi__value' }, party.creditLimit ? money(party.creditLimit) : '—'),
@@ -520,7 +586,7 @@ async function openOpeningBalance(ctx, party, role) {
       onChange: (value) => { amount = value || 0; },
     }),
   }));
-  openSheet({
+  const sheet = openSheet({
     title: t('parties.openingBalance'),
     content: body,
     actions: [
@@ -531,10 +597,10 @@ async function openOpeningBalance(ctx, party, role) {
         closeOnClick: false,
         onClick: async () => {
           if (existing && !(await requirePasswordSheet())) return;
-          if (existing) await store.update('openingBalances', existing.id, { amount });
+          if (existing) await store.update('openingBalances', existing.id, { amount, rev: existing.rev });
           else await store.create('openingBalances', { partyId: party.id, role, amount, division: party.division });
           toast(t('common.saved'), { tone: 'success' });
-          closeTopSheet();
+          sheet.close();
           ctx.rerender();
         },
       },
@@ -546,14 +612,17 @@ async function openOpeningBalance(ctx, party, role) {
 export function statementMovements({ party, role, documents, payments, dataset, chequeBalanceAt }) {
   const mode = normaliseChequeMode(chequeBalanceAt);
   const rows = [];
-  const openingRow = (dataset.openingBalances || []).find((row) => row.partyId === party.id && row.role === role);
-  const opening = openingRow ? openingRow.amount : 0;
+  // Every opening row counts (a merge/restore can leave two), exactly as the
+  // party balance sums them — the first row alone hid the rest.
+  const openingRows = (dataset.openingBalances || []).filter((row) => row.partyId === party.id && row.role === role);
+  const openingRow = openingRows[0] || null;
+  const opening = openingRows.reduce((sum, row) => sum + Math.trunc(row.amount || 0), 0);
   if (openingRow) {
     // a supplier's positive opening balance is money we owe them, so it sits on the credit side
     const openingCredit = role === 'supplier' ? opening > 0 : opening < 0;
     rows.push({
       date: openingRow.date || '', label: t('parties.openingBalance'), reference: '—',
-      debit: openingCredit ? 0 : Math.abs(opening), credit: openingCredit ? Math.abs(opening) : 0, balance: opening,
+      debit: openingCredit ? 0 : Math.abs(opening), credit: openingCredit ? Math.abs(opening) : 0, balance: opening, kind: 'opening',
     });
   }
   const entries = [];
@@ -562,9 +631,16 @@ export function statementMovements({ party, role, documents, payments, dataset, 
   const wantedTypes = role === 'supplier'
     ? ['purchase', 'purchaseReturn', 'purchaseCredit']
     : ['sale', 'saleReturn', 'compensation'];
+  const creditApplied = role === 'supplier'
+    ? purchaseCreditApplied({ documents: (dataset && dataset.documents) || documents, items: dataset && dataset.items })
+    : null;
   for (const document of documents) {
     if (!wantedTypes.includes(document.type)) continue;
     const totals = computeDocumentTotals(document);
+    // A discount notice debits what APPLIED, not the written legacy excess.
+    const amount = document.type === 'purchaseCredit'
+      ? (creditApplied.get(document.id) || { total: 0 }).total
+      : totals.total;
     const isDebit = role === 'supplier'
       ? ['purchaseReturn', 'purchaseCredit'].includes(document.type)
       : document.type === 'sale';
@@ -574,8 +650,8 @@ export function statementMovements({ party, role, documents, payments, dataset, 
       seq: seq++,
       label: t(TYPE_LABEL[document.type] || document.type),
       reference: document.number || '',
-      debit: isDebit ? totals.total : 0,
-      credit: isDebit ? 0 : totals.total,
+      debit: isDebit ? amount : 0,
+      credit: isDebit ? 0 : amount,
       kind: document.type,
       // 3.3.16: the invoice's items detailed under it, display only — the
       // totals and running balance below never read these lines.
@@ -600,7 +676,11 @@ export function statementMovements({ party, role, documents, payments, dataset, 
     }
   }
   for (const payment of payments) {
-    if (payment.role && payment.role !== role) continue;
+    // A legacy voucher with no role recorded moves NEITHER side's balance
+    // (computePartyBalances ignores it), so it must not enter either
+    // statement of a dual-role party — it used to close the customer
+    // statement at 300 and the supplier's at 700 against a 1,000 balance.
+    if (payment.role !== role) continue;
     const amount = Math.trunc(payment.amount || 0);
     const discount = Math.trunc(payment.discount || 0);
     const counted = chequeCountsForParty(payment, mode);
@@ -613,13 +693,23 @@ export function statementMovements({ party, role, documents, payments, dataset, 
       date: payment.date,
       createdAt: String(payment.createdAt || ''),
       seq: seq++,
-      label: t(counted
-        ? (payment.direction === 'in' ? 'parties.collection' : 'parties.supplierPayment')
-        : 'parties.unclearedChequeRow'),
+      // A bounced cheque is final and a cancelled one is void: neither is
+      // «لم يُحصّل بعد» (that is only a pending cheque awaiting its day),
+      // and an unknown legacy status is named unknown, never pending.
+      label: (payment.cheque && chequeStatusLabelKey(payment.cheque.status) === 'cheque.status.unknown')
+        ? t('parties.unknownChequeRow')
+        : t(counted
+          ? (payment.direction === 'in' ? 'parties.collection' : 'parties.supplierPayment')
+          : (payment.cheque && payment.cheque.status === 'bounced' ? 'parties.bouncedChequeRow'
+            : payment.cheque && payment.cheque.status === 'cancelled' ? 'parties.cancelledChequeRow'
+              : 'parties.unclearedChequeRow')),
       reference: payment.number || '',
       debit: isCreditRow ? 0 : moved,
       credit: isCreditRow ? moved : 0,
       kind: counted ? 'payment' : 'unclearedCheque',
+      // A bounced/cancelled (or not-yet-counting) cheque moves nothing, but
+      // its amount still prints on the statement/Excel for the record.
+      chequeAmount: counted ? 0 : amount,
     });
   }
   entries.sort((a, b) => {
@@ -658,16 +748,24 @@ export async function openStatement(ctx, party, role, documents, payments, datas
     documents: dataset.documents,
     payments: dataset.payments,
     openingBalances: dataset.openingBalances,
+          items: dataset.items,
     asOf: today(),
   }, { chequeBalanceAt: settings.private.chequeBalanceAt });
+  // Pending cheques (missing status is the legacy pending) AND cheques
+  // whose stored status is unknown: the unknown one used to vanish from
+  // this table entirely. It rides along with its raw status so the plan
+  // labels it «حالة غير معروفة», never «معلّق».
   const pendingCheques = (dataset.payments || [])
-    .filter((payment) => payment.partyId === party.id && payment.method === 'cheque' && payment.cheque
-      && (payment.cheque.status === 'pending' || payment.cheque.status === undefined))
+    .filter((payment) => payment.partyId === party.id && payment.role === role && payment.method === 'cheque' && payment.cheque
+      && (payment.cheque.status === 'pending' || payment.cheque.status === undefined
+        || payment.cheque.status === null || payment.cheque.status === ''
+        || chequeStatusLabelKey(payment.cheque.status) === 'cheque.status.unknown'))
     .map((payment) => ({
       number: payment.cheque.number,
       bank: payment.cheque.bankName,
       dueDate: payment.cheque.dueDate,
       amount: payment.amount,
+      status: payment.cheque.status,
     }));
   const plan = buildStatementPlan({
     party,
@@ -677,7 +775,7 @@ export async function openStatement(ctx, party, role, documents, payments, datas
     opening,
     closing,
     totals,
-    overdue: { amount: ageing.overdueTotal || 0, maxDays: ageing.maxDaysOverdue || 0 },
+    overdue: { amount: ageing.overdueTotal || 0, maxDays: ageing.maxDaysOverdue || 0, creditRemaining: ageing.creditRemaining || 0, grossAmount: ageing.overdueGrossTotal || 0 },
     pendingCheques,
     scope: `${t(`divisions.${party.division}`)} · ${role === 'supplier' ? t('parties.supplier') : t('parties.customer')}`,
     // the printed sheet names the party by the side this statement is for
@@ -686,8 +784,8 @@ export async function openStatement(ctx, party, role, documents, payments, datas
   const name = party.name || '';
   return openDocumentPreview({
     plan,
-    fileName: statementFileName(party.id, dated.length ? dated[0].date : today(), dated.length ? dated[dated.length - 1].date : today(), 'pdf'),
-    xlsxName: statementFileName(party.id, dated.length ? dated[0].date : today(), dated.length ? dated[dated.length - 1].date : today(), 'xlsx'),
+    fileName: statementFileName(name, dated.length ? dated[0].date : today(), dated.length ? dated[dated.length - 1].date : today(), 'pdf', role === 'supplier' ? t('parties.supplier') : t('parties.customer')),
+    xlsxName: statementFileName(name, dated.length ? dated[0].date : today(), dated.length ? dated[dated.length - 1].date : today(), 'xlsx', role === 'supplier' ? t('parties.supplier') : t('parties.customer')),
     title: `${t('parties.statement')} · ${name}`,
     pdfOptions: { title: `${t('parties.statement')} ${name}`, author: settings.public.businessName || 'Nomo' },
     partyPhone: party.phone || '',

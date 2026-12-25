@@ -24,9 +24,14 @@ export const SYNC_LIMITS = {
   // client could damage by writing. Protocol 4 (3.3.6): an item's alt-unit factor may
   // be fractional (20.5 sacks per ton) and the server refuses sales beyond the stock
   // on hand; an older client truncates the factor and would oversell, so it must
-  // update before it syncs again.
-  minClientProtocol: 4,
-  protocolVersion: 4,
+  // update before it syncs again. Protocol 5 (3.3.26): items carry
+  // defaultCostHistory, and the conversion-lock / discount-notice guards assume
+  // a client that surfaces pull rejections and dates default-cost changes; a
+  // 3.3.22 device would silently diverge on a locked conversion and rewrite
+  // past profit by editing the default cost, so it must update (close/open
+  // twice) before it syncs again. Local work continues while sync is paused.
+  minClientProtocol: 5,
+  protocolVersion: 5,
   maxChangesPerPush: 200,
   maxPushBytes: 1048576,
   maxPullLimit: 500,
@@ -107,6 +112,7 @@ export const STORE_RULES = {
       altUnits: 'altUnits',
       defaultSalePrice: 'moneyNonNeg|null',
       defaultCost: 'moneyNonNeg|null',
+      defaultCostHistory: 'costHistory',
       minStock: 'int|null',
       tracksStock: 'bool',
       active: 'bool',
@@ -268,6 +274,12 @@ export const STORE_RULES = {
       medsExpiryRequired: 'bool',
       categories: 'json',
       divisionNames: 'json',
+      // Per-field edit stamps on both settings rows: pull delivers only
+      // the latest settings row, so a field edited after a first winner
+      // but before a second winner (which never touched it) can only be
+      // judged against when THAT field last changed on the server. The
+      // device-only fields below are never stamped.
+      fieldUpdatedAt: 'fieldStamps',
     },
     // What lives on one device and must never leave it, not even inside a synced settings
     // row: the quick-unlock secret, and the id -> name map. userNames is a local display
@@ -307,6 +319,9 @@ const TYPE_CHECKS = {
   docType: (value) => DOCUMENT_TYPE_VALUES.indexOf(value) !== -1,
   allocationMethod: (value) => ['fixedPercent', 'salesShare', 'equal', 'none'].indexOf(value) !== -1,
   intArray: (value) => Array.isArray(value) && value.length <= 20 && value.every((row) => Number.isInteger(row)),
+  costHistory: (value) => Array.isArray(value) && value.length <= 200 && value.every((row) => isPlainObject(row)
+    && typeof row.at === 'string' && row.at.length <= 40
+    && Number.isInteger(row.value) && row.value >= 0 && row.value <= SYNC_LIMITS.maxMoney),
   altUnits: (value) => Array.isArray(value) && value.length <= 20 && value.every((row) => isPlainObject(row)
     && typeof row.name === 'string' && row.name.length <= 60
     && typeof row.factor === 'number' && Number.isFinite(row.factor) && row.factor > 0
@@ -348,6 +363,9 @@ const TYPE_CHECKS = {
     && Object.keys(value).every((key) => ['chicks', 'feed', 'meds'].indexOf(key) !== -1)
     && Object.keys(value).every((key) => Number.isInteger(value[key]))),
   json: (value) => value === null || isPlainObject(value) || Array.isArray(value),
+  fieldStamps: (value) => isPlainObject(value) && Object.keys(value).length <= 40
+    && Object.keys(value).every((key) => /^[A-Za-z][A-Za-z0-9]*$/.test(key)
+      && TYPE_CHECKS.timestamp(value[key])),
 };
 
 function isPlainObject(value) {
@@ -412,9 +430,9 @@ export function normalizeLegacyBody(store, body) {
       out.invoiceDiscount = { ...out.invoiceDiscount, value: 0 };
     }
     if (Array.isArray(out.lines)) {
-      out.lines = out.lines.map((line) => {
+      out.lines = out.lines.map((line, index) => {
         if (!isPlainObject(line)) return line;
-        const next = { ...line };
+        const next = { ...line, index };
         if (Number.isInteger(next.discountValue) && next.discountValue < 0) next.discountValue = 0;
         // Medicines were stored month-only by some old rows; the editor stores
         // the month's last day, so heal to exactly that.
@@ -505,12 +523,15 @@ export function validateBody(store, body) {
  * createdBy stay immutable on every row; createdAt is exempt only where the table says so
  * (the settings singletons, whose identity is the id).
  */
-export function immutableViolation(store, id, incoming, stored) {
+export function immutableViolation(store, id, incoming, stored, options) {
   if (!incoming || !stored) return null;
   const exempt = IMMUTABLE_EXEMPT[store];
   const skip = exempt && exempt.ids.indexOf(id) !== -1 ? exempt.fields : [];
   for (const field of IMMUTABLE_FIELDS) {
     if (skip.indexOf(field) !== -1) continue;
+    // An idle party (no live movement anywhere) may move division; the caller
+    // proves idleness against the whole book before passing this option.
+    if (field === 'division' && store === 'parties' && options && options.allowPartyDivisionMove) continue;
     if (!(field in incoming) || stored[field] === undefined || stored[field] === null) continue;
     if (incoming[field] !== stored[field]) return field;
   }

@@ -4,6 +4,7 @@ import { t } from '../i18n/ar.js';
 import { parseScaled, toWesternDigits, divRoundHalfUp, displayFromScaled, displayWhileTyping } from '../domain/money.js';
 import { digits as formatDigits, dateTextFromIso, parseDateText, groupDateDigits } from './format.js';
 import { openSheet, closeTopSheet, closeSheetSilently } from './sheet.js';
+import { toast } from './toast.js';
 
 export function el(tag, attrs, ...children) {
   const node = document.createElement(tag);
@@ -81,24 +82,56 @@ export function chip(label, tone) {
   return el('span', { class: `chip${tone ? ` chip--${tone}` : ''}` }, label);
 }
 
+/**
+ * One run at a time, on every screen: a double tap on «جديد», «تعديل»,
+ * «حفظ» or a list row whose handler is async (load, password, save) must
+ * not start it twice. The button disables while its handler runs and
+ * restores afterwards; synchronous handlers are unaffected.
+ */
+export function guardClick(node, onClick) {
+  if (typeof onClick !== 'function') return onClick;
+  let busy = false;
+  return async (event) => {
+    if (busy) return;
+    busy = true;
+    const wasDisabled = node.disabled;
+    node.disabled = true;
+    try {
+      await onClick(event);
+    } catch (error) {
+      // Confirm-then-write paths awaited inside a button handler reject
+      // here; swallowing made a refused delete/action look like nothing
+      // happened. Handlers that already toast must not rethrow.
+      const key = error && error.code;
+      toast(key && t(key) !== key ? t(key) : t('common.saveFailed'),
+        { tone: 'danger', duration: 8000 });
+    } finally {
+      busy = false;
+      node.disabled = wasDisabled;
+    }
+  };
+}
+
 export function button({ label, tone, size, onClick, disabled, type, title, className }) {
-  return el('button', {
+  const node = el('button', {
     type: type || 'button',
     class: `button${tone ? ` button--${tone}` : ' button--primary'}${size ? ` button--${size}` : ''}${className ? ` ${className}` : ''}`,
-    onClick,
     disabled,
     title,
   }, label);
+  if (onClick) node.addEventListener('click', guardClick(node, onClick));
+  return node;
 }
 
 export function iconButton(label, glyph, onClick, extraClass) {
-  return el('button', {
+  const node = el('button', {
     type: 'button',
     class: `icon-button${extraClass ? ` ${extraClass}` : ''}`,
     'aria-label': label,
     title: label,
-    onClick,
   }, glyph);
+  if (onClick) node.addEventListener('click', guardClick(node, onClick));
+  return node;
 }
 
 export function field({ label, control, hint, error, id }) {
@@ -239,9 +272,10 @@ export function searchInput({ placeholder, onInput, value }) {
  * Searchable picker: a button that opens a searchable list in a sheet.
  * items: [{ value, label, sub, meta }]
  */
-export function searchSelect({ items, value, placeholder, onSelect, title, allowClear, searchPlaceholder, emptyTitle, emptyHint }) {
+export function searchSelect({ items: initialItems, value, placeholder, onSelect, title, allowClear, searchPlaceholder, emptyTitle, emptyHint }) {
   const labelNode = el('span', { class: 'picker__value' });
   const button = el('button', { type: 'button', class: 'input picker' }, labelNode, el('span', { class: 'picker__caret' }, '▾'));
+  let items = initialItems || [];
   let selected = value || null;
   const refresh = () => {
     const found = items.find((item) => item.value === selected);
@@ -265,8 +299,13 @@ export function searchSelect({ items, value, placeholder, onSelect, title, allow
         listNode.appendChild(listRow({
           title: t('common.none'),
           onClick: () => {
+            const changed = selected !== null;
             selected = null;
             refresh();
+            // Before onSelect: it may rebuild the field and detach this
+            // button, and a change dispatched on a detached node never
+            // reaches the editor sheet's dirty guard.
+            if (changed) button.dispatchEvent(new Event('change', { bubbles: true }));
             onSelect(null);
             sheet.close();
           },
@@ -283,8 +322,14 @@ export function searchSelect({ items, value, placeholder, onSelect, title, allow
           subtitle: item.sub,
           trailing: item.meta,
           onClick: () => {
+            const changed = selected !== item.value;
             selected = item.value;
             refresh();
+            // The editor draft changed even though no input fired inside it:
+            // bubble a change so the sheet's dirty guard sees the draft.
+            // Before onSelect, which may rebuild the field and detach this
+            // button — a change on a detached node bubbles nowhere.
+            if (changed) button.dispatchEvent(new Event('change', { bubbles: true }));
             onSelect(item.value, item);
             sheet.close();
           },
@@ -292,17 +337,16 @@ export function searchSelect({ items, value, placeholder, onSelect, title, allow
       }
     };
     renderList('');
-    const sheet = openSheet({ title: title || t('common.choose'), content: frag(search, listNode), size: 'full' });
+    const sheet = openSheet({ title: title || t('common.choose'), content: frag(search, listNode), size: 'full', child: true });
     setTimeout(() => search.focus(), 60);
   });
-  return { node: button, setValue: (next) => { selected = next; refresh(); }, getValue: () => selected };
+  return { node: button, setItems: (next) => { items = next || []; if (!items.some((item) => item.value === selected)) selected = null; refresh(); }, setValue: (next) => { selected = next; refresh(); }, getValue: () => selected };
 }
 
 export function listRow({ title, subtitle, trailing, onClick, tone, badge }) {
-  return el('button', {
+  const node = el('button', {
     type: 'button',
     class: `list-row${tone ? ` list-row--${tone}` : ''}`,
-    onClick,
     disabled: !onClick,
   },
   el('span', { class: 'list-row__main' },
@@ -310,6 +354,8 @@ export function listRow({ title, subtitle, trailing, onClick, tone, badge }) {
     subtitle ? el('span', { class: 'list-row__subtitle' }, subtitle) : null),
   badge ? el('span', { class: 'list-row__badge' }, badge) : null,
   trailing ? el('span', { class: 'list-row__trailing' }, trailing) : null);
+  if (onClick) node.addEventListener('click', guardClick(node, onClick));
+  return node;
 }
 
 export function dataTable({ columns, rows, renderCell, onRowClick, empty, compact, footer, grid, tableClass }) {
@@ -455,6 +501,7 @@ export function sectionTitle(text, actionNode) {
 
 export function segmented({ options, value, onChange }) {
   const wrapper = el('div', { class: 'segmented', role: 'tablist' });
+  let current = value;
   // The strip owns its own selection state. A caller that re-renders only part of the
   // screen (the shared list screens rebuild the header and the rows on a type change)
   // would otherwise leave the highlight on the type you just left, so the screen showed
@@ -475,7 +522,15 @@ export function segmented({ options, value, onChange }) {
       'aria-selected': option.value === value ? 'true' : 'false',
       class: `segmented__item${option.value === value ? ' segmented__item--active' : ''}`,
       onClick: () => {
+        const changed = option.value !== current;
+        current = option.value;
         paint(option.value);
+        // A segmented tap edits the draft without any input/change event,
+        // so an editor changed ONLY here closed silently on × (3.3.27:
+        // voucher direction/method, treasury kind, invoice paid-method,
+        // expense scope). Bubble a change like the picker does — before
+        // onChange, which often rebuilds this strip and detaches it.
+        if (changed) wrapper.dispatchEvent(new Event('change', { bubbles: true }));
         onChange(option.value);
       },
     }, option.label);
@@ -539,17 +594,51 @@ export function inlineError(message) {
   return el('p', { class: 'inline-error', role: 'alert' }, message);
 }
 
-/** After a successful save from a #/<division>/<view>/new route, leave that route. */
-export function afterSave(ctx, view) {
+/**
+ * A #/<division>/<view>/new route is an instruction to open an editor over
+ * the list, not a place to stay. Consume it the moment the list renders:
+ * the /new history entry becomes the list entry, and the editor sheet then
+ * pushes its own entry over it. Cancelling pops back to the list (the
+ * address never sits on /new with no editor), and after a save one Back
+ * leaves the list instead of landing on /new and reopening a blank editor
+ * (3.3.27). Call before opening the editor; a no-op on any other route.
+ */
+export function consumeNewRoute(ctx) {
+  if (!ctx.route || ctx.route.id !== 'new') return false;
+  const listHash = `#/${ctx.route.division}/${ctx.route.view}`;
+  if (location.hash !== `${listHash}/new`) return false;
+  history.replaceState(null, '', listHash);
+  return true;
+}
+
+/**
+ * After a successful save from a #/<division>/<view>/new route, leave that route.
+ * Pass the saving sheet's handle: the close must land on THAT sheet, not on
+ * whichever sheet happens to be on top when the async save finishes.
+ */
+export function afterSave(ctx, view, sheet) {
   if (ctx.route && ctx.route.id === 'new') {
-    // Replace the sheet's history entry with the list route and close without history.back(),
-    // so the two never race and the editor cannot reopen itself.
-    history.replaceState(null, '', `#/${ctx.route.division}/${view}`);
-    closeSheetSilently();
+    const target = `#/${ctx.route.division}/${view}`;
+    if (location.hash === target) {
+      // consumeNewRoute already turned /new into this list entry under the
+      // sheet: closing the sheet pops its own entry and lands on the list,
+      // so Back from here goes wherever the user was before /new.
+      if (sheet && typeof sheet.close === 'function') sheet.close();
+      else closeTopSheet();
+    } else {
+      // The saved record belongs to another list (a supplier created from
+      // the customers route): /new was consumed into that route's list
+      // entry under the sheet, so replace the sheet's own entry with the
+      // target list and close without a pop. Back then returns to the
+      // route's list — never to /new, which no longer exists.
+      history.replaceState(null, '', target);
+      closeSheetSilently(sheet);
+    }
     ctx.rerender();
     return;
   }
-  closeTopSheet();
+  if (sheet && typeof sheet.close === 'function') sheet.close();
+  else closeTopSheet();
   ctx.rerender();
 }
 

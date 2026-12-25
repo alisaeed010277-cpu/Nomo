@@ -11,7 +11,8 @@ import { t } from '../../i18n/ar.js';
 import { buildLinesPlan } from '../../docs/documents.js';
 import { openDocumentPreview } from '../../docs/preview.js';
 import { ensureDocumentFonts } from '../../docs/canvas.js';
-import { reportFileName } from '../../docs/files.js';
+import { reportFileName, itemHistoryFileName } from '../../docs/files.js';
+import { summaryExcelRow, summaryCsvRow } from '../../docs/exports.js';
 import { buildWorkbook, excelDate } from '../../docs/xlsx.js';
 import { money, qty, date as fmtDate, dateTime, digits, today, startOfMonth, endOfMonth, monthLabel } from '../format.js';
 import { el, frag, clear, pageHeader, card, button, field, textInput, emptyState, accordion, dataTable, periodRange, segmented, dateInput, selectInput } from '../components.js';
@@ -103,24 +104,24 @@ export async function render(ctx) {
       case 'itemProfitability':
         return itemProfitabilityReport({ items: dataset.items, documents: dataset.documents, docCosts: derived.stock.docCosts, range: r, division });
       case 'itemHistory': {
-        const pool = dataset.items.filter((item) => division === 'consolidated' || item.division === division);
+        const pool = dataset.items.filter((item) => division === 'consolidated' || item.division === division).slice().sort((a, b) => itemDisplayName(a).localeCompare(itemDisplayName(b)));
         const item = pool.find((entry) => entry.id === state.itemHistoryItemId) || pool[0] || null;
         return itemHistoryReport({ item, documents: dataset.documents, parties: dataset.parties });
       }
       case 'customerProfitability':
-        return partyProfitabilityReport({ parties: dataset.parties, documents: dataset.documents, docCosts: derived.stock.docCosts, range: r, division, role: 'customer' });
+        return partyProfitabilityReport({ parties: dataset.parties, documents: dataset.documents, docCosts: derived.stock.docCosts, items: dataset.items, range: r, division, role: 'customer' });
       case 'supplierProfitability':
-        return partyProfitabilityReport({ parties: dataset.parties, documents: dataset.documents, docCosts: derived.stock.docCosts, range: r, division, role: 'supplier' });
+        return partyProfitabilityReport({ parties: dataset.parties, documents: dataset.documents, docCosts: derived.stock.docCosts, items: dataset.items, range: r, division, role: 'supplier' });
       case 'customerSummary':
-        return partySummaryReport({ parties: dataset.parties, documents: dataset.documents, payments: dataset.payments, openingBalances: dataset.openingBalances, range: r, division, role: 'customer', options: chequeOptions });
+        return partySummaryReport({ parties: dataset.parties, documents: dataset.documents, payments: dataset.payments, openingBalances: dataset.openingBalances, items: dataset.items, range: r, division, role: 'customer', options: chequeOptions });
       case 'supplierSummary':
-        return partySummaryReport({ parties: dataset.parties, documents: dataset.documents, payments: dataset.payments, openingBalances: dataset.openingBalances, range: r, division, role: 'supplier', options: chequeOptions });
+        return partySummaryReport({ parties: dataset.parties, documents: dataset.documents, payments: dataset.payments, openingBalances: dataset.openingBalances, items: dataset.items, range: r, division, role: 'supplier', options: chequeOptions });
       case 'customerAging':
-        return agingReport({ parties: dataset.parties, documents: dataset.documents, payments: dataset.payments, openingBalances: dataset.openingBalances, role: 'customer', asOf, division, options: chequeOptions });
+        return agingReport({ parties: dataset.parties, documents: dataset.documents, payments: dataset.payments, openingBalances: dataset.openingBalances, items: dataset.items, role: 'customer', asOf, division, options: chequeOptions });
       case 'supplierAging':
-        return agingReport({ parties: dataset.parties, documents: dataset.documents, payments: dataset.payments, openingBalances: dataset.openingBalances, role: 'supplier', asOf, division, options: chequeOptions });
+        return agingReport({ parties: dataset.parties, documents: dataset.documents, payments: dataset.payments, openingBalances: dataset.openingBalances, items: dataset.items, role: 'supplier', asOf, division, options: chequeOptions });
       case 'supplierDues':
-        return supplierDuesReport({ parties: dataset.parties, documents: dataset.documents, payments: dataset.payments, openingBalances: dataset.openingBalances, asOf, division, options: chequeOptions });
+        return supplierDuesReport({ parties: dataset.parties, documents: dataset.documents, payments: dataset.payments, openingBalances: dataset.openingBalances, items: dataset.items, asOf, division, options: chequeOptions });
       case 'treasury':
         return treasuryMovementReport({ accounts: dataset.accounts, accountBalances: derived.accountBalances.accounts, range: r, division });
       case 'expenses':
@@ -130,12 +131,13 @@ export async function render(ctx) {
       case 'slowMoving':
         return slowMovingReport({ items: dataset.items, documents: dataset.documents, itemState: derived.stock.itemState, division, asOf, days: 60 });
       case 'nearExpiry':
-        return nearExpiryReport({ items: dataset.items, expiry: derived.stock.expiry, asOf, division, thresholds: settings.private.nearExpiryThresholds });
+        return nearExpiryReport({ items: dataset.items, documents: dataset.documents, expiry: derived.stock.expiry, asOf, division, thresholds: settings.private.nearExpiryThresholds });
       case 'cheques':
         return chequesReport({ payments: dataset.payments, parties: dataset.parties, division });
       case 'todaySummary':
         // «ملخص اليوم» reports today whatever the period selector says.
         return todaySummaryReport({
+          items: dataset.items,
           documents: dataset.documents,
           payments: dataset.payments,
           accounts: dataset.accounts,
@@ -146,7 +148,7 @@ export async function render(ctx) {
       case 'itemsWithoutCost':
         return itemsWithoutCostReport({ items: dataset.items, division });
       case 'incomeStatement':
-        return buildIncomeStatement({ documents: dataset.documents, docCosts: derived.stock.docCosts, expenses: dataset.expenses, range: r, division });
+        return buildIncomeStatement({ documents: dataset.documents, docCosts: derived.stock.docCosts, expenses: dataset.expenses, items: dataset.items, range: r, division });
       case 'audit':
         return auditReport({
           auditLog: dataset.auditLog, range: r, division, userNames,
@@ -210,6 +212,10 @@ export async function render(ctx) {
     if (report.meta && report.meta.opening !== undefined) {
       wrapper.appendChild(el('p', { class: 'muted' },
         t('reports.treasuryOpeningClosing', { opening: money(report.meta.opening), closing: money(report.meta.closing) })));
+    }
+    if (report.meta && report.meta.unallocatedCredit) {
+      wrapper.appendChild(el('p', { class: 'muted' },
+        t('reports.duesNetNote', { gross: money(report.meta.grossDue), credit: money(report.meta.unallocatedCredit) })));
     }
     {
       const totalsAsRow = Boolean(report.totalsRow) && report.totals && Object.keys(report.totals).length;
@@ -285,7 +291,9 @@ export async function render(ctx) {
       button({
         label: t('reports.exportCsv'),
         tone: 'ghost',
-        onClick: () => exportCsv(report, `${id}-${effectivePeriod(id).from}-${effectivePeriod(id).to}.csv`,
+        onClick: () => exportCsv(report, id === 'itemHistory'
+          ? itemHistoryFileName(report.meta && report.meta.itemName, today(), 'csv')
+          : `${id}-${effectivePeriod(id).from}-${effectivePeriod(id).to}.csv`,
           report.meta && report.meta.itemName ? `${t(`reports.titles.${id}`)} — ${report.meta.itemName}` : ''),
       }),
       button({
@@ -341,6 +349,9 @@ export async function render(ctx) {
     if (report.meta && report.meta.opening !== undefined) {
       notes.push(t('reports.treasuryOpeningClosing', { opening: money(report.meta.opening), closing: money(report.meta.closing) }));
     }
+    if (report.meta && report.meta.unallocatedCredit) {
+      notes.push(t('reports.duesNetNote', { gross: money(report.meta.grossDue), credit: money(report.meta.unallocatedCredit) }));
+    }
     if (report.meta && report.meta.summary) {
       for (const line of report.meta.summary) {
         notes.push(`${t(line.labelKey)}: ${qty(line.qty3, line.unit)}`
@@ -365,8 +376,12 @@ export async function render(ctx) {
     });
     return openDocumentPreview({
       plan,
-      fileName: reportFileName(id, period.from, period.to, 'pdf'),
-      xlsxName: reportFileName(id, period.from, period.to, 'xlsx'),
+      fileName: id === 'itemHistory'
+        ? itemHistoryFileName(report.meta && report.meta.itemName, today(), 'pdf')
+        : reportFileName(id, period.from, period.to, 'pdf'),
+      xlsxName: id === 'itemHistory'
+        ? itemHistoryFileName(report.meta && report.meta.itemName, today(), 'xlsx')
+        : reportFileName(id, period.from, period.to, 'xlsx'),
       title,
       pdfOptions: { title, author: settings.public.businessName || t('app.printBrand') },
       shareText: `${title} · ${period.label}`,
@@ -431,23 +446,12 @@ export async function render(ctx) {
             })
             : null,
         };
-        // Item-history summary under the rows: label, base-unit quantity with
-        // its unit in the quantity column, money in the total column — both as
-        // text, so summing either column by hand counts the transactions only
-        // and never double-counts the summary lines.
+        // Item-history summary under the rows: the label (with the base unit)
+        // in the date column, then the quantity and the money as real
+        // numbers the client can sum and check, like every other figure.
         if (report.meta && report.meta.summary) {
-          const qtyIndex = report.columns.findIndex((column) => column.key === 'qty3');
-          const totalIndex = report.columns.findIndex((column) => column.key === 'total');
           for (const line of report.meta.summary) {
-            const cells = report.columns.map(() => '');
-            // The label sits in the date column: force text, or the workbook
-            // writes it as a date serial and Excel cannot open the file.
-            cells[0] = { value: t(line.labelKey), type: 'text' };
-            if (qtyIndex >= 0) cells[qtyIndex] = { value: qty(line.qty3, line.unit), type: 'text' };
-            if (totalIndex >= 0 && line.money !== null && line.money !== undefined) {
-              cells[totalIndex] = { value: money(line.money), type: 'text' };
-            }
-            sheet.rows.push(cells);
+            sheet.rows.push(summaryExcelRow(report.columns, line, t(line.labelKey)));
           }
         }
         return buildWorkbook({ sheets: [sheet], title });
@@ -615,18 +619,10 @@ function exportCsv(report, filename, heading = '') {
     }).join(','));
   }
   if (report.meta && report.meta.summary) {
-    const qtyIndex = report.columns.findIndex((column) => column.key === 'qty3');
-    const totalIndex = report.columns.findIndex((column) => column.key === 'total');
+    // Summary lines carry real numbers, like Excel: the unit rides in the
+    // label and the quantity/money cells stay summable.
     for (const line of report.meta.summary) {
-      const cells = report.columns.map(() => '');
-      cells[0] = csvText(t(line.labelKey));
-      // Summary lines are text with the unit, like Excel: a hand sum of the
-      // quantity or total column counts transactions only, never double.
-      if (qtyIndex >= 0) cells[qtyIndex] = csvText(qty(line.qty3, line.unit));
-      if (totalIndex >= 0 && line.money !== null && line.money !== undefined) {
-        cells[totalIndex] = csvText(money(line.money));
-      }
-      lines.push(cells.join(','));
+      lines.push(summaryCsvRow(report.columns, line, t(line.labelKey)).join(','));
     }
   }
   const csv = `\uFEFF${lines.join('\r\n')}`;

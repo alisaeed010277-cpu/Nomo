@@ -8,12 +8,18 @@ import { el, clear, field, textInput, button, progressBar, inlineError } from '.
 import { t } from '../../i18n/ar.js';
 import * as api from '../../sync/api.js';
 import { validateBase, setApiBase, apiBase, pairingBase, PROTOCOL_VERSION } from '../../config/backend.js';
-import { saveSession, getSession, readQuickUnlock, verifyQuickUnlock, derivePinHash } from '../../auth/session.js';
+import {
+  getSession, readQuickUnlock, verifyQuickUnlock, derivePinHash,
+  pendingSessionFromLogin, loginLanding, commitPendingLogin, commitSetupSession,
+  rememberPendingLoginDevice, pendingLoginDeviceId,
+} from '../../auth/session.js';
 import { toast } from '../toast.js';
-import { openBackupDatabase, saveSnapshot, buildBackupFile, downloadText, backupFileName } from '../../backup.js';
+import { openBackupDatabase, saveSnapshot, buildBackupFile, downloadText, backupFileName, validateBackupFile, checksumOf } from '../../backup.js';
 import { SYNCED_STORES, SCHEMA_VERSION } from '../../db.js';
 import { seedDevice } from '../../sync/seed.js';
-import { today } from '../format.js';
+import { pullOutcomeToast } from '../../sync/engine.js';
+import { pendingCount, rejectedCount, listDiscardVerify } from '../../sync/outbox.js';
+import { today, digits } from '../format.js';
 import { navigate } from '../../router.js';
 
 export const MILESTONE = 2;
@@ -67,22 +73,40 @@ async function localBusinessEmpty(store) {
   return store.isEmpty();
 }
 
-async function clearLocalBusinessData(db) {
-  await db.tx([...SYNCED_STORES, 'outbox', 'recordSync', 'meta'], 'readwrite', async (tx) => {
-    for (const storeName of SYNCED_STORES) await tx.clear(storeName);
-    await tx.clear('outbox');
-    await tx.clear('recordSync');
-    await tx.put('meta', { key: 'syncCursor', value: 0 });
-    await tx.put('meta', { key: 'hasSyncedBefore', value: false });
-  });
-}
-
+/**
+ * The backup that unlocks a wipe must be a backup that actually exists and
+ * actually validates — not a download click the browser may have swallowed.
+ * So: build the file, validate it back (checksum + every row), store an
+ * internal snapshot in the separate backup database (which survives the
+ * wipe), and only then download. Any failure throws and the wipe stays shut.
+ */
 async function exportBackupNow(db) {
-  const data = await db.readSnapshot(SYNCED_STORES);
+  const whole = await db.readSnapshot([...SYNCED_STORES, 'outbox', 'recordSync']);
+  const data = Object.fromEntries(SYNCED_STORES.map((name) => [name, whole[name] || []]));
   const file = buildBackupFile({ data, createdAt: new Date().toISOString(), schemaVersion: SCHEMA_VERSION });
+  const validation = validateBackupFile(file);
+  if (!validation.ok) throw new Error(`backup-invalid:${validation.errors.join(',')}`);
+  const backupDatabase = await openBackupDatabase(globalThis.indexedDB);
+  await saveSnapshot(backupDatabase, { kind: 'pre-risk', data, note: 'before wiping this device to link it' });
   const name = backupFileName(today(), 'manual');
   downloadText(name, JSON.stringify(file));
-  return name;
+  // The wipe is authorised only for the exact book this backup captured
+  // (synced rows plus the queue/recordSync the wipe also destroys): a
+  // write landing after the backup must demand a fresh backup, not be
+  // wiped on the strength of the old one.
+  return { name, fingerprint: checksumOf(whole) };
+}
+
+async function assertBookFingerprintInTx(tx, fingerprint) {
+  const whole = {};
+  for (const name of [...SYNCED_STORES, 'outbox', 'recordSync']) {
+    whole[name] = await tx.getAll(name);
+  }
+  if (checksumOf(whole) !== fingerprint) {
+    const error = new Error('sync.loginBookChanged');
+    error.code = 'sync.loginBookChanged';
+    throw error;
+  }
 }
 
 /* ------------------------------------------------------- server address */
@@ -161,7 +185,7 @@ function openPullPanel({ title, subtitle }) {
 
 /* ------------------------------------------------------------- setup flow */
 
-export function openSetupFlow({ db, store, engine, session, onDone }) {
+export function openSetupFlow({ db, store, engine, session, onDone, onCancel }) {
   const state = { base: apiBase(), setupKey: '', username: '', displayName: '', pin: '', pin2: '', label: '' };
   const overlay = createOverlay({ title: t('sync.setupTitle'), subtitle: t('sync.setupSubtitle') });
   const errorNode = el('div', {});
@@ -212,8 +236,12 @@ export function openSetupFlow({ db, store, engine, session, onDone }) {
           deviceId: (await store.getMeta('deviceId', null)) || session.deviceId,
           deviceLabel: state.label.trim() || t('sync.deviceLabelDefault'),
         });
-        await saveSession(db, {
+        // One atomic commit: session, device code/id and hasSyncedBefore
+        // land together, so a reload mid-setup cannot leave a session
+        // whose meta names no device (the next login would mint another).
+        await commitSetupSession(db, {
           userId: response.user.id,
+          username: state.username.trim(),
           displayName: response.user.displayName,
           role: response.user.role || 'owner',
           deviceId: response.device.id,
@@ -224,8 +252,6 @@ export function openSetupFlow({ db, store, engine, session, onDone }) {
           expiresAt: response.expiresAt,
           linkedAt: new Date().toISOString(),
         });
-        await store.setMeta('deviceCode', response.device.code || 'A');
-        await store.setMeta('hasSyncedBefore', false);
         overlay.close();
         const panel = openPullPanel({ title: t('sync.uploadTitle'), subtitle: t('sync.uploadSubtitle') });
         try {
@@ -245,7 +271,7 @@ export function openSetupFlow({ db, store, engine, session, onDone }) {
           panel.setMessage(t('sync.verifying'));
           if (!result.verification.ok) {
             panel.close();
-            showSeedFailure({ db, store, engine, result, onDone });
+            showSeedFailure({ db, store, engine, result, onDone, onCancel });
             return;
           }
           await store.setMeta('hasSyncedBefore', true);
@@ -255,10 +281,10 @@ export function openSetupFlow({ db, store, engine, session, onDone }) {
             await engine.publish();
           }
           toast(t('sync.seedDone'), { tone: 'success' });
-          if (onDone) await onDone();
+          location.reload();
         } catch (error) {
           panel.close();
-          showFlowError(error, () => openSetupFlow({ db, store, engine, session, onDone }));
+          showFlowError(error, () => openSetupFlow({ db, store, engine, session, onDone, onCancel }), onCancel);
         }
       } catch (error) {
         start.disabled = false;
@@ -266,7 +292,7 @@ export function openSetupFlow({ db, store, engine, session, onDone }) {
       }
     },
   });
-  overlay.setFooter([button({ label: t('common.cancel'), tone: 'ghost', onClick: () => overlay.close() }), start]);
+  overlay.setFooter([button({ label: t('common.cancel'), tone: 'ghost', onClick: () => { overlay.close(); if (onCancel) onCancel(); } }), start]);
   return overlay;
 }
 
@@ -301,32 +327,33 @@ function describeError(error) {
   return String((error && error.message) || error);
 }
 
-function showFlowError(error, retry) {
+function showFlowError(error, retry, onCancel) {
   const overlay = createOverlay({ title: t('sync.errorTitle') });
   overlay.body.appendChild(el('p', {}, describeError(error)));
   overlay.setFooter([
-    button({ label: t('common.cancel'), tone: 'ghost', onClick: () => overlay.close() }),
+    button({ label: t('common.cancel'), tone: 'ghost', onClick: () => { overlay.close(); if (onCancel) onCancel(); } }),
     button({ label: t('sync.retry'), tone: 'primary', onClick: () => { overlay.close(); retry(); } }),
   ]);
 }
 
-function showSeedFailure({ db, store, engine, result, onDone }) {
+function showSeedFailure({ db, store, engine, result, onDone, onCancel }) {
+  const verification = result.verification || result;
   const overlay = createOverlay({ title: t('sync.verifyFailedTitle'), subtitle: t('sync.verifyFailedHint') });
   const list = el('ul', { class: 'error-list' });
-  for (const row of (result.missing || []).slice(0, 10)) {
+  for (const row of (verification.missing || []).slice(0, 10)) {
     list.appendChild(el('li', {}, t('sync.verifyMissing', { store: storeNameOf(row.store), id: String(row.id).slice(0, 8) })));
   }
-  for (const row of (result.revMismatch || []).slice(0, 10)) {
+  for (const row of (verification.revMismatch || []).slice(0, 10)) {
     list.appendChild(el('li', {}, t('sync.verifyRevMismatch', { store: storeNameOf(row.store), id: String(row.id).slice(0, 8), local: String(row.local), server: String(row.server) })));
   }
   if (!list.childNodes.length) {
-    const serverTotal = Object.values(result.serverCounts || {}).reduce((sum, value) => sum + value, 0);
-    list.appendChild(el('li', {}, t('sync.verifyCounts', { local: String(result.total), server: String(serverTotal) })));
+    const serverTotal = Object.values(verification.serverCounts || {}).reduce((sum, value) => sum + value, 0);
+    list.appendChild(el('li', {}, t('sync.verifyCounts', { local: String(verification.total), server: String(serverTotal) })));
   }
   overlay.body.appendChild(list);
-  overlay.body.appendChild(el('p', { class: 'muted' }, t('sync.verifyChecksum', { local: result.localChecksum, server: result.serverChecksum })));
+  overlay.body.appendChild(el('p', { class: 'muted' }, t('sync.verifyChecksum', { local: verification.localChecksum, server: verification.serverChecksum })));
   overlay.setFooter([
-    button({ label: t('common.cancel'), tone: 'ghost', onClick: () => overlay.close() }),
+    button({ label: t('common.cancel'), tone: 'ghost', onClick: () => { overlay.close(); if (onCancel) onCancel(); } }),
     button({
       label: t('sync.retry'),
       tone: 'primary',
@@ -334,7 +361,7 @@ function showSeedFailure({ db, store, engine, result, onDone }) {
         overlay.close();
         const panel = openPullPanel({ title: t('sync.uploadTitle'), subtitle: t('sync.uploadSubtitle') });
         try {
-          const again = await seedDevice({ db, store, engine, session: getSession() });
+          const again = await seedDevice({ db, store, engine, session: getSession(), retry: true });
           panel.close();
           if (again.verification.ok) {
             await store.setMeta('hasSyncedBefore', true);
@@ -343,13 +370,16 @@ function showSeedFailure({ db, store, engine, result, onDone }) {
               await engine.publish();
             }
             toast(t('sync.seedDone'), { tone: 'success' });
-            if (onDone) await onDone();
+            // Same as a first-time seed success: reload so boot rebuilds the
+            // store and engine with the linked identity (user/device/role)
+            // instead of the pre-setup one this page was opened with.
+            location.reload();
           } else {
-            showSeedFailure({ db, store, engine, result: again, onDone });
+            showSeedFailure({ db, store, engine, result: again, onDone, onCancel });
           }
         } catch (error) {
           panel.close();
-          showFlowError(error, () => showSeedFailure({ db, store, engine, result, onDone }));
+          showFlowError(error, () => showSeedFailure({ db, store, engine, result, onDone, onCancel }), onCancel);
         }
       },
     }),
@@ -436,7 +466,7 @@ export function openPairRedeem(store) {
 
 /* ------------------------------------------------------------- login flow */
 
-export function openDeviceLogin({ db, store, engine, onDone, reason }) {
+export function openDeviceLogin({ db, store, engine, onDone, onCancel, reason }) {
   const overlay = createOverlay({
     title: t('sync.loginTitle'),
     subtitle: reason === 'expired' ? t('sync.loginExpiredHint') : t('sync.loginSubtitle'),
@@ -467,26 +497,34 @@ export function openDeviceLogin({ db, store, engine, onDone, reason }) {
       // after an expiry is a continuation, not a new device.
       const previous = getSession();
       try {
+        // A device id minted for this user by an earlier login whose
+        // decision was cancelled is presented again, so the server reuses
+        // that one device row instead of minting a ghost every attempt.
+        const presentedDeviceId = await pendingLoginDeviceId(db, {
+          username: state.username.trim(), base: apiBase(),
+        }) || await store.getMeta('deviceId', null);
         const response = await api.login({
           protocolVersion: PROTOCOL_VERSION,
           username: state.username.trim(),
           pin: state.pin,
-          deviceId: (await store.getMeta('deviceId', null)) || undefined,
+          deviceId: presentedDeviceId || undefined,
           deviceLabel: state.label.trim() || t('sync.deviceLabelDefault'),
         });
-        await saveSession(db, {
-          userId: response.user.id,
-          displayName: response.user.displayName,
-          role: response.user.role || 'owner',
-          deviceId: response.device.id,
-          deviceCode: response.device.code,
-          deviceLabel: response.device.label,
-          workspaceId: response.workspaceId,
-          token: response.token,
-          expiresAt: response.expiresAt,
-          linkedAt: new Date().toISOString(),
-        });
-        await store.setMeta('deviceCode', response.device.code);
+        if (response.device && response.device.id
+          && response.device.id !== presentedDeviceId) {
+          // Only the minted id is remembered (no token, no link): see
+          // rememberPendingLoginDevice. The session itself still waits
+          // for the decision below.
+          await rememberPendingLoginDevice(db, {
+            username: state.username.trim(), base: apiBase(), deviceId: response.device.id,
+          });
+        }
+        // The accepted login stays in memory until the landing is decided.
+        // Persisting it here would link whatever book this device already
+        // holds to the workspace behind the decision screen: cancelling the
+        // wipe, reloading, or the sync interval firing would merge the two
+        // books silently. afterLogin commits it only once it is safe.
+        const pending = pendingSessionFromLogin(response);
         // A PIN the owner reset must be replaced before anything else happens.
         // A forced PIN change on the device that already holds this workspace is still a
         // continuation: after the new PIN is saved it must not be treated as a new device.
@@ -499,18 +537,29 @@ export function openDeviceLogin({ db, store, engine, onDone, reason }) {
             store,
             token: response.token,
             currentPin: state.pin,
-            onChanged: () => afterLogin({ db, store, engine, onDone, continuation }),
+            onChanged: async (changed) => {
+              // The fresh token belongs to the pending login, never written
+              // over the previous session still stored on this device.
+              if (changed && changed.token) {
+                pending.token = changed.token;
+                pending.expiresAt = changed.expiresAt;
+              }
+              await afterLogin({ db, store, engine, onDone, onCancel, continuation, pending });
+            },
           });
           return;
         }
-        await afterLogin({ db, store, engine, onDone, overlay, continuation, onNotReady: () => { submit.disabled = false; } });
+        await afterLogin({
+          db, store, engine, onDone, onCancel, overlay, continuation, pending,
+          onNotReady: () => { submit.disabled = false; },
+        });
       } catch (error) {
         submit.disabled = false;
         errorNode.appendChild(inlineError(describeError(error)));
       }
     },
   });
-  overlay.setFooter([button({ label: t('common.cancel'), tone: 'ghost', onClick: () => overlay.close() }), submit]);
+  overlay.setFooter([button({ label: t('common.cancel'), tone: 'ghost', onClick: () => { overlay.close(); if (onCancel) onCancel(); } }), submit]);
   return overlay;
 }
 
@@ -518,29 +567,55 @@ export function openDeviceLogin({ db, store, engine, onDone, reason }) {
  * What happens once a device holds a valid session: either it is a new device and pulls, or
  * it holds real data and the owner is warned before anything is cleared.
  */
-async function afterLogin({ db, store, engine, onDone, overlay, continuation, onNotReady }) {
-  // The server has already confirmed this device, workspace and user. Keep the book and
-  // the queue exactly where they are and go straight back to syncing.
-  if (continuation) {
+async function afterLogin({ db, store, engine, onDone, onCancel, overlay, continuation, pending, onNotReady }) {
+  // Settings edited before linking are data too: an otherwise-empty device
+  // carrying them must go through the backup/wipe decision, never pull over
+  // them and then push them over the workspace settings.
+  const editedSettings = continuation ? false : await store.hasEditedSettings();
+  const empty = continuation ? false : (await store.isEmpty()) && !editedSettings;
+  const pristine = continuation || empty ? false : await store.isPristineDefaults();
+  const landing = loginLanding({ continuation, empty, pristine });
+  if (landing === 'not-empty') {
+    // Nothing is committed: the pending login lives only in this screen.
+    // Cancelling (or reloading) leaves the device exactly as it was —
+    // unlinked, or still on its previous link — with its book unmerged.
+    if (onNotReady) onNotReady();
+    showNotEmptyDevice({ db, store, engine, onDone, onCancel, overlay, pending });
+    return 'not-empty';
+  }
+  // Pristine-default clearing and the session commit are one transaction:
+  // a reload between them cannot strand a cleared-but-unlinked device.
+  // The landing itself is re-proved inside that transaction: a book
+  // another tab wrote after the reading above turns this into the
+  // not-empty decision, never a pull over (or clearing of) its data.
+  try {
+    await commitPendingLogin(db, pending, {
+      guardInTx: continuation ? undefined : (tx) => store.assertLoginLandingInTx(tx, pristine ? 'pristine' : 'empty'),
+      insideTx: pristine ? (tx) => store.clearPristineDefaultsInTx(tx) : undefined,
+    });
+  } catch (error) {
+    if (error && error.code === 'sync.loginBookChanged') {
+      if (onNotReady) onNotReady();
+      showNotEmptyDevice({ db, store, engine, onDone, onCancel, overlay, pending });
+      return 'not-empty';
+    }
+    throw error;
+  }
+  if (pristine) store.invalidate();
+  if (landing === 'continued') {
+    // The server has already confirmed this device, workspace and user. Keep the book and
+    // the queue exactly where they are and go straight back to syncing.
     if (overlay) overlay.close();
     if (engine) {
       engine.start();
       await engine.syncNow({ reason: 'login' });
       await engine.publish();
     }
-    if (onDone) await onDone();
+    location.reload();
     return 'continued';
   }
-  const empty = await store.isEmpty();
-  const pristine = empty ? false : await store.isPristineDefaults();
-  if (!empty && !pristine) {
-    if (onNotReady) onNotReady();
-    showNotEmptyDevice({ db, store, engine, onDone, overlay });
-    return 'not-empty';
-  }
-  if (pristine) await store.clearPristineDefaults();
   if (overlay) overlay.close();
-  await runInitialPull({ db, store, engine, onDone });
+  await runInitialPull({ db, store, engine, onDone, onCancel });
   return 'pulled';
 }
 
@@ -579,15 +654,13 @@ export function openChangePin({ db, store, token, currentPin, onChanged }) {
       submit.disabled = true;
       try {
         const changed = await api.changePin({ currentPin: currentPin || '', newPin: state.next }, token);
-        // The server returns a fresh access token for the new PIN. Without it the device
-        // would keep the pre-change token, which is already dead, and bounce straight back
-        // to the login screen it just came from.
-        if (changed && changed.token) {
-          await saveSession(db, { token: changed.token, expiresAt: changed.expiresAt });
-        }
+        // The server returns a fresh access token for the new PIN. It goes to
+        // the caller (the pending login), not into the stored session: this
+        // device may still be holding a previous link and a book that has
+        // not been decided on yet.
         overlay.close();
         toast(t('sync.changePinDone'), { tone: 'success' });
-        if (onChanged) await onChanged();
+        if (onChanged) await onChanged(changed);
       } catch (error) {
         submit.disabled = false;
         errorNode.appendChild(inlineError(describeError(error)));
@@ -598,43 +671,108 @@ export function openChangePin({ db, store, token, currentPin, onChanged }) {
   return overlay;
 }
 
-function showNotEmptyDevice({ db, store, engine, onDone, overlay }) {
-  overlay.close();
+function showNotEmptyDevice({ db, store, engine, onDone, onCancel, overlay, pending }) {
+  // The forced-PIN-change path arrives here with the login overlay already
+  // closed (the change-PIN screen replaced it): no overlay is not a crash.
+  if (overlay) overlay.close();
   const panel = createOverlay({ title: t('sync.notEmptyTitle'), subtitle: t('sync.notEmptyHint') });
   panel.body.appendChild(el('p', { class: 'muted' }, t('sync.notEmptyBackup')));
+  // The wipe destroys whatever never reached the server too, so the
+  // pending/rejected counts are named on the screen itself, and the
+  // clear button stays locked until a backup file was actually
+  // exported from this panel — a backup is mandatory, not advice.
+  const queueLine = el('p', { class: 'inline-error' });
+  panel.body.appendChild(queueLine);
+  let backupDone = false;
+  let backupFingerprint = null;
+  let clearButton = null;
+  const refreshClear = () => { if (clearButton) clearButton.disabled = !backupDone; };
+  (async () => {
+    try {
+      const [pending, rejected, verify] = await Promise.all([
+        pendingCount(db), rejectedCount(db), listDiscardVerify(db),
+      ]);
+      queueLine.textContent = t('sync.notEmptyPending', {
+        pending: digits(pending), rejected: digits(rejected), verify: digits(verify.length),
+      });
+    } catch {
+      queueLine.textContent = t('sync.notEmptyQueueUnknown');
+    }
+  })();
   const confirmInput = textInput({ value: '', placeholder: t('sync.notEmptyWord') });
   panel.body.appendChild(field({ label: t('sync.typeToConfirm'), control: confirmInput }));
   panel.setFooter([
-    button({ label: t('common.cancel'), tone: 'ghost', onClick: () => panel.close() }),
+    button({
+      label: t('common.cancel'),
+      tone: 'ghost',
+      // Cancelling discards the pending login with the screen: no session
+      // was ever persisted, so this device stays unlinked (or on its
+      // previous link) and its book is never merged into the workspace.
+      onClick: () => {
+        panel.close();
+        toast(t('sync.notEmptyCancelled'), { tone: 'warning' });
+        if (onCancel) onCancel();
+      },
+    }),
     button({
       label: t('sync.notEmptyBackupButton'),
       tone: 'ghost',
       onClick: async () => {
-        const name = await exportBackupNow(db).catch(() => null);
-        if (name) toast(t('sync.backupDone', { file: name }), { tone: 'success' });
+        const exported = await exportBackupNow(db).catch(() => null);
+        if (exported) {
+          backupDone = true;
+          backupFingerprint = exported.fingerprint;
+          refreshClear();
+          toast(t('sync.backupDone', { file: exported.name }), { tone: 'success' });
+        } else {
+          toast(t('sync.notEmptyBackupFailed'), { tone: 'error' });
+        }
       },
     }),
-    button({
+    (clearButton = button({
       label: t('sync.notEmptyClearButton'),
       tone: 'danger',
       onClick: async () => {
+        if (!backupDone) {
+          toast(t('sync.notEmptyBackupFirst'), { tone: 'error' });
+          return;
+        }
         if (String(confirmInput.value || '').trim() !== t('sync.notEmptyWord')) {
           toast(t('sync.typeMismatch'), { tone: 'error' });
           return;
         }
-        await clearLocalBusinessData(db);
+        // The wipe and the session commit are ONE transaction: only with
+        // the device wiped does the pending login become the session, and
+        // a reload can never find one half without the other — then the
+        // workspace book pulls onto the empty device.
+        try {
+          await commitPendingLogin(db, pending, {
+            wipeLocalBook: true,
+            guardInTx: (tx) => assertBookFingerprintInTx(tx, backupFingerprint),
+          });
+        } catch (error) {
+          if (error && error.code === 'sync.loginBookChanged') {
+            backupDone = false;
+            backupFingerprint = null;
+            refreshClear();
+            toast(t('sync.loginBookChanged'), { tone: 'error', duration: 8000 });
+            return;
+          }
+          throw error;
+        }
         store.invalidate();
         panel.close();
-        await runInitialPull({ db, store, engine, onDone });
+        await runInitialPull({ db, store, engine, onDone, onCancel });
       },
-    }),
+    })),
   ]);
+  refreshClear();
 }
 
-export async function runInitialPull({ db, store, engine, onDone }) {
+export async function runInitialPull({ db, store, engine, onDone, onCancel }) {
   const panel = openPullPanel({ title: t('sync.pullTitle'), subtitle: t('sync.pullSubtitle') });
   try {
-    await engine.initialPull({
+    const outcome = await engine.initialPull({
       reset: true,
       onProgress: (progress) => panel.update(progress),
     });
@@ -643,11 +781,14 @@ export async function runInitialPull({ db, store, engine, onDone }) {
       engine.start();
       await engine.publish();
     }
-    toast(t('sync.pullDone'), { tone: 'success' });
-    if (onDone) await onDone();
+    // Success only for a completed pull (3.3.27): a blocked/incomplete
+    // initial pull warns; the rejected row stays visible after reload.
+    const notice = pullOutcomeToast(outcome);
+    toast(t(notice.key), { tone: notice.tone });
+    location.reload();
   } catch (error) {
     panel.close();
-    showFlowError(error, () => runInitialPull({ db, store, engine, onDone }));
+    showFlowError(error, () => runInitialPull({ db, store, engine, onDone, onCancel }), onCancel);
   }
 }
 
@@ -693,7 +834,7 @@ export function openLockScreen({ db, onUnlock }) {
 
 /* ------------------------------------------------------------ blocked */
 
-export function showBlockedScreen({ kind, details, onRestoreSource, onSignIn }) {
+export function showBlockedScreen({ kind, details, onRestoreSource, onSignIn, onClose }) {
   // Each block kind gets its own words and its own way out. Only a genuine
   // workspace mismatch may offer the restore-source action: a protocol block
   // needs an app update and a logo block needs a smaller logo, and neither is
@@ -717,7 +858,7 @@ export function showBlockedScreen({ kind, details, onRestoreSource, onSignIn }) 
   if (kind === 'protocol' || kind === 'logo') {
     overlay.body.appendChild(el('p', { class: 'muted' }, t('sync.blockedDataSafe')));
     overlay.setFooter([
-      button({ label: t('sync.blockedStay'), tone: 'ghost', onClick: () => overlay.close() }),
+      button({ label: t('sync.blockedStay'), tone: 'ghost', onClick: () => { overlay.close(); if (onClose) onClose(); } }),
       kind === 'protocol'
         ? button({
           label: t('sync.blockedProtocolAction'),
@@ -729,6 +870,7 @@ export function showBlockedScreen({ kind, details, onRestoreSource, onSignIn }) 
           tone: 'primary',
           onClick: () => {
             overlay.close();
+            if (onClose) onClose();
             navigate('consolidated', 'settings');
           },
         }),
@@ -740,7 +882,7 @@ export function showBlockedScreen({ kind, details, onRestoreSource, onSignIn }) 
     const confirmInput = textInput({ value: '', placeholder: t('sync.restoreWord') });
     overlay.body.appendChild(field({ label: t('sync.typeToConfirm'), control: confirmInput }));
     overlay.setFooter([
-      button({ label: t('sync.blockedStay'), tone: 'ghost', onClick: () => overlay.close() }),
+      button({ label: t('sync.blockedStay'), tone: 'ghost', onClick: () => { overlay.close(); if (onClose) onClose(); } }),
       button({
         label: t('sync.restoreSource'),
         tone: 'danger',
@@ -758,6 +900,16 @@ export function showBlockedScreen({ kind, details, onRestoreSource, onSignIn }) 
   }
   overlay.body.appendChild(el('p', { class: 'muted' }, t('sync.blockedRevokedData')));
   overlay.setFooter([
+    button({ label: t('sync.blockedStay'), tone: 'ghost', onClick: () => { overlay.close(); if (onClose) onClose(); } }),
+    button({
+      label: t('status.openSync'),
+      tone: 'ghost',
+      onClick: () => {
+        overlay.close();
+        if (onClose) onClose();
+        navigate('consolidated', 'sync');
+      },
+    }),
     button({
       label: t('sync.login'),
       tone: 'primary',

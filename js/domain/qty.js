@@ -111,8 +111,69 @@ export function qty3ToPlain(qty3) {
 }
 
 export function formatQty(qty3, options = {}) {
+  // null means «no quantity» (e.g. a purchase-credit summary line): it must
+  // print «—», never «0 شيكارة». A real zero stays «0» with its unit.
+  if (qty3 === null || qty3 === undefined) return '—';
   const plain = groupThousands(qty3ToPlain(qty3));
   const text = options.digits === 'arabic' ? toArabicDigits(plain) : plain;
   const signed = qty3 < 0 ? `\u2066${text}\u2069` : text;
   return options.unit ? `${signed} ${options.unit}` : signed;
+}
+
+const CONVERSION_ATTRS = ['bagsPerTon', 'packWeightKg', 'packSize'];
+// Units whose factor comes from a per-item attr: a missing factor blocks the
+// unit in the invoice sheet, so filling the attr in later («استكمال الناقص»)
+// cannot rewrite how an old line converted — no old line could use it.
+const COMPLETABLE_UNITS = { feed: ['طن', 'كيلو'] };
+
+function positiveOrNull(value) {
+  const number = Number(value);
+  return Number.isFinite(number) && number > 0 ? number : null;
+}
+
+/**
+ * True when moving an item from `before` to `after` would change how its
+ * existing movements convert — the change the conversion lock refuses once
+ * the item has movements. Completing a missing datum (empty/zero -> a value)
+ * is NOT such a change: bagsPerTon/packWeightKg/packSize/packUnit may be
+ * filled in, and a configured unit that had no factor may gain one. Changing
+ * or clearing a recorded value, dropping/changing a stored alt-unit factor
+ * (the name-only edit that used to regenerate altUnits from empty attrs and
+ * silently lose a legacy factor), flipping stock tracking, the base unit or
+ * the division all are. Every write path that can replace an item — the
+ * editor, a backup merge, a conflict restore — must ask this same question.
+ */
+export function conversionChangeLocked(before, after) {
+  if (!before || !after) return false;
+  if (before.division !== after.division) return true;
+  if (before.baseUnit !== after.baseUnit) return true;
+  if ((before.tracksStock !== false) !== (after.tracksStock !== false)) return true;
+  const beforeAttrs = before.attrs || {};
+  const afterAttrs = after.attrs || {};
+  for (const key of CONVERSION_ATTRS) {
+    const was = positiveOrNull(beforeAttrs[key]);
+    const now = positiveOrNull(afterAttrs[key]);
+    if (was !== null && was !== now) return true;
+  }
+  const wasUnit = String(beforeAttrs.packUnit || '').trim();
+  const nowUnit = String(afterAttrs.packUnit || '').trim();
+  if (wasUnit && wasUnit !== nowUnit) return true;
+  const completable = new Set(COMPLETABLE_UNITS[before.division] || []);
+  const beforeFactors = new Map(unitsForItem(before)
+    .filter((unit) => unit.name !== before.baseUnit)
+    .map((unit) => [unit.name, positiveOrNull(unit.factor)]));
+  const afterFactors = new Map(unitsForItem(after)
+    .filter((unit) => unit.name !== after.baseUnit)
+    .map((unit) => [unit.name, positiveOrNull(unit.factor)]));
+  for (const name of new Set([...beforeFactors.keys(), ...afterFactors.keys()])) {
+    const was = beforeFactors.has(name) ? beforeFactors.get(name) : null;
+    const now = afterFactors.has(name) ? afterFactors.get(name) : null;
+    if (was === now) continue;
+    // Missing -> recorded is completion only for a configured unit that was
+    // unusable without its attr; a brand-new legacy unit would change how
+    // old lines in that unit convert (they fell back to factor 1).
+    if (was === null && now !== null && completable.has(name) && beforeFactors.has(name)) continue;
+    return true;
+  }
+  return false;
 }

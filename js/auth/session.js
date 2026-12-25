@@ -9,10 +9,13 @@
 // The quick-unlock PIN is a LOCAL secret: it is hashed into `meta` on this device and
 // never leaves it.
 
+import { SYNCED_STORES } from '../db.js';
+
 export const OWNER_USER_ID = 'local-owner';
 export const SESSION_KEY = 'syncSession';
 export const RENEWAL_KEY = 'syncRenewal';
 export const QUICK_UNLOCK_KEY = 'quickUnlock';
+export const PENDING_LOGIN_DEVICE_KEY = 'pendingLoginDevice';
 
 let session = null;
 
@@ -103,36 +106,251 @@ export function deviceIdOf() {
   return (session && session.deviceId) || null;
 }
 
-export async function saveSession(db, patch) {
-  session = { ...(session || {}), ...patch, linked: Boolean((patch.workspaceId || (session && session.workspaceId))) };
-  if (!db) return session;
-  const stored = {
-    userId: session.userId,
-    username: session.username || '',
-    displayName: session.displayName,
-    role: session.role,
-    deviceCode: session.deviceCode,
-    deviceId: session.deviceId,
-    deviceLabel: session.deviceLabel,
-    workspaceId: session.workspaceId,
-    token: session.token,
-    expiresAt: session.expiresAt,
-    linkedAt: session.linkedAt,
+function storedSessionOf(next) {
+  return {
+    userId: next.userId,
+    username: next.username || '',
+    displayName: next.displayName,
+    role: next.role,
+    deviceCode: next.deviceCode,
+    deviceId: next.deviceId,
+    deviceLabel: next.deviceLabel,
+    workspaceId: next.workspaceId,
+    token: next.token || null,
+    expiresAt: next.expiresAt,
+    linkedAt: next.linkedAt,
   };
-  await db.tx(['meta'], 'readwrite', async (tx) => {
-    // The renewal credential belongs to the device, not to one access token. Saving the
-    // session again for the same device (a re-login after an expiry, a forced PIN change)
-    // must not throw it away, or the next restart would ask for the PIN again.
-    const key = (await tx.get('meta', RENEWAL_KEY))?.value;
-    const keep = Boolean(key && stored.deviceId && key.deviceId === stored.deviceId
-      && key.workspaceId === stored.workspaceId && key.userId === stored.userId);
-    if (!keep) await tx.remove('meta', RENEWAL_KEY);
-    await tx.put('meta', { key: SESSION_KEY, value: stored });
-  });
+}
+
+async function writeSessionInTx(tx, stored) {
+  // The renewal credential belongs to the device, not to one access token. Saving the
+  // session again for the same device (a re-login after an expiry, a forced PIN change)
+  // must not throw it away, or the next restart would ask for the PIN again.
+  const key = (await tx.get('meta', RENEWAL_KEY))?.value;
+  const keep = Boolean(key && stored.deviceId && key.deviceId === stored.deviceId
+    && key.workspaceId === stored.workspaceId && key.userId === stored.userId);
+  if (!keep) await tx.remove('meta', RENEWAL_KEY);
+  await tx.put('meta', { key: SESSION_KEY, value: stored });
+}
+
+export async function saveSession(db, patch) {
+  const next = { ...(session || {}), ...patch, linked: Boolean(patch.workspaceId || (session && session.workspaceId)) };
+  if (db) {
+    await db.tx(['meta'], 'readwrite', (tx) => writeSessionInTx(tx, storedSessionOf(next)));
+  }
+  // Memory follows the committed write, never precedes it: a failed
+  // transaction must not leave this page believing in a session the
+  // device never stored.
+  session = next;
   return session;
 }
 
-/** Forgets the link on this device. Local data is never touched by this. */
+/**
+ * A login the server accepted, held in memory only. It is NOT the session
+ * yet: on a device that already holds a book, persisting it before the
+ * owner decides (wipe this device, or cancel) would link the local book to
+ * the workspace behind the decision screen — cancelling, reloading, or the
+ * sync interval firing would then merge two books silently. Only
+ * `commitPendingLogin` makes it real, after the decision.
+ */
+export function pendingSessionFromLogin(response) {
+  return {
+    userId: response.user.id,
+    username: response.user.username || '',
+    displayName: response.user.displayName,
+    role: response.user.role || 'owner',
+    deviceId: response.device.id,
+    deviceCode: response.device.code,
+    deviceLabel: response.device.label,
+    workspaceId: response.workspaceId,
+    token: response.token,
+    expiresAt: response.expiresAt,
+    linkedAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * The one thing an accepted-but-undecided login may persist: the device id
+ * the server minted for this user. Login presents meta's deviceId, which on
+ * a shared device still names the previous user's device, so the server
+ * mints a fresh device row for this user at login time — before the
+ * wipe/cancel decision. Remembering only that id (no token, no workspace,
+ * no link; the book stays unmerged) means cancelling the decision and
+ * signing in again presents the same id and reuses that one row, instead
+ * of minting a new ghost device on every cancelled attempt.
+ *
+ * One note PER username + server, all under the one meta key: a shared
+ * device where two users alternate cancelled logins must keep both ids,
+ * or each user's cancel erases the other's note and the next attempt
+ * mints another ghost. A note is dropped inside the commit transaction
+ * once that login is decided; other users' notes survive the commit, and
+ * unlinking keeps the notes (device identity only, like meta's deviceId)
+ * so a later login still reuses its row instead of minting a new one.
+ * The pre-3.3.33 single-note shape ({username, base, deviceId}) is still
+ * read, and is folded into the map on the next remember.
+ */
+const PENDING_LOGIN_DEVICE_LIMIT = 20;
+
+function pendingNoteKey(username, base) {
+  return JSON.stringify([
+    String(base || ''),
+    String(username || '').trim().toLowerCase(),
+  ]);
+}
+
+function pendingNotesOf(value) {
+  const notes = {};
+  if (!value || typeof value !== 'object') return notes;
+  if (value.entries && typeof value.entries === 'object') {
+    for (const entry of Object.values(value.entries)) {
+      if (entry && entry.deviceId) {
+        notes[pendingNoteKey(entry.username, entry.base)] = {
+          username: String(entry.username || '').trim().toLowerCase(),
+          base: String(entry.base || ''),
+          deviceId: entry.deviceId,
+          updatedAt: entry.updatedAt || '',
+        };
+      }
+    }
+  } else if (value.deviceId) {
+    // Legacy single note written before the per-user map.
+    notes[pendingNoteKey(value.username, value.base)] = {
+      username: String(value.username || '').trim().toLowerCase(),
+      base: String(value.base || ''),
+      deviceId: value.deviceId,
+      updatedAt: value.updatedAt || '',
+    };
+  }
+  return notes;
+}
+
+export async function rememberPendingLoginDevice(db, { username, base, deviceId }) {
+  if (!db || !deviceId) return;
+  // Read-modify-write in one transaction so two tabs remembering two
+  // different users cannot overwrite each other's note.
+  await db.tx(['meta'], 'readwrite', async (tx) => {
+    const notes = pendingNotesOf((await tx.get('meta', PENDING_LOGIN_DEVICE_KEY))?.value);
+    notes[pendingNoteKey(username, base)] = {
+      username: String(username || '').trim().toLowerCase(),
+      base: String(base || ''),
+      deviceId,
+      updatedAt: new Date().toISOString(),
+    };
+    const kept = Object.entries(notes)
+      .sort((a, b) => String(b[1].updatedAt).localeCompare(String(a[1].updatedAt)))
+      .slice(0, PENDING_LOGIN_DEVICE_LIMIT);
+    await tx.put('meta', {
+      key: PENDING_LOGIN_DEVICE_KEY,
+      value: { entries: Object.fromEntries(kept) },
+    });
+  });
+}
+
+export async function pendingLoginDeviceId(db, { username, base }) {
+  if (!db) return null;
+  const row = await db.get('meta', PENDING_LOGIN_DEVICE_KEY);
+  const note = pendingNotesOf(row && row.value)[pendingNoteKey(username, base)];
+  return note ? note.deviceId : null;
+}
+
+/**
+ * Drops the decided login's note inside the commit transaction: the entry
+ * whose device id just became this device's session (and, when known, the
+ * same username). Every other user/server note stays.
+ */
+async function dropPendingLoginDeviceInTx(tx, { username, deviceId }) {
+  if (!deviceId) return;
+  const notes = pendingNotesOf((await tx.get('meta', PENDING_LOGIN_DEVICE_KEY))?.value);
+  const name = String(username || '').trim().toLowerCase();
+  let changed = false;
+  for (const [key, note] of Object.entries(notes)) {
+    if (note.deviceId === deviceId && (!name || !note.username || note.username === name)) {
+      delete notes[key];
+      changed = true;
+    }
+  }
+  if (!changed) return;
+  if (Object.keys(notes).length === 0) {
+    await tx.remove('meta', PENDING_LOGIN_DEVICE_KEY);
+  } else {
+    await tx.put('meta', { key: PENDING_LOGIN_DEVICE_KEY, value: { entries: notes } });
+  }
+}
+
+/**
+ * Where an accepted login lands: a continuation of this device's own link
+ * goes straight back to syncing; a device holding a real book waits for the
+ * owner's wipe/cancel decision with nothing persisted; an empty (or
+ * pristine-defaults) device pulls.
+ */
+export function loginLanding({ continuation, empty, pristine }) {
+  if (continuation) return 'continued';
+  if (!empty && !pristine) return 'not-empty';
+  return 'pulled';
+}
+
+/**
+ * Makes a pending login the session of this device, atomically. Call only
+ * after the decision. ONE transaction carries everything the decision
+ * means — wiping the local book (when the owner chose that), clearing the
+ * pristine defaults (via `insideTx`), the session itself, the device
+ * code/id in meta (login and setup present meta's deviceId, so a minted id
+ * that lived only in the session made every re-login mint another device),
+ * the hasSyncedBefore flag, and dropping this login's pending-device note
+ * (other users' notes on a shared device survive) — so a
+ * crash or reload between steps can never leave a wiped-but-unlinked
+ * device, a session whose meta names another user's device, or a
+ * half-committed setup. The in-memory session changes only after the
+ * transaction commits.
+ */
+export async function commitPendingLogin(db, pending, options = {}) {
+  const next = { ...pending, linked: Boolean(pending.workspaceId) };
+  if (db) {
+    const stores = options.wipeLocalBook || options.insideTx || options.guardInTx
+      ? [...SYNCED_STORES, 'outbox', 'recordSync', 'meta']
+      : ['meta'];
+    await db.tx(stores, 'readwrite', async (tx) => {
+      // The landing decision is re-proved inside this transaction before
+      // anything is wiped, cleared or committed (see assertLoginLandingInTx
+      // and the wipe fingerprint in the login view).
+      if (options.guardInTx) await options.guardInTx(tx);
+      if (options.wipeLocalBook) {
+        for (const storeName of SYNCED_STORES) await tx.clear(storeName);
+        await tx.clear('outbox');
+        await tx.clear('recordSync');
+        await tx.put('meta', { key: 'syncCursor', value: 0 });
+        await tx.put('meta', { key: 'hasSyncedBefore', value: false });
+      }
+      if (options.insideTx) await options.insideTx(tx);
+      await writeSessionInTx(tx, storedSessionOf(next));
+      if (pending.deviceCode) await tx.put('meta', { key: 'deviceCode', value: pending.deviceCode });
+      if (pending.deviceId) await tx.put('meta', { key: 'deviceId', value: pending.deviceId });
+      if (options.hasSyncedBefore !== undefined) {
+        await tx.put('meta', { key: 'hasSyncedBefore', value: Boolean(options.hasSyncedBefore) });
+      }
+      await dropPendingLoginDeviceInTx(tx, pending);
+    });
+  }
+  session = next;
+  return getSession();
+}
+
+/**
+ * Commits a first-device setup exactly as atomically as a login decision:
+ * session, device code/id and hasSyncedBefore land in one transaction, so
+ * a reload mid-setup cannot leave a session pointing at a device meta
+ * never recorded (the next login would mint a second device).
+ */
+export async function commitSetupSession(db, fields) {
+  return commitPendingLogin(db, fields, { hasSyncedBefore: false });
+}
+
+/**
+ * Forgets the link on this device. Local data is never touched by this.
+ * The pending-login device notes stay: they are device identity only (no
+ * token, no link), like meta's deviceId which also stays, and dropping
+ * them would make the next login on this shared device mint a ghost row.
+ */
 export async function clearSession(db) {
   session = null;
   if (db) await db.tx(['meta'], 'readwrite', async (tx) => {

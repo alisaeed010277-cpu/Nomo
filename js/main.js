@@ -1,25 +1,30 @@
 // App shell and boot sequence. M1 runs fully offline on this device.
 
 import { DB_NAME, DEMO_DB_NAME, SCHEMA_VERSION, SYNCED_STORES, createDbAccess, currentVersion, openDatabase } from './db.js';
-import { createAppStore } from './store.js';
+import { createAppStore, TAB_ID } from './store.js';
 import { createSessionRenewal } from './auth/renewal.js';
 import { startLocalSession, getSession, loadSession, clearSession, watchSessionChanges, signalSessionChange, isLinked, needsLogin as sessionNeedsLogin } from './auth/session.js';
 import { loadApiBase } from './config/backend.js';
-import { createSyncEngine } from './sync/engine.js';
+import { APP_VERSION } from './config/version.js';
+import { createSyncEngine, pullOutcomeToast } from './sync/engine.js';
 import { syncedNow } from './sync/clock.js';
 import { needsQuickUnlock, openLockScreen, openDeviceLogin, openSetupFlow, showBlockedScreen } from './ui/views/login.js';
 import { can, canAny, visibleDivisions, setPermissions, permissionsForSession } from './auth/permissions.js';
 import { createRouter, navigate, parseRoute, routeFor } from './router.js';
 import { digits, today, date, dateTime } from './ui/format.js';
 import { el, clear, button, iconButton } from './ui/components.js';
-import { openSheet, closeTopSheet, closeSheetSilently, sheetDepth, confirmSheet } from './ui/sheet.js';
+import { openSheet, closeTopSheet, closeSheetSilently, sheetDepth, confirmSheet, hasDirtySheet } from './ui/sheet.js';
 import { toast, showBanner, hideBanner } from './ui/toast.js';
-import { openBackupDatabase, saveSnapshot, listSnapshots, latestUsableSnapshot, shouldRunAutoBackup, snapshotDay, requestPersistentStorage, storageStatus, buildBackupFile, downloadText, backupFileName, hasBookData } from './backup.js';
+import { openBackupDatabase, saveSnapshot, listSnapshots, latestUsableSnapshot, shouldRunAutoBackup, snapshotDay, requestPersistentStorage, storageStatus, buildBackupFile, downloadText, backupFileName, hasBookData, silentRecoveryDecision } from './backup.js';
 import { localStatus, createStatusStore } from './sync/status.js';
 import { searchAll } from './domain/search.js';
 import { generateDemoData } from './demo.js';
 import { launcherTiles } from './ui/views/launcher.js';
 import { t } from './i18n/ar.js';
+
+// The module graph loaded, so boot is alive: the boot guard waits for a slow
+// boot (big local book, offline phone) instead of reloading under it (3.3.24).
+if (typeof window !== 'undefined') window.__nomoBooting = true;
 
 const MODE_KEY = 'pt-mode';
 const THEME_KEY = 'pt-theme';
@@ -63,7 +68,6 @@ async function snapshotBeforeUpgrade(factory, name, version, backupDatabase) {
 }
 
 export async function boot() {
-  if (typeof window !== 'undefined') window.__nomoBooted = true;
   state.mode = currentMode();
   const factory = globalThis.indexedDB;
   const dbName = dbNameFor(state.mode);
@@ -111,14 +115,24 @@ export async function boot() {
   applySettings(state.settings);
   if (localStorage.getItem('pt-nav-collapsed') === '1') document.body.classList.add('nav-collapsed');
 
-  // A just-paired device starts empty on purpose. Its authoritative book comes from
-  // the first server pull, never from a snapshot of the previous unlinked book.
-  if (!(linkedBefore && !syncedBefore && await store.getMeta('linkedByCode', false))) {
-    await recoverIfEmpty(db, store, backupDatabase);
-  }
+  // A linked device's authoritative book comes from the server pull, never
+  // from a snapshot: if its first pull failed or is incomplete and an older
+  // local snapshot exists, reviving it would queue a wiped/old book into
+  // the workspace and merge two books silently. recoverIfEmpty only
+  // revives on an unlinked device; on a linked one it reports the block so
+  // a visible banner can say what happened and where the snapshot lives.
+  const recovery = await recoverIfEmpty(db, store, backupDatabase, { linked: linkedBefore });
   await ensureDemoSeed(db, store);
 
   buildShell();
+  if (recovery === 'blocked-linked') {
+    showBanner('recovery-blocked-linked', t('backup.recoveryBlockedLinked'), {
+      tone: 'warning',
+      actionLabel: t('sync.nav'),
+      onAction: () => navigate('consolidated', 'sync'),
+      dismissible: true,
+    });
+  }
   const baseContext = {
       store,
       session: state.session,
@@ -130,7 +144,7 @@ export async function boot() {
           return state.engine;
         },
         needsLogin: () => Boolean(isLinked() && (sessionNeedsLogin() || state.engine?.state.lastError === 'login-required')),
-        syncNow: () => (state.engine ? state.engine.syncNow({ reason: 'manual' }) : Promise.resolve()),
+        syncNow: () => manualSyncNow(),
         fullRepull: () => (state.engine ? state.engine.fullRepull() : Promise.resolve()),
         openLogin: (reason) => openLoginOverlay(reason || 'expired'),
         unlink: async () => {
@@ -156,9 +170,18 @@ export async function boot() {
     },
   });
   await state.router.start();
+  if (typeof window !== 'undefined') { window.__nomoBooted = true; window.__nomoBooting = false; }
+  try { window.sessionStorage.removeItem('nomo-boot-retry'); } catch { /* private mode */ }
   registerServiceWorker();
-  await afterBootTasks(db, store, backupDatabase);
-  await setupSync(db, store);
+  await afterBootTasks(store);
+  // The daily backup downloads a file, and on iPhone Safari a programmatic
+  // download opens the file preview over the app and kills the network
+  // request that follows it (the 3.3.21 linking failure). So it never runs
+  // before the session sync: setupSync hands it the moment that first sync
+  // attempt has settled — after unlock, after login, or straight away on a
+  // device with no session to sync.
+  pendingDailyBackup = () => maybeDailyBackup(store, backupDatabase);
+  await setupSync(db, store, runPendingDailyBackup);
   return state;
 }
 
@@ -167,7 +190,7 @@ export async function boot() {
  * the initial pull, or a normal sync. Every screen is a full-screen overlay so no
  * business write can happen behind it.
  */
-async function setupSync(db, store) {
+async function setupSync(db, store, afterSessionSync = async () => {}) {
   const engine = createSyncEngine({
     store,
     db,
@@ -195,7 +218,9 @@ async function setupSync(db, store) {
     // The PIN lock protects this device whether or not it is linked: the local
     // book is exactly the one a stranger holding the laptop would open.
     if (state.mode === 'real' && await needsQuickUnlock(db)) {
-      openLockScreen({ db, onUnlock: () => {} });
+      openLockScreen({ db, onUnlock: () => { void afterSessionSync(); } });
+    } else {
+      await afterSessionSync();
     }
     return;
   }
@@ -217,10 +242,19 @@ async function setupSync(db, store) {
   engine.start();
   const proceed = () => engine.syncNow({ reason: 'open' });
   if (await needsQuickUnlock(db)) {
-    openLockScreen({ db, onUnlock: () => { proceed(); } });
+    openLockScreen({
+      db,
+      onUnlock: () => { proceed().then(() => afterSessionSync(), () => afterSessionSync()); },
+    });
     return;
   }
-  await proceed();
+  try {
+    await proceed();
+  } finally {
+    // Even a sync that throws has already made its network request; the
+    // daily backup is released after it either way, never before it.
+    await afterSessionSync();
+  }
 }
 
 // Pulling already updates IndexedDB. Repaint open business screens too, without
@@ -237,7 +271,9 @@ function queueRemoteViewRefresh(pulled) {
 
 /** Nothing is repainted over a sheet, a draft, a filter in use, or a hidden tab. */
 function quietToRepaint() {
-  return !(document.hidden || document.querySelector('.sheet, .sync-overlay')
+  // hasDirtySheet also covers keyed page drafts (settings cards): a pulled
+  // settings row must not redraw the settings page over an unsaved card.
+  return !(document.hidden || hasDirtySheet() || document.querySelector('.sheet, .sync-overlay')
     || document.activeElement?.matches('input, select, textarea, [contenteditable]')
     || [...document.querySelectorAll('#view .filters input, #view .filters select')].some((field) => field.value));
 }
@@ -293,9 +329,30 @@ function openLoginOverlay(reason) {
     onDone: () => {
       if (state.engine) state.engine.clearBlocked();
       state.router.refresh();
-      if (state.engine) state.engine.syncNow({ reason: 'login' });
+      const syncing = state.engine ? state.engine.syncNow({ reason: 'login' }) : Promise.resolve();
+      // A daily backup held back while this login screen was up runs only
+      // once the post-login sync has settled, never before its request.
+      Promise.resolve(syncing).then(() => runPendingDailyBackup(), () => runPendingDailyBackup());
     },
+    // Cancelling the login (or the wipe decision behind it) ends the wait:
+    // no fetch follows, so the held daily backup runs instead of staying
+    // pending until the next boot.
+    onCancel: () => runPendingDailyBackup(),
   });
+}
+
+/**
+ * «زامن الآن» by hand — the one way out of a logo block. The engine
+ * itself releases a LOGO block on an explicit manual/login sync, and
+ * only while online: clearing it here unconditionally released it
+ * offline too, so the next automatic sync re-blocked and re-opened
+ * the blocked screen over the work. Protocol/revoked/mismatch blocks
+ * are not his to wave away with a button and stay exactly as they
+ * were. Automatic syncs (open, retry, noteChange) never pass here.
+ */
+function manualSyncNow() {
+  if (!state.engine) return Promise.resolve();
+  return state.engine.syncNow({ reason: 'manual' });
 }
 
 function showBlocked(blocked) {
@@ -304,6 +361,9 @@ function showBlocked(blocked) {
     details: blocked,
     onSignIn: () => openLoginOverlay('expired'),
     onRestoreSource: () => restoreSourceDevice(),
+    // Closing the blocked screen releases the held daily backup; signing in
+    // or restoring hands the wait to the login/setup screen instead.
+    onClose: () => runPendingDailyBackup(),
   });
 }
 
@@ -339,6 +399,7 @@ async function restoreSourceDevice() {
     onDone: () => {
       state.router.refresh();
     },
+    onCancel: () => runPendingDailyBackup(),
   });
 }
 
@@ -357,17 +418,24 @@ export async function reloadSettings() {
   return state.settings;
 }
 
-/** Silent recovery only when the main database is completely empty. */
-async function recoverIfEmpty(db, store, backupDatabase) {
+/**
+ * Silent recovery only when the main database is completely empty AND the
+ * device is unlinked. Returns the decision so boot can surface the linked
+ * case instead of silently doing nothing (or worse, reviving).
+ */
+async function recoverIfEmpty(db, store, backupDatabase, { linked } = {}) {
   // The demo book is a shop window: it must never announce that the owner's data was
   // restored from a snapshot, and it must never import the real book into the demo.
-  if (state.mode !== 'real') return;
-  if (!(await store.isEmpty())) return;
-  const pending = await db.count('outbox');
-  if (pending > 0) return;
-  if (!backupDatabase) return;
-  const snapshot = await latestUsableSnapshot(backupDatabase).catch(() => null);
-  if (!snapshot || !snapshot.data) return;
+  if (state.mode !== 'real') return 'none';
+  const empty = await store.isEmpty();
+  const pending = empty ? await db.count('outbox').catch(() => 1) : 0;
+  const snapshot = empty && pending === 0 && backupDatabase
+    ? await latestUsableSnapshot(backupDatabase).catch(() => null)
+    : null;
+  const decision = silentRecoveryDecision({
+    linked: Boolean(linked), empty, pending, hasSnapshot: Boolean(snapshot && snapshot.data),
+  });
+  if (decision !== 'recover') return decision;
   const { importBackup, checksumOf } = await import('./backup.js');
   try {
     const result = await importBackup({
@@ -378,9 +446,17 @@ async function recoverIfEmpty(db, store, backupDatabase) {
       userId: state.session.userId,
       deviceId: store.deviceId,
     });
-    if (result.ok) toast(t('backup.recoveredSilently'));
+    if (result.ok) {
+      const openingHeld = (result.protectedOpeningBalances || []).length;
+      toast(openingHeld
+        ? `${t('backup.recoveredSilently')} ${t('backup.openingDuplicateHeld', { count: digits(openingHeld) })}`
+        : t('backup.recoveredSilently'),
+      openingHeld ? { tone: 'warning', duration: 8000 } : undefined);
+    }
+    return result.ok ? 'recovered' : 'none';
   } catch (error) {
     console.error('silent recovery failed', error);
+    return 'none';
   }
 }
 
@@ -394,10 +470,23 @@ const DEMO_STORES = ['parties', 'openingBalances', 'items', 'documents', 'paymen
  * The demo database is wiped and rebuilt in one go, and it is only marked ready once the
  * seeding actually finished. A failure leaves the real mode untouched and says so.
  */
+function showDemoSeeding() {
+  if (typeof document === 'undefined' || document.querySelector('.demo-seeding')) return null;
+  const overlay = el('div', { class: 'demo-seeding', role: 'status', 'aria-live': 'polite' },
+    el('div', { class: 'demo-seeding__spinner', 'aria-hidden': 'true' }),
+    el('p', { class: 'demo-seeding__text' }, t('demo.seeding')));
+  document.body.appendChild(overlay);
+  return overlay;
+}
+
 async function ensureDemoSeed(db, store) {
   if (state.mode !== 'demo') return true;
   const seeded = Number(await store.getMeta(DEMO_SEED_MARK, 0)) || 0;
   if (seeded >= DEMO_SEED_VERSION && !(await store.isEmpty())) return true;
+  // Seeding can take many seconds: say so on screen instead of leaving a
+  // blank page that looks hung.
+  const seedingOverlay = showDemoSeeding();
+  if (typeof window !== 'undefined') window.__nomoSeeding = true;
   try {
     await db.tx(DEMO_STORES.concat(['outbox', 'stockMovements', 'aggregates']).filter((name) => name !== 'settings'), 'readwrite', async (tx) => {
       for (const name of DEMO_STORES) {
@@ -424,6 +513,9 @@ async function ensureDemoSeed(db, store) {
     console.error('demo seed failed', error);
     showBanner('demo-seed', t('demo.seedFailed'), { tone: 'error', actionLabel: t('demo.retry'), onAction: () => location.reload() });
     return false;
+  } finally {
+    if (typeof window !== 'undefined') window.__nomoSeeding = false;
+    if (seedingOverlay) seedingOverlay.remove();
   }
 }
 
@@ -436,7 +528,7 @@ function applyLicenseBanner(locked) {
   else hideBanner('license');
 }
 
-async function afterBootTasks(db, store, backupDatabase) {
+async function afterBootTasks(store) {
   applyLicenseBanner(await store.licenseLocked());
   document.addEventListener('pt:license', (event) => applyLicenseBanner(Boolean(event.detail && event.detail.locked)));
   if (state.mode === 'demo') {
@@ -447,13 +539,41 @@ async function afterBootTasks(db, store, backupDatabase) {
   await seedWorkspaceDefaults(store);
   const pending = await store.pendingChangeCount();
   state.statusStore.set(localStatus(pending));
-  const lastBackupAt = await store.getMeta('lastBackupAt', null);
-  if (state.mode === 'real' && backupDatabase && shouldRunAutoBackup(lastBackupAt, today())) {
-    await attemptAutoBackup(store, backupDatabase);
-  }
+  // No daily backup here: it downloads a file, and no automatic download may
+  // precede the session sync's network request on iPhone Safari. Boot arms
+  // it as pendingDailyBackup and setupSync releases it after that sync.
   setTimeout(() => {
     store.refreshDerivedStores().catch((error) => console.error('derived rebuild failed', error));
   }, 400);
+}
+
+let pendingDailyBackup = null;
+
+/**
+ * Releases the armed daily backup once — unless a login/blocked overlay is
+ * still up, whose own fetch must not follow a download either. Then it stays
+ * pending until that overlay resolves: login completion, cancelling the
+ * login/decision/setup, closing the blocked screen, or the next boot. The
+ * day is unmarked until it actually runs, so nothing is silently skipped.
+ */
+async function runPendingDailyBackup() {
+  if (!pendingDailyBackup) return;
+  if (typeof document !== 'undefined' && document.querySelector('.sync-overlay')) return;
+  const run = pendingDailyBackup;
+  pendingDailyBackup = null;
+  try {
+    await run();
+  } catch (error) {
+    console.error('daily backup failed', error);
+  }
+}
+
+async function maybeDailyBackup(store, backupDatabase) {
+  if (state.mode !== 'real' || !backupDatabase) return;
+  const lastBackupAt = await store.getMeta('lastBackupAt', null);
+  if (shouldRunAutoBackup(lastBackupAt, today())) {
+    await attemptAutoBackup(store, backupDatabase);
+  }
 }
 
 export async function attemptAutoBackup(store, backupDatabase) {
@@ -581,12 +701,12 @@ function openSettingsSheet() {
   const options = [
     { view: 'settings', label: t('nav.settings'), permission: 'manageSettings' },
     { view: 'backup', label: t('nav.backup'), permission: 'exportData' },
-    { view: 'sync', label: t('sync.nav'), permission: 'manageSettings' },
+    { view: 'sync', label: t('sync.nav'), permission: null },
     { view: 'users', label: t('nav.users'), permission: 'manageUsers' },
     { view: 'integrity', label: t('integrity.title'), permission: 'manageSettings' },
   ];
   for (const option of options) {
-    if (!can(option.permission)) continue;
+    if (option.permission && !can(option.permission)) continue;
     content.appendChild(el('button', {
       type: 'button',
       class: 'list-row',
@@ -596,6 +716,10 @@ function openSettingsSheet() {
         goFromSheet('consolidated', option.view);
       },
     }, el('span', { class: 'list-row__main' }, el('span', { class: 'list-row__title' }, option.label))));
+  }
+  // A member with none of these permissions used to get a blank sheet.
+  if (!content.childNodes.length) {
+    content.appendChild(el('p', { class: 'muted' }, t('errors.noAccessHint')));
   }
   openSheet({ title: t('launcher.settings'), content });
 }
@@ -615,7 +739,7 @@ function navItems() {
       { view: 'accounts', label: t('nav.treasury'), glyph: '▣' },
       { view: 'cheques', label: t('nav.cheques'), glyph: '⌗' },
       { view: 'reports', label: t('nav.reports'), glyph: '⌸' },
-      { view: 'settings', label: t('nav.settings'), glyph: '⚙' },
+      ...(can('manageSettings') ? [{ view: 'settings', label: t('nav.settings'), glyph: '⚙' }] : []),
     ];
   }
   // inside a division: الرئيسية، مبيعات، مشتريات، التحصيل والسداد، ثم «المزيد»
@@ -707,11 +831,13 @@ function openMoreMenu(items) {
       onClick: () => goFromSheet(route.division, item.view),
     }, el('span', { class: 'list-row__glyph' }, item.glyph), el('span', { class: 'list-row__main' }, el('span', { class: 'list-row__title' }, item.label))));
   }
-  content.appendChild(el('button', {
-    type: 'button',
-    class: 'list-row',
-    onClick: () => goFromSheet(route.division, 'backup'),
-  }, el('span', { class: 'list-row__glyph' }, '⤓'), el('span', { class: 'list-row__main' }, el('span', { class: 'list-row__title' }, t('nav.backup')))));
+  if (can('exportData')) {
+    content.appendChild(el('button', {
+      type: 'button',
+      class: 'list-row',
+      onClick: () => goFromSheet(route.division, 'backup'),
+    }, el('span', { class: 'list-row__glyph' }, '⤓'), el('span', { class: 'list-row__main' }, el('span', { class: 'list-row__title' }, t('nav.backup')))));
+  }
   openSheet({ title: t('nav.more'), content });
 }
 function highlightNav(route) {
@@ -791,6 +917,9 @@ window.addEventListener('resize', () => {
 function pillLabel(status) {
   if (!status) return t('status.local');
   if (!status.linked) return t('status.local');
+  if (status.state === 'rejected' || (status.rejectedChanges > 0 && status.state !== 'locked')) {
+    return t('status.rejected', { count: digits(status.rejectedChanges || 0) });
+  }
   if (status.pendingChanges && status.state !== 'locked') return t('status.pending', { count: digits(status.pendingChanges) });
   return t(`status.${status.state}`);
 }
@@ -825,6 +954,11 @@ function updateStatusPill(status) {
 function openSyncDetailSheet(status) {
   const content = el('div', { class: 'stack' });
   content.appendChild(el('p', {}, t('status.title')));
+  // The app version, readable by EVERY member from the status pill: the
+  // settings page that also shows it is owner-only, so a non-owner member
+  // had no way at all to confirm which release their device is running —
+  // the confirmation the mixed-fleet publish window depends on.
+  content.appendChild(el('p', { class: 'muted' }, t('settings.aboutVersion', { version: digits(APP_VERSION) })));
   if (!status.linked) {
     content.appendChild(el('p', { class: 'muted' }, t('status.localOnlyHint')));
     content.appendChild(el('p', { class: 'muted' }, t('status.pendingCount', { count: digits(status.pendingChanges) })));
@@ -838,21 +972,46 @@ function openSyncDetailSheet(status) {
   }
   content.appendChild(el('p', { class: 'muted' }, t('status.lastSyncAt', { date: status.lastSyncAt ? dateTime(status.lastSyncAt) : t('sync.never') })));
   content.appendChild(el('p', { class: 'muted' }, t('status.pendingCount', { count: digits(status.pendingChanges) })));
+  // Every linked member, owner or not, can see and open their rejected
+  // changes from here, and the sync screen is open to them too.
+  if (status.rejectedChanges > 0) {
+    content.appendChild(el('p', { class: 'inline-error' }, t('status.rejectedCount', { count: digits(status.rejectedChanges) })));
+    content.appendChild(button({
+      label: t('status.openRejected'),
+      tone: 'primary',
+      onClick: () => goFromSheet('consolidated', 'conflicts', 'rejected'),
+    }));
+  }
   if (status.message === 'login-required' || status.message === 'device-revoked') {
     content.appendChild(el('p', {}, t(status.message === 'device-revoked' ? 'sync.reconnectRevoked' : 'sync.reconnectHint')));
-    content.appendChild(button({ label: t('status.openSync'), tone: 'primary',
+    if (status.message === 'login-required') {
+      // Straight to the sign-in screen: routing a member through any
+      // owner-gated screen first was a dead end.
+      content.appendChild(button({
+        label: t('sync.login'), tone: 'primary',
+        onClick: () => { closeSheetSilently(); openLoginOverlay('expired'); },
+      }));
+    }
+    content.appendChild(button({ label: t('status.openSync'), tone: 'ghost',
       onClick: () => goFromSheet('consolidated', 'sync') }));
     openSheet({ title: t('status.title'), content });
     return;
   }
-  if (status.message) content.appendChild(el('p', { class: 'inline-error' }, t('status.lastError', { code: String(status.message) })));
+  if (status.message) {
+    // A known error code reads in Arabic, never as a raw code.
+    const known = t(`sync.errors.${status.message}`);
+    content.appendChild(el('p', { class: 'inline-error' },
+      known === `sync.errors.${status.message}`
+        ? t('status.lastError', { code: String(status.message) })
+        : known));
+  }
   const actions = el('div', { class: 'row-actions' });
   actions.appendChild(button({
     label: t('sync.now'),
     tone: 'primary',
     onClick: async () => {
       closeSheetSilently();
-      if (state.engine) await state.engine.syncNow({ reason: 'manual' });
+      await manualSyncNow();
       state.router.refresh();
     },
   }));
@@ -867,10 +1026,14 @@ function openSyncDetailSheet(status) {
         confirmLabel: t('sync.fullRepullGo'),
         onConfirm: async () => {
           try {
-            if (state.engine) await state.engine.fullRepull();
-            toast(t('sync.pullDone'), { tone: 'success' });
+            const outcome = state.engine ? await state.engine.fullRepull() : null;
+            // Success only for a completed pull (3.3.27).
+            const notice = pullOutcomeToast(outcome);
+            toast(t(notice.key), { tone: notice.tone });
           } catch (error) {
-            toast(String((error && error.code) || error), { tone: 'error' });
+            const code = error && error.code;
+            const known = code ? t(`sync.errors.${code}`) : '';
+            toast(known && known !== `sync.errors.${code}` ? known : t('sync.errorUnknown'), { tone: 'error' });
           }
           state.router.refresh();
         },
@@ -980,11 +1143,24 @@ export async function openGlobalSearch() {
 }
 
 export async function exitDemoMode() {
+  // The banner button reloads the page: never over a dirty draft — an open
+  // editor sheet or a keyed page draft (settings cards, typed category).
+  // The banner stays, so saving first and tapping again still exits (3.3.28).
+  if (hasDirtySheet()) {
+    toast(t('common.unsavedBlock'), { tone: 'warning' });
+    return false;
+  }
   localStorage.setItem(MODE_KEY, 'real');
   location.reload();
+  return true;
 }
 
 export async function enterDemoMode(store, backupDatabase) {
+  // Entering reloads too: same dirty-draft refusal as the exit (3.3.28).
+  if (hasDirtySheet()) {
+    toast(t('common.unsavedBlock'), { tone: 'warning' });
+    return false;
+  }
   const previous = localStorage.getItem(MODE_KEY) || 'real';
   localStorage.setItem(MODE_KEY, 'demo');
   try {
@@ -1017,19 +1193,39 @@ export function getAppState() {
 function registerServiceWorker() {
   if (!('serviceWorker' in navigator)) return;
   if (location.protocol === 'file:') return;
-  navigator.serviceWorker.register('./sw.js').then((registration) => {
+  // updateViaCache 'none': the update check itself must never be answered
+  // from the HTTP cache, or a fresh release stays invisible behind it.
+  navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).then((registration) => {
+    let notifiedWorker = null;
     const notify = (worker) => {
-      if (!worker) return;
+      if (!worker || worker === notifiedWorker) return;
+      notifiedWorker = worker;
       showBanner('update', t('sw.newVersion'), {
         tone: 'info',
         actionLabel: t('sw.reload'),
         onAction: () => {
+          // «تحديث الآن» reloads the page: never over a dirty draft — an
+          // open editor sheet or a keyed page draft (settings cards, typed
+          // category). The banner stays and the waiting worker is not even
+          // activated, so saving first and tapping again still updates
+          // (3.3.28).
+          if (hasDirtySheet()) {
+            toast(t('common.unsavedBlock'), { tone: 'warning' });
+            return;
+          }
           // reload only once the new worker actually controls the page: reloading
           // immediately races the activation and lands back on the old cache, so the
           // app looked unchanged after an update the user had just accepted
           let reloaded = false;
           const reloadOnce = () => {
             if (reloaded) return;
+            // A draft started after the tap is still a draft: the new
+            // worker may already control the page, but the reload waits
+            // for the next tap on the banner, after saving.
+            if (hasDirtySheet()) {
+              toast(t('common.unsavedBlock'), { tone: 'warning' });
+              return;
+            }
             reloaded = true;
             location.reload();
           };
@@ -1048,6 +1244,28 @@ function registerServiceWorker() {
         if (worker.state === 'installed' && navigator.serviceWorker.controller) notify(worker);
       });
     });
+    // Discover a new release without the close-and-reopen-twice dance
+    // (3.3.27): check on open, whenever the app comes back to the front,
+    // and every half hour while it stays open. update() only fetches and
+    // installs the new worker whole beside the old cache; the banner above
+    // still decides when it takes over, and the old cache is deleted only
+    // on activation, after the new one is complete (sw.js). Offline, the
+    // check simply fails and the next trigger tries again.
+    let lastUpdateCheck = 0;
+    const checkForUpdate = () => {
+      if (document.hidden) return;
+      const now = Date.now();
+      if (now - lastUpdateCheck < 60 * 1000) return;
+      lastUpdateCheck = now;
+      if (registration.waiting) notify(registration.waiting);
+      registration.update().catch(() => {});
+    };
+    checkForUpdate();
+    window.addEventListener('focus', checkForUpdate);
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) checkForUpdate();
+    });
+    setInterval(checkForUpdate, 30 * 60 * 1000);
   }).catch((error) => console.error('service worker registration failed', error));
 }
 
@@ -1071,6 +1289,25 @@ document.addEventListener('keydown', (event) => {
 
 // online/offline are handled by the sync engine, which knows whether a server is linked
 
+// A save in another tab of this same device: drop the cached dataset so
+// lists re-read, and warn visibly — an editor open here on the same record
+// is stale now, and its save will be refused by the rev check rather than
+// overwriting the other tab's edit silently.
+if (typeof window !== 'undefined' && typeof window.BroadcastChannel === 'function') {
+  try {
+    const savedChannel = new window.BroadcastChannel('nomo:record-saved');
+    savedChannel.addEventListener('message', (event) => {
+      if (!event.data || event.data.kind !== 'saved') return;
+      if (event.data.senderId && event.data.senderId === TAB_ID) return; // our own save, not another tab's
+      if (state.store) state.store.invalidate();
+      if (event.data.store && event.data.id) {
+        toast(t('sync.savedInOtherTab'), { tone: 'warning', duration: 6000 });
+      }
+      if (state.engine) state.engine.publish();
+    });
+  } catch { /* the rev check still protects the save itself */ }
+}
+
 document.addEventListener('pt:saved', () => {
   requestPersistenceOnce();
   if (state.engine) {
@@ -1084,6 +1321,8 @@ if (typeof window !== 'undefined') {
   window.addEventListener('DOMContentLoaded', () => {
     boot().catch((error) => {
       console.error(error);
+      // Boot failed for real: let the guard offer its retry/refresh box.
+      window.__nomoBooting = false;
       const view = document.getElementById('view');
       if (view) {
         clear(view);

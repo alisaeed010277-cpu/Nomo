@@ -340,13 +340,33 @@ export function createLayout({ measure = approximateMeasure, page = PAGE, divisi
       if (!cards.length) return api;
       const gap = 21;
       const width = (contentWidth - gap * (cards.length - 1)) / cards.length;
-      const height = 128;
+      // Five or six cards (a statement with opening/returns/refund) narrow
+      // each box: labels wrap inside their own card at a smaller size
+      // instead of running over the neighbouring card, and the row grows
+      // to hold the wrapped lines.
+      const labelSize = cards.length >= 6 ? 23 : cards.length === 5 ? 25 : 29;
+      const labelFont = fontString(700, labelSize);
+      const labelLineHeight = Math.round(labelSize * 1.4);
+      const prepared = cards.map((card) => ({
+        card,
+        labelLines: wrapText(card.label, width - 20, labelFont, measure),
+      }));
+      const maxLabelLines = Math.max(...prepared.map((entry) => entry.labelLines.length));
+      const height = maxLabelLines === 1 ? 128 : 84 + maxLabelLines * labelLineHeight + 12;
       ensure(height + 33);
-      cards.forEach((card, index) => {
+      prepared.forEach(({ card, labelLines }, index) => {
         const x = page.margin + contentWidth - width - index * (width + gap);
         current.ops.push({ type: 'rect', x, y, width, height, fill: '#ffffff', radius: 17, stroke: CARD_BORDER, lineWidth: 3 });
-        current.ops.push({ type: 'text', x: x + width / 2, y: y + 58, text: card.value, font: fontString(700, 42), size: 42, color: DOC_TITLE, align: 'center' });
-        current.ops.push({ type: 'text', x: x + width / 2, y: y + 104, text: card.label, font: fontString(700, 29), size: 29, color: '#2c3e50', align: 'center' });
+        let valueSize = cards.length >= 6 ? 36 : cards.length === 5 ? 38 : 42;
+        while (valueSize > 24 && measure(String(card.value), fontString(700, valueSize)) > width - 20) valueSize -= 2;
+        current.ops.push({ type: 'text', x: x + width / 2, y: y + 58, text: card.value, font: fontString(700, valueSize), size: valueSize, color: DOC_TITLE, align: 'center' });
+        labelLines.forEach((line, lineIndex) => {
+          current.ops.push({
+            type: 'text', x: x + width / 2,
+            y: (maxLabelLines === 1 && cards.length <= 4 ? y + 104 : y + 84 + labelSize + lineIndex * labelLineHeight),
+            text: line, font: labelFont, size: labelSize, color: '#2c3e50', align: 'center',
+          });
+        });
       });
       y += height + 33;
       return api;

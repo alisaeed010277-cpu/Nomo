@@ -5,13 +5,13 @@ import { normalizeArabic } from '../../domain/search.js';
 import { can } from '../../auth/permissions.js';
 import { unitsForItem } from '../../domain/qty.js';
 import { costPerBaseUnit, expiryRows } from '../../domain/stock.js';
-import { t } from '../../i18n/ar.js';
+import { t, hasKey } from '../../i18n/ar.js';
 import { money, qty, date as fmtDate, digits, today } from '../format.js';
 import {
   el, frag, clear, pageHeader, card, button, iconButton, field, textInput, numberInput,
-  emptyState, chip, dataTable, segmented, sectionTitle, afterSave, selectInput,
+  emptyState, chip, dataTable, segmented, sectionTitle, afterSave, consumeNewRoute, selectInput,
 } from '../components.js';
-import { openSheet, confirmSheet, closeTopSheet, requirePasswordSheet, EDIT_DELETE_PASSWORD } from '../sheet.js';
+import { openSheet, confirmSheet, requirePasswordSheet, EDIT_DELETE_PASSWORD } from '../sheet.js';
 import { toast } from '../toast.js';
 import { exportExcel } from '../../docs/exports.js';
 import { reportFileName } from '../../docs/files.js';
@@ -42,6 +42,16 @@ export async function renderList(ctx) {
     clear(listNode);
     const all = rows();
     if (all.length === 0) {
+      // A search that matched nothing is not an empty book: «لا توجد أصناف /
+      // أضف أول صنف» over existing items misleads, exactly as on the party
+      // lists (3.3.28). The empty-book state is only for no search at all.
+      if (state.search.trim() !== '') {
+        listNode.appendChild(emptyState({
+          title: t('common.noResults'),
+          hint: t('common.noResultsHint'),
+        }));
+        return;
+      }
       listNode.appendChild(emptyState({
         title: t('items.emptyTitle'),
         hint: t('items.emptyHint'),
@@ -141,7 +151,7 @@ export async function renderList(ctx) {
   container.appendChild(listNode);
   renderRows();
 
-  if (route.id === 'new') openEditor(ctx, { division: division === 'consolidated' ? 'chicks' : division });
+  if (route.id === 'new') { consumeNewRoute(ctx); openEditor(ctx, { division: division === 'consolidated' ? 'chicks' : division }); }
 }
 
 export async function openEditor(ctx, { division, item }) {
@@ -153,6 +163,7 @@ export async function openEditor(ctx, { division, item }) {
     : DIVISIONS[id].defaultTracksStock);
   const isEdit = Boolean(item);
   const draft = {
+    ...(item ? { rev: item.rev } : {}),
     division: item ? item.division : division,
     name: item ? item.name : '',
     baseUnit: item ? item.baseUnit : (DIVISIONS[item ? item.division : division] || DIVISIONS.chicks).baseUnitAr,
@@ -164,6 +175,11 @@ export async function openEditor(ctx, { division, item }) {
     active: item ? item.active !== false : true,
     attrs: { ...(item ? item.attrs || {} : {}) },
   };
+  // The record as opened: a stored alt-unit factor with no attr behind it
+  // (legacy/synced) is real conversion data. Regenerating altUnits from the
+  // attrs alone used to drop it on a name-only edit.
+  const originalAltUnits = item && Array.isArray(item.altUnits) ? item.altUnits : [];
+  const originalAttrs = { ...(item ? item.attrs || {} : {}) };
   const body = el('div', { class: 'stack' });
   const attrsNode = el('div', { class: 'stack' });
 
@@ -237,17 +253,31 @@ export async function openEditor(ctx, { division, item }) {
     clear(unitsNode);
     // Stored altUnits keep only usable factors; the display lists every
     // configured unit (feed: طن and كيلو always) and names the missing datum.
-    draft.altUnits = itemAltUnits(draft.division, draft.attrs);
+    // A legacy stored factor survives unless the attr behind it was recorded
+    // when the editor opened and the user has now cleared it on purpose, or
+    // a completed attr now generates that unit's factor itself.
+    const generated = itemAltUnits(draft.division, draft.attrs);
+    const sourceAttr = Object.fromEntries(
+      ((DIVISIONS[draft.division] || {}).altUnits || [])
+        .filter((unit) => unit.factorFrom)
+        .map((unit) => [unit.name, unit.factorFrom]),
+    );
+    const preserved = originalAltUnits.filter((unit) => unit && Number(unit.factor) > 0
+      && !generated.some((row) => row.name === unit.name)
+      && !(Number(originalAttrs[sourceAttr[unit.name]]) > 0
+        && !(Number(draft.attrs[sourceAttr[unit.name]]) > 0)));
+    draft.altUnits = [...generated, ...preserved];
     const units = itemUnitOptions(draft.division, draft.attrs);
     if (units.length === 0) {
       unitsNode.appendChild(el('p', { class: 'muted' }, t('items.noAltUnits')));
       return;
     }
     for (const unit of units) {
-      unitsNode.appendChild(el('p', { class: unit.missing ? 'inline-error' : 'muted' },
-        unit.missing
+      const kept = unit.missing ? preserved.find((row) => row.name === unit.name) : null;
+      unitsNode.appendChild(el('p', { class: unit.missing && !kept ? 'inline-error' : 'muted' },
+        unit.missing && !kept
           ? t(unit.missing === 'bagsPerTon' ? 'documents.bagsPerTonMissing' : 'documents.packWeightMissing')
-          : `${unit.name} = ${digits(unit.factor)} × ${draft.baseUnit}`));
+          : `${unit.name} = ${digits(kept ? kept.factor : unit.factor)} × ${draft.baseUnit}`));
     }
   };
 
@@ -259,7 +289,11 @@ export async function openEditor(ctx, { division, item }) {
       disabled: isEdit,
       onClick: () => {
         if (isEdit) return;
+        const changed = draft.division !== id;
         draft.division = id;
+        // Hand-built segmented strip: same silent-draft hole as segmented()
+        // itself, so bubble a change for the sheet's dirty guard (3.3.27).
+        if (changed) divisionPicker.dispatchEvent(new Event('change', { bubbles: true }));
         draft.baseUnit = DIVISIONS[id].baseUnitAr;
         draft.tracksStock = defaultTracks(id);
         draft.attrs = {};
@@ -319,7 +353,7 @@ export async function openEditor(ctx, { division, item }) {
   renderUnits();
   renderPreview();
 
-  openSheet({
+  const sheet = openSheet({
     title: isEdit ? t('items.editTitle') : t('items.new'),
     content: body,
     size: 'full',
@@ -345,10 +379,10 @@ export async function openEditor(ctx, { division, item }) {
               await store.create('items', { ...draft, nameNormalized: normalizeArabic(draft.name) });
               toast(t('items.created'), { tone: 'success' });
             }
-            afterSave(ctx, 'items');
+            afterSave(ctx, 'items', sheet);
           } catch (error) {
             const message = error && error.code ? t(error.code) : String(error && error.message ? error.message : error);
-            body.insertBefore(el('p', { class: 'inline-error' }, message), body.firstChild);
+            sheet.showError(message);
           }
         },
       },
@@ -401,9 +435,9 @@ export async function renderDetail(ctx) {
           });
           if (!confirmed) return;
           try {
-            await store.remove('items', item.id, { confirmText: EDIT_DELETE_PASSWORD });
+            await store.remove('items', item.id, { confirmText: EDIT_DELETE_PASSWORD, expectedRev: item.rev });
           } catch (error) {
-            toast(t(error && error.code ? error.code : 'common.error'), { tone: 'danger' });
+            toast(t(error && error.code && hasKey(error.code) ? error.code : 'common.error'), { tone: 'danger' });
             return;
           }
           toast(t('items.deleted'), { tone: 'success' });

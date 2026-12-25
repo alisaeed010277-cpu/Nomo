@@ -47,14 +47,29 @@ export function todayFigures({ documents, payments, asOf }) {
         if (payment.direction === 'in') chequesReceivedToday += amount;
         else chequesIssuedToday += amount;
       }
-      if (cheque.status === 'cleared' && cheque.statusDate === asOf) {
+      // Account movement date, not statusDate: a legacy row may carry the
+      // two a day apart, and «تحصيل اليوم» must match the account.
+      if (cheque.status === 'cleared'
+        && (cheque.clearedDate || cheque.statusDate || payment.date) === asOf) {
         if (payment.direction === 'in') chequesClearedIn += amount;
         else chequesClearedOut += amount;
       }
-      if (cheque.status === 'bounced' && cheque.wasCleared && cheque.statusDate === asOf) {
-        // Money that had landed leaves again on the bounce day.
-        if (payment.direction === 'in') chequesClearedIn -= amount;
-        else chequesClearedOut -= amount;
+      if (cheque.status === 'bounced' && cheque.wasCleared) {
+        // A cheque that cleared and bounced is TWO cash movements: arrival on
+        // the clearing day and reversal on the bounce day. Counting only the
+        // reversal made a same-day clear+bounce read «تحصيل اليوم −1,000»
+        // while the treasury never moved. A legacy row without clearedDate
+        // is dated at the bounce day in the account statement too, so its
+        // two movements net to zero that day instead of inventing a negative.
+        const clearedDate = cheque.clearedDate || cheque.statusDate || payment.date;
+        if (clearedDate === asOf) {
+          if (payment.direction === 'in') chequesClearedIn += amount;
+          else chequesClearedOut += amount;
+        }
+        if ((cheque.statusDate || payment.date) === asOf) {
+          if (payment.direction === 'in') chequesClearedIn -= amount;
+          else chequesClearedOut -= amount;
+        }
       }
       continue;
     }
@@ -110,6 +125,28 @@ export function cashTotal(accountBalances, accounts) {
     total += entry ? entry.balance : Math.trunc(account.openingBalance || 0);
   }
   return total;
+}
+
+/**
+ * The accounts a voucher/expense in `division` may pick: the division's own
+ * accounts plus the shared ones (a shared expense, division 'shared', picks
+ * shared accounts only; before a division is chosen, shared only too).
+ * Disabled accounts are excluded — except `linkedAccountId`, the account an
+ * edited record already points at, which stays listed (even if disabled or
+ * from another division) so editing other fields never silently loses it.
+ * `kinds`, when given, still applies to every account including the linked
+ * one: the payment method decides the kind.
+ */
+export function accountsForDivision(accounts, division, { linkedAccountId = null, kinds = null } = {}) {
+  return (accounts || []).filter((account) => {
+    if (!account || account.deletedAt) return false;
+    if (kinds && !kinds.includes(account.kind)) return false;
+    if (linkedAccountId && account.id === linkedAccountId) return true;
+    if (account.active === false) return false;
+    if (division === 'consolidated') return true;
+    const own = account.division || account.scope || 'shared';
+    return own === 'shared' || own === division;
+  });
 }
 
 /** Balance after replacing a previous outflow (an edit) with a new one. */

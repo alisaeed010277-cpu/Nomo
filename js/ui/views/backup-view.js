@@ -3,13 +3,13 @@
 import { SYNCED_STORES, SCHEMA_VERSION, createDbAccess, openDatabase } from '../../db.js';
 import {
   buildBackupFile, validateBackupFile, importBackup, openBackupDatabase, checksumOf,
-  listSnapshots, backupFileName, downloadText, storageStatus, totalRecords,
+  listSnapshots, backupFileName, downloadText, storageStatus, totalRecords, hasBookData,
 } from '../../backup.js';
 import { t } from '../../i18n/ar.js';
 import { digits, dateTime, today, money } from '../format.js';
-import { el, frag, clear, pageHeader, card, button, field, textInput, emptyState, dataTable, chip, sectionTitle } from '../components.js';
+import { el, frag, clear, pageHeader, card, button, field, textInput, emptyState, dataTable, chip, sectionTitle, checkbox } from '../components.js';
 import { renderBulkCard, currentBulkPlan } from './bulk-allocation.js';
-import { openSheet, confirmSheet, closeTopSheet } from '../sheet.js';
+import { openSheet, confirmSheet } from '../sheet.js';
 import { toast } from '../toast.js';
 
 export async function render(ctx) {
@@ -25,6 +25,13 @@ export async function render(ctx) {
     title: t('backup.title'),
     subtitle: t('backup.subtitle'),
   }));
+
+  if (!hasBookData(counts)) {
+    container.appendChild(card({
+      title: t('backup.emptyBookTitle'),
+      children: el('p', { class: 'muted' }, t('backup.emptyBookHint')),
+    }));
+  }
 
   container.appendChild(card({
     title: t('backup.honestTitle'),
@@ -81,7 +88,7 @@ export async function render(ctx) {
   }));
 
   const allocationPlan = await currentBulkPlan(ctx);
-  container.appendChild(renderBulkCard(ctx, allocationPlan));
+  container.appendChild(renderBulkCard(ctx, allocationPlan, { emptyBook: !hasBookData(counts) }));
 
   container.appendChild(card({
     title: t('backup.snapshots'),
@@ -164,6 +171,46 @@ async function shareBackup(ctx) {
   }
 }
 
+/** A merge is never silent: say what landed, what was skipped, what was protected. */
+function reportImportResult(result, fallbackKey) {
+  const openingHeld = (result.protectedOpeningBalances || []).length;
+  const otherProtected = Math.max(0, (result.protectedTotal || 0) - openingHeld);
+  const openingNote = openingHeld
+    ? t('backup.openingDuplicateHeld', { count: digits(openingHeld) }) : '';
+  if (result.rollbackSnapshot) {
+    const parts = [t('backup.rollbackDone', {
+      applied: digits((result.appliedTotal || 0) - (result.tombstonedTotal || 0)),
+      deleted: digits(result.tombstonedTotal || 0),
+    })];
+    if (result.revivedTotal) {
+      parts.push(t('backup.rollbackRevived', { revived: digits(result.revivedTotal) }));
+    }
+    if (otherProtected) {
+      parts.push(t('backup.rollbackProtected', { protected: digits(otherProtected) }));
+    }
+    if (openingNote) parts.push(openingNote);
+    toast(parts.join(' '), { tone: result.protectedTotal ? 'warning' : 'success', duration: 8000 });
+    return;
+  }
+  if (!result.mergeOnly) {
+    toast(openingNote ? `${t(fallbackKey)} ${openingNote}` : t(fallbackKey),
+      { tone: openingHeld ? 'warning' : 'success', duration: openingHeld ? 8000 : undefined });
+    return;
+  }
+  const parts = [t('backup.mergeDone', {
+    applied: digits(result.appliedTotal || 0),
+    skipped: digits(result.skippedTotal || 0),
+  })];
+  if (otherProtected) {
+    parts.push(t('backup.mergeProtected', { protected: digits(otherProtected) }));
+  }
+  if (openingNote) parts.push(openingNote);
+  if (result.revivedTotal) {
+    parts.push(t('backup.mergeRevived', { revived: digits(result.revivedTotal) }));
+  }
+  toast(parts.join(' '), { tone: result.skippedTotal ? 'warning' : 'success', duration: 8000 });
+}
+
 async function handleImportFile(ctx, file) {
   const { store } = ctx;
   const text = await file.text();
@@ -190,8 +237,22 @@ async function handleImportFile(ctx, file) {
   }
   countsTable.appendChild(tbody);
   body.appendChild(countsTable);
-  if (ctx.session && ctx.session.workspaceId) {
+  const linkedWorkspaceId = ctx.session && ctx.session.workspaceId;
+  const foreignWorkspace = Boolean(linkedWorkspaceId && validation.serverExport
+    && validation.workspaceId !== linkedWorkspaceId);
+  let foreignConfirmed = false;
+  if (linkedWorkspaceId) {
     body.appendChild(el('p', { class: 'muted' }, t('backup.mergeNote')));
+  }
+  if (foreignWorkspace) {
+    body.appendChild(el('p', { class: 'inline-error' }, t('backup.foreignWorkspace')));
+    body.appendChild(checkbox({
+      label: t('backup.foreignWorkspaceConfirm'),
+      checked: false,
+      onChange: (value) => { foreignConfirmed = Boolean(value); },
+    }));
+  } else if (!linkedWorkspaceId && validation.serverExport && validation.workspaceId) {
+    body.appendChild(el('p', { class: 'muted' }, t('backup.foreignWorkspace')));
   }
   let typed = '';
   body.appendChild(field({
@@ -200,7 +261,7 @@ async function handleImportFile(ctx, file) {
     hint: t('backup.typeWord'),
   }));
 
-  openSheet({
+  const sheet = openSheet({
     title: t('backup.import'),
     content: body,
     actions: [
@@ -211,7 +272,11 @@ async function handleImportFile(ctx, file) {
         closeOnClick: false,
         onClick: async () => {
           if (typed.trim() !== t('backup.typeWord')) {
-            body.insertBefore(el('p', { class: 'inline-error' }, t('backup.typeMismatch')), body.firstChild);
+            sheet.showError(t('backup.typeMismatch'));
+            return;
+          }
+          if (foreignWorkspace && !foreignConfirmed) {
+            sheet.showError(t('backup.foreignWorkspaceRefused'));
             return;
           }
           try {
@@ -224,13 +289,16 @@ async function handleImportFile(ctx, file) {
               userId: ctx.session.userId,
               deviceId: store.deviceId,
               mergeOnly: Boolean(ctx.session && ctx.session.workspaceId),
+              requireSnapshot: Boolean(ctx.session && ctx.session.workspaceId),
+              expectedWorkspaceId: linkedWorkspaceId || null,
+              allowForeignWorkspace: foreignWorkspace && foreignConfirmed,
             });
             if (!result.ok) {
               toast(t(result.errors[0] || 'backup.importFailed'), { tone: 'danger' });
               return;
             }
-            toast(t('backup.imported'), { tone: 'success' });
-            closeTopSheet();
+            reportImportResult(result, 'backup.imported');
+            sheet.close();
             ctx.rerender();
           } catch (error) {
             // Never show the browser's raw English (e.g. an IndexedDB closing
@@ -238,7 +306,7 @@ async function handleImportFile(ctx, file) {
             // changed and what to do next.
             const message = error && error.message === 'backup.emptyWriteBlocked'
               ? t('backup.emptyWriteBlocked') : t('backup.importFailed');
-            body.insertBefore(el('p', { class: 'inline-error' }, message), body.firstChild);
+            sheet.showError(message);
           }
         },
       },
@@ -248,9 +316,18 @@ async function handleImportFile(ctx, file) {
 
 async function restoreSnapshot(ctx, backupDb, snapshot) {
   const { store } = ctx;
+  const mergeOnly = Boolean(ctx.session && ctx.session.workspaceId);
+  // The pre-import snapshot on a linked device is the rollback path: a
+  // plain merge restore of it would NOT undo the merge (merged rows are
+  // newer and merge never deletes), so it restores through the dedicated
+  // rollback and says so before anything is written. Every other snapshot
+  // on a linked device merges, and its message says it does not roll back.
+  const rollbackSnapshot = mergeOnly && snapshot.kind === 'pre-import';
   const confirmed = await confirmSheet({
     title: t('backup.restore'),
-    message: t('backup.restoreMessage', { date: dateTime(snapshot.at) }),
+    message: t(rollbackSnapshot
+      ? 'backup.restoreRollbackMessage'
+      : mergeOnly ? 'backup.restoreMergeMessage' : 'backup.restoreMessage', { date: dateTime(snapshot.at) }),
     confirmLabel: t('backup.restore'),
     tone: 'danger',
   });
@@ -269,10 +346,12 @@ async function restoreSnapshot(ctx, backupDb, snapshot) {
     parsed: { format: 'pt-app-backup', formatVersion: 1, schemaVersion: snapshot.schemaVersion, data: snapshot.data, checksum: checksumOf(snapshot.data) },
     userId: ctx.session.userId,
     deviceId: store.deviceId,
-    mergeOnly: Boolean(ctx.session && ctx.session.workspaceId),
+    mergeOnly,
+    requireSnapshot: mergeOnly,
+    rollbackSnapshot,
   }).catch(() => ({ ok: false, errors: ['backup.importFailed'] }));
   if (full.ok) {
-    toast(t('backup.restored'), { tone: 'success' });
+    reportImportResult(full, 'backup.restored');
     ctx.rerender();
   } else {
     toast(t(full.errors[0] || 'backup.importFailed'), { tone: 'danger' });

@@ -12,11 +12,18 @@
 
 import { SYNCED_STORES } from '../db.js';
 import * as api from './api.js';
-import { listPending, markSent, markRejected, pendingCount, batchIdFor } from './outbox.js';
-import { storeRule, normalizeLegacyBody } from './rules.js';
+import {
+  listPending, markSent, markRejected, pendingCount, rejectedCount, batchIdFor,
+  listDiscardVerify, DISCARD_VERIFY_META_KEY,
+  discardRejected, discardAllRejected, retryRejected, contentFingerprint,
+} from './outbox.js';
+import { storeRule, normalizeLegacyBody, validateBody } from './rules.js';
 import { setServerTime, syncedNow } from './clock.js';
 import { PROTOCOL_VERSION } from '../config/backend.js';
 import { shrinkLogoDataUrl, logoFitsSync } from '../docs/logo.js';
+import { conversionChangeLocked } from '../domain/qty.js';
+
+export { pullOutcomeToast } from './status.js';
 
 export const SYNC_TIMINGS = {
   pushDebounceMs: 3000,
@@ -93,6 +100,8 @@ function changeFor(row, baseSeqs) {
     body: cleanBody(row.store, row.body),
     ...(row.restore === true ? { restore: true } : {}),
     ...(row.stockTimelineOverride === true ? { stockTimelineOverride: true } : {}),
+    ...(typeof row.logoShrinkOf === 'string' && row.logoShrinkOf
+      ? { logoShrinkOf: row.logoShrinkOf } : {}),
   };
 }
 
@@ -140,6 +149,11 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
     lastError: null,
     backoffMs: 0,
     blocked: null,
+    // Conversion-locked pull changes still unapplied after the last pull:
+    // [{ store, id, seq }]. Non-empty means the last pull was partial, never
+    // a plain success, however much else it applied.
+    pullBlocked: [],
+    pullIncomplete: false,
     initialDone: false,
     applied: 0,
     retryTimer: null,
@@ -148,24 +162,74 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
     listeners: [],
   };
 
+  /**
+   * THE one lock. Every operation that pushes, pulls or discards/retries a
+   * rejected row runs inside it, in arrival order, so none of them can race
+   * another: a discard cannot slip between a push deciding the same row, a
+   * full re-pull cannot interleave with a running sync, and two pulls can
+   * never fight over the cursor. `syncNow` keeps its busy/rerun contract
+   * (it never queues); the explicit operations queue and run to completion.
+   * Internal *Locked bodies assume the lock is held and must never call a
+   * public wrapper (that would queue behind themselves).
+   */
+  let lockTail = Promise.resolve();
+  let lockBusy = 0;
+  function withSyncLock(fn) {
+    lockBusy += 1;
+    const run = lockTail.then(async () => {
+      state.running = true;
+      try {
+        return await fn();
+      } finally {
+        state.running = false;
+        lockBusy -= 1;
+        await publish().catch(() => {});
+        if (lockBusy === 0 && state.rerun) {
+          state.rerun = false;
+          noteChange();
+        }
+      }
+    });
+    lockTail = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
   async function publish() {
     const session = getSession ? getSession() : null;
     const linked = Boolean(session && session.workspaceId);
     let pending = 0;
+    let rejected = 0;
+    let queueUnreadable = false;
     try {
       pending = await pendingCount(db);
+      rejected = await rejectedCount(db);
+      // A discarded rejected row awaiting its verification re-pull is still
+      // an unrepaired divergence: it keeps the pill on 'rejected' until the
+      // reset scan proves the server copy landed (or re-flags the record).
+      rejected += (await listDiscardVerify(db)).length;
     } catch {
+      // An unreadable queue is unknown, not empty: never report «متزامن»
+      // over a queue we could not read.
+      queueUnreadable = true;
       pending = 0;
+      rejected = 0;
     }
     let statusState = 'local';
     if (linked) {
       if (state.blocked && state.blocked.kind === 'protocol') statusState = 'protocol';
       else if (state.blocked && state.blocked.kind === 'revoked') statusState = 'locked';
       else if (state.blocked) statusState = 'error';
-      else if (!isOnline()) statusState = 'offline';
-      else if (state.running) statusState = 'syncing';
       else if (state.lastError === 'login-required' || !session.token
         || (session.expiresAt && Date.parse(session.expiresAt) <= Date.now())) statusState = 'locked';
+      // A rejected change is never silent and never "synced": it outranks
+      // offline/syncing/pending until the member retries or discards it.
+      else if (queueUnreadable) statusState = 'error';
+      else if (rejected > 0) statusState = 'rejected';
+      // A pull that stopped before the end of the server log (or left a
+      // blocked change unapplied) is not «متزامن», however empty the queue.
+      else if (state.pullIncomplete) statusState = 'error';
+      else if (!isOnline()) statusState = 'offline';
+      else if (state.running) statusState = 'syncing';
       else if (state.lastError) statusState = 'error';
       else if (pending > 0) statusState = 'pending';
       else statusState = state.checkedThisRun ? 'synced' : 'waiting';
@@ -175,9 +239,17 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
         state: statusState,
         linked,
         pendingChanges: pending,
+        rejectedChanges: rejected,
         lastSyncAt: state.lastSyncAt,
-        message: state.lastError,
+        message: queueUnreadable ? 'queue-unreadable'
+          : (state.pullIncomplete && !state.lastError ? 'pull-incomplete' : state.lastError),
         blocked: state.blocked,
+        pullBlockedSeq: state.pullBlocked.length
+          ? Math.min(...state.pullBlocked.map((row) => Number(row.seq) || 0))
+          : null,
+        pullBlockedCount: state.pullBlocked.length,
+        pullBlockedReason: state.pullBlocked.length
+          ? (state.pullBlocked[0].reason || 'conversion-locked-pull') : null,
       });
     }
     return statusState;
@@ -216,31 +288,633 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
     await db.put('recordSync', { id: `${storeName}:${recordId}`, store: storeName, recordId, seq: Number(seq) });
   }
 
-  async function applyServerRecord(storeName, body, seq) {
-    await db.tx([storeName, 'recordSync'], 'readwrite', async (tx) => {
+  /**
+   * Why a server change cannot land, or null when it can. The same healed
+   * shape the server stores is validated with the same rules the server
+   * applies, so a legacy body lands healed (reads agree before and after
+   * sync) while a genuinely corrupt one — unknown store/field, id mismatch,
+   * a value no editor could write — is refused VISIBLY instead of being
+   * skipped while the cursor advances over it, or landed to poison reads.
+   * Device-local fields are stripped first: the server's copy never carries
+   * them legitimately, and their presence is not corruption of the record.
+   */
+  function healedServerBody(change) {
+    const rule = storeRule(change.store);
+    const body = { ...(change.body || {}) };
+    if (rule && rule.neverSync) for (const key of rule.neverSync) delete body[key];
+    return normalizeLegacyBody(change.store, body);
+  }
+  function serverChangeProblem(change) {
+    if (!change || !storeRule(change.store)) return 'unknown-store';
+    if (typeof change.id !== 'string' || !change.id) return 'missing-id';
+    if (!change.body || typeof change.body !== 'object' || Array.isArray(change.body)) return 'invalid-body';
+    if (change.body.id !== change.id) return 'id-mismatch';
+    const seq = Number(change.seq);
+    if (!Number.isFinite(seq) || seq <= 0) return 'invalid-seq';
+    const verdict = validateBody(change.store, healedServerBody(change));
+    return verdict.ok ? null : (verdict.reason || 'invalid-body');
+  }
+  /** Holds the cursor before a blocked server change and flags it visibly. */
+  async function flagBlockedServerChange(storeName, body, seq, reason) {
+    const safeBody = body && typeof body === 'object' && !Array.isArray(body)
+      ? body : { id: (body && body.id) || 'unknown' };
+    const blockedSeq = Number(seq) || 0;
+    await db.tx(['outbox', 'meta'], 'readwrite', async (tx) => {
+      await tx.put('outbox', pullRejectedRow(storeName, safeBody, blockedSeq, reason));
+      if (blockedSeq > 0) {
+        const cursorRow = await tx.get('meta', 'syncCursor');
+        const cursor = Number(cursorRow && cursorRow.value) || 0;
+        if (cursor > blockedSeq - 1) {
+          await tx.put('meta', { key: 'syncCursor', value: blockedSeq - 1 });
+        }
+      }
+    });
+    state.pullBlocked = [{ store: storeName, id: safeBody.id, seq: blockedSeq, reason }];
+    store.invalidate();
+  }
+
+
+  /**
+   * Both settings rows rebase the same way. A queued/rejected
+   * logo-shrink row must never outlive the logo it
+   * shrank. When a newer logo lands locally (conflict winner or pull),
+   * the row's body still carries the shrink of the OLD logo, and the
+   * landed seq makes its next push «sequential» on the server — the
+   * fingerprint guard no longer fires and the stale shrink stomps the
+   * newer logo silently. Rebase the row onto the landed body instead:
+   * only the fields edited disjointly after the shrink queued (recorded
+   * on the row, or derived against the sent body for rows queued by an
+   * older build) ride over; every other field is the winner's, and the
+   * fingerprint is dropped. If the landed logo IS the shrink's source,
+   * the shrink is still valid and the row is left alone.
+   *
+   * The same landing must also rebase edits made while the batch was
+   * in flight — above all an explicit logo choice (or its clearing),
+   * which drops the fingerprint when saved: its queued body is based
+   * on the pre-winner row, so pushing it sequential on the winner's
+   * seq reverts winner fields the user never touched, and a disjoint
+   * edit after the landing replaced the row whole from local (the
+   * winner) and silently dropped the explicit logo. Fields that
+   * differ from the sent body are exactly what the user touched during
+   * the flight; those ride over, the rest is the winner's.
+   *
+   * Rebased fields are recorded as logoCarriedFields on the row and
+   * applied locally even when the row is rejected: once the winner
+   * overwrote local settings they live only in the row's body, so a
+   * later landing or a whole-row replacement by the next edit must
+   * carry them again instead of dropping them silently.
+   */
+  // Fields touched after the landed row last changed THAT field. Pull
+  // delivers only the latest settings row: an edit made after a first
+  // winner but before a second winner that never touched the field
+  // predates the landed row's updatedAt, yet must ride over it — the
+  // landed row's per-field stamps say when each field actually moved.
+  // A field with no stamp (row written before stamps existed) falls
+  // back to the row's updatedAt, the previous judgement. A second
+  // winner that DID change the field after the edit stamps it later,
+  // so the edit does not ride and there is no reverse stomp.
+  const SETTINGS_META_FIELDS = ['id', 'rev', 'createdAt', 'createdBy',
+    'updatedAt', 'updatedBy', 'deviceId', 'deletedAt', 'fieldUpdatedAt'];
+  function settingsNeverSyncFields() {
+    const rule = storeRule('settings');
+    return new Set(rule && Array.isArray(rule.neverSync) ? rule.neverSync : []);
+  }
+  function touchedAfterWinnerFields(fieldAt, landedBody) {
+    const landedAt = Date.parse((landedBody && landedBody.updatedAt) || '');
+    const stamps = landedBody && landedBody.fieldUpdatedAt
+      && typeof landedBody.fieldUpdatedAt === 'object' ? landedBody.fieldUpdatedAt : {};
+    const neverSync = settingsNeverSyncFields();
+    return Object.keys(fieldAt || {}).filter((key) => {
+      if (neverSync.has(key) || SETTINGS_META_FIELDS.includes(key)) return false;
+      const at = Date.parse(fieldAt[key] || '');
+      const winnerAt = Date.parse(stamps[key] || '');
+      const judgedAgainst = Number.isFinite(winnerAt) ? winnerAt : landedAt;
+      return Number.isFinite(at) && Number.isFinite(judgedAgainst) && at > judgedAgainst;
+    });
+  }
+  const sameSettingValue = (left, right) => JSON.stringify(left) === JSON.stringify(right);
+  const isPlainSettingObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+  // A composite field with a recorded first-touch base merges three-way:
+  // disjoint sub-fields/groups/items from both sides survive, a removal
+  // on either side stands, and a leaf both sides changed goes to the
+  // side that touched the field later (preferLanded when the landed
+  // stamp is after the local touch — the same-field guard).
+  function mergeCompositeSetting(base, landed, local, preferLanded) {
+    if (sameSettingValue(local, base)) return landed;
+    if (sameSettingValue(landed, base)) return local;
+    if (Array.isArray(base) && Array.isArray(landed) && Array.isArray(local)) {
+      const keyOf = (item) => JSON.stringify(item);
+      const baseKeys = new Set(base.map(keyOf));
+      const localKeys = new Set(local.map(keyOf));
+      const merged = [];
+      const seen = new Set();
+      for (const item of landed) {
+        // A base item the local side removed stays removed; a landed
+        // addition (not in base) always stands.
+        if (baseKeys.has(keyOf(item)) && !localKeys.has(keyOf(item))) continue;
+        if (!seen.has(keyOf(item))) { seen.add(keyOf(item)); merged.push(item); }
+      }
+      for (const item of local) {
+        if (baseKeys.has(keyOf(item))) continue; // landed removal stands
+        if (!seen.has(keyOf(item))) { seen.add(keyOf(item)); merged.push(item); }
+      }
+      return merged;
+    }
+    if (isPlainSettingObject(base) && isPlainSettingObject(landed) && isPlainSettingObject(local)) {
+      const merged = {};
+      const keys = new Set([...Object.keys(base), ...Object.keys(landed), ...Object.keys(local)]);
+      for (const key of keys) {
+        const value = mergeCompositeSetting(base[key], landed[key], local[key], preferLanded);
+        if (value !== undefined) merged[key] = value;
+      }
+      return merged;
+    }
+    return preferLanded ? landed : local;
+  }
+  function isCompositeSetting(value) {
+    return Array.isArray(value) || isPlainSettingObject(value);
+  }
+  // Composite fields the queued row actually changed from their base:
+  // eligible to merge over a winner even when the winner stamped the
+  // field later, because the disjoint sub-fields are not the winner's
+  // to lose and the same leaves are judged inside the merge.
+  function compositeMergeFields(row, landedBody) {
+    const base = row && row.settingsFieldBase && typeof row.settingsFieldBase === 'object'
+      ? row.settingsFieldBase : {};
+    const neverSync = settingsNeverSyncFields();
+    return Object.keys(base).filter((field) => !neverSync.has(field)
+      && !SETTINGS_META_FIELDS.includes(field)
+      && row.body && field in row.body
+      && isCompositeSetting(base[field])
+      && !sameSettingValue(row.body[field], base[field])
+      && (!landedBody || !sameSettingValue(row.body[field], landedBody[field])));
+  }
+
+  async function rebaseSettingsRowInTx(tx, landedBody, options = {}) {
+    if (!landedBody || !['public', 'private'].includes(landedBody.id)) return false;
+    const row = await tx.get('outbox', `settings\u0000${landedBody.id}`);
+    if (!row) return false;
+    const hasShrink = landedBody.id === 'public'
+      && typeof row.logoShrinkOf === 'string' && Boolean(row.logoShrinkOf);
+    const neverSync = settingsNeverSyncFields();
+    const carried = (Array.isArray(row.logoCarriedFields) ? row.logoCarriedFields : [])
+      .filter((field) => !neverSync.has(field) && !SETTINGS_META_FIELDS.includes(field));
+    const rowNewerThanSent = Boolean(options.sentBody)
+      && options.sentRev !== undefined && options.sentRev !== null
+      && (Number(row.rev) || 0) > (Number(options.sentRev) || 0);
+    // Fields the user touched after this winner was saved — an explicit
+    // logo (or its clearing) queued before the pull, a disjoint edit
+    // queued before the pull, an edit over a carried row before a newer
+    // second winner — ride over the winner; fields touched before it
+    // are the winner's, never a revert to the pre-winner body. A
+    // quarantined row (edited before linking, or by a non-owner) never
+    // rides over the owner's landing on its own; only an explicit
+    // retry decision may rebase it (allowQuarantinedTouch).
+    const fieldAt = row.settingsFieldAt && typeof row.settingsFieldAt === 'object'
+      ? row.settingsFieldAt : {};
+    const quarantined = row.rejected
+      && ['settings-before-link', 'owner-only'].includes(row.reason)
+      && !options.allowQuarantinedTouch;
+    const touchedAfterWinner = quarantined ? [] : touchedAfterWinnerFields(fieldAt, landedBody);
+    const compositeFields = quarantined ? [] : compositeMergeFields(row, landedBody);
+    if (!hasShrink && !carried.length && !rowNewerThanSent
+      && !touchedAfterWinner.length && !compositeFields.length) return false;
+    if (hasShrink && !carried.length && !rowNewerThanSent && !touchedAfterWinner.length
+      && !compositeFields.length
+      && contentFingerprint(String(landedBody.logoDataUrl || '')) === row.logoShrinkOf) return false;
+    if (options.requireLogoMoved && !carried.length && !rowNewerThanSent
+      && !touchedAfterWinner.length && !compositeFields.length
+      && landedBody.logoDataUrl === (row.body && row.body.logoDataUrl)) return false;
+    const fields = new Set([
+      ...carried,
+      ...(Array.isArray(row.logoShrinkFields) ? row.logoShrinkFields : []),
+      ...touchedAfterWinner,
+      ...compositeFields,
+    ]);
+    if (options.sentBody && row.body) {
+      for (const key of Object.keys(row.body)) {
+        if (JSON.stringify(row.body[key]) !== JSON.stringify(options.sentBody[key])) fields.add(key);
+      }
+    }
+    for (const key of [...SETTINGS_META_FIELDS, ...neverSync]) fields.delete(key);
+    // A carried/recorded scalar field the landed row changed AFTER the
+    // local touch is the winner's, even though it was carried over an
+    // earlier winner: the second winner changing the same field wins,
+    // with no reverse stomp from the carried row. A composite field
+    // with a base merges instead, judging same leaves by that stamp.
+    const landedStamps = landedBody.fieldUpdatedAt
+      && typeof landedBody.fieldUpdatedAt === 'object' ? landedBody.fieldUpdatedAt : {};
+    const fieldBase = row.settingsFieldBase && typeof row.settingsFieldBase === 'object'
+      ? row.settingsFieldBase : {};
+    for (const field of [...fields]) {
+      const at = Date.parse(fieldAt[field] || '');
+      const winnerAt = Date.parse(landedStamps[field] || '');
+      if (Number.isFinite(at) && Number.isFinite(winnerAt) && at <= winnerAt
+        && !compositeFields.includes(field)) fields.delete(field);
+    }
+    // The sent row itself needs no rebase when it carries no disjoint
+    // field: markSent removes it and the winner stands. With disjoint
+    // fields recorded (retry of a rejected row before any repull), it
+    // rebases and stays queued for exactly those fields.
+    if (options.sentRev !== undefined && options.sentRev !== null
+      && (Number(row.rev) || 0) <= (Number(options.sentRev) || 0)
+      && fields.size === 0) return false;
+    if (rowNewerThanSent && fields.size === 0) {
+      // Edited during the flight and reverted to the sent body: nothing
+      // differs from what the server judged, so the row has nothing to
+      // push — drop it rather than let its pre-winner body push
+      // sequential over the winner.
+      await tx.remove('outbox', row.id);
+      return true;
+    }
+    const rebased = { ...landedBody };
+    // Device-only fields live in the local row, never in the winner:
+    // keep the local values whatever the landed body carried.
+    if (row.body) {
+      for (const key of neverSync) {
+        if (row.body[key] !== undefined) rebased[key] = row.body[key];
+      }
+    }
+    const mergedComposite = new Set();
+    for (const field of fields) {
+      if (!row.body || !(field in row.body)) continue;
+      if (compositeFields.includes(field) && field in fieldBase) {
+        const at = Date.parse(fieldAt[field] || '');
+        const winnerAt = Date.parse(landedStamps[field] || '');
+        rebased[field] = mergeCompositeSetting(
+          fieldBase[field], landedBody[field], row.body[field],
+          Number.isFinite(at) && Number.isFinite(winnerAt) && at <= winnerAt,
+        );
+        mergedComposite.add(field);
+      } else {
+        rebased[field] = row.body[field];
+      }
+    }
+    rebased.rev = Math.max(
+      Number(landedBody.rev) || 0, Number(row.rev) || 0,
+      Number(row.body && row.body.rev) || 0,
+    ) + 1;
+    rebased.updatedAt = new Date().toISOString();
+    const rebasedStamps = {};
+    for (const [key, at] of Object.entries(landedStamps)) {
+      if (!neverSync.has(key) && !SETTINGS_META_FIELDS.includes(key)) rebasedStamps[key] = at;
+    }
+    for (const field of fields) {
+      const at = fieldAt[field]
+        || (row.body && row.body.fieldUpdatedAt && row.body.fieldUpdatedAt[field]);
+      if (!at) continue;
+      // A merged composite's last change is the later of the two sides;
+      // a scalar keeps its original touch time.
+      rebasedStamps[field] = mergedComposite.has(field) && landedStamps[field]
+        && Date.parse(landedStamps[field]) > Date.parse(at)
+        ? landedStamps[field] : at;
+    }
+    if (Object.keys(rebasedStamps).length) rebased.fieldUpdatedAt = rebasedStamps;
+    else delete rebased.fieldUpdatedAt;
+    if (row.body && row.body.updatedBy) rebased.updatedBy = row.body.updatedBy;
+    if (row.body && row.body.deviceId) rebased.deviceId = row.body.deviceId;
+    const next = { ...row, body: rebased, rev: rebased.rev, at: rebased.updatedAt };
+    delete next.logoShrinkOf;
+    delete next.logoShrinkFields;
+    if (fields.size) next.logoCarriedFields = [...fields];
+    else delete next.logoCarriedFields;
+    // The merged body now stands on this winner: its base for the next
+    // landing is the winner's value, or a later winner removing a
+    // sub-field this merge kept would see it as a local addition and
+    // resurrect it.
+    if (mergedComposite.size) {
+      const nextBase = { ...fieldBase };
+      for (const field of mergedComposite) nextBase[field] = landedBody[field];
+      next.settingsFieldBase = nextBase;
+    }
+    await tx.put('outbox', next);
+    if (options.applyLocal) await tx.put('settings', rebased);
+    return true;
+  }
+
+  async function applyServerRecordLocked(storeName, body, seq, options = {}) {
+    // A corrupt winner is a corrupt server change: it does not land and it
+    // is not skipped silently either — same visible row + held cursor as a
+    // corrupt pull change, so the next pull retries it in the open.
+    const problem = serverChangeProblem({ store: storeName, id: body && body.id, seq, body });
+    if (problem) {
+      await flagBlockedServerChange(storeName, body, seq, 'invalid-server-change');
+      return true;
+    }
+    body = healedServerBody({ store: storeName, body });
+    // A conflict-lost winner is a server change like any other: if it
+    // rewrites conversion factors over local movements it must not land
+    // just because it arrived through push instead of pull. The local item
+    // stands, a pull-rejected row shows why, and the cursor is held (or
+    // rewound) before the winner's seq so the next pull retries it visibly
+    // instead of advancing over it. Returns true when blocked.
+    if (storeName === 'items' && body && !body.deletedAt) {
+      const localItem = await db.get('items', body.id);
+      if (localItem && !localItem.deletedAt && conversionChangeLocked(localItem, body)) {
+        const localDocs = await db.getAll('documents');
+        if (conversionLockedOver(localItem, body, localDocs)) {
+          await flagBlockedServerChange(storeName, body, seq, 'conversion-locked-pull');
+          return true;
+        }
+      }
+    }
+    // Device-local fields never travel: carry the local values over the
+    // winner exactly as a pull does, or a settings conflict would delete
+    // the quick-unlock secret and the id->name map.
+    const rule = storeRule(storeName);
+    if (rule && rule.neverSync && rule.neverSync.length) {
+      const local = await db.get(storeName, body.id);
+      if (local) {
+        const keep = {};
+        for (const key of rule.neverSync) if (local[key] !== undefined) keep[key] = local[key];
+        if (Object.keys(keep).length) body = { ...body, ...keep };
+      }
+    }
+    await db.tx([storeName, 'recordSync', 'outbox'], 'readwrite', async (tx) => {
       await tx.put(storeName, body);
       await tx.put('recordSync', { id: `${storeName}:${body.id}`, store: storeName, recordId: body.id, seq: Number(seq) || 0 });
+      // A disjoint edit queued during this batch's flight replaced the
+      // shrink row with a newer rev still carrying the fingerprint and
+      // the shrunk old logo: rebase it onto the winner now, or its next
+      // push is sequential on the winner's seq and stomps its logo.
+      if (storeName === 'settings' && ['public', 'private'].includes(body.id)) {
+        await rebaseSettingsRowInTx(tx, body, {
+          applyLocal: true,
+          sentBody: options.logoShrinkSentBody || null,
+          sentRev: options.logoShrinkSentRev,
+        });
+      }
     });
     // the app store caches the dataset for its screens: a pulled record must be visible
     store.invalidate();
+    return false;
+  }
+
+  /**
+   * The member-settings repull flag lives in meta, not only in memory: closing
+   * the app between the rejection and the repull must not lose it, or the
+   * member's refused settings edit stays on screen forever. It is written
+   * BEFORE the row is flagged rejected, so a crash in between still repulls.
+   *
+   * There are TWO settings rows ('public' and 'private'), so the flag also
+   * remembers WHICH rows were refused (`settingsRepullIds`): one row landing
+   * must never clear the repair of the other. A flag persisted by an older
+   * build has no ids; it keeps the boolean meaning and the guards below.
+   */
+  async function settingsRepullIds() {
+    const ids = new Set(Array.isArray(state.settingsRepullIds) ? state.settingsRepullIds : []);
+    try {
+      const stored = await store.getMeta('settingsRepullIds', []);
+      if (Array.isArray(stored)) for (const id of stored) if (id) ids.add(id);
+    } catch { /* in-memory ids still count */ }
+    return [...ids];
+  }
+  async function persistSettingsRepull(ids) {
+    state.settingsRepullNeeded = ids === null ? true : ids.length > 0;
+    if (ids !== null) state.settingsRepullIds = [...ids];
+    try {
+      await store.setMeta('settingsRepullNeeded', state.settingsRepullNeeded);
+      if (ids !== null) await store.setMeta('settingsRepullIds', [...ids]);
+    } catch { /* in-memory flag still set */ }
+  }
+  async function markSettingsRepullNeeded(idOrIds) {
+    const incoming = (Array.isArray(idOrIds) ? idOrIds : [idOrIds]).filter(Boolean);
+    if (!incoming.length) {
+      await persistSettingsRepull(null);
+      return;
+    }
+    const ids = new Set(await settingsRepullIds());
+    for (const id of incoming) ids.add(id);
+    await persistSettingsRepull([...ids]);
+  }
+  async function clearSettingsRepullNeeded() {
+    state.settingsRepullNeeded = false;
+    state.settingsRepullIds = [];
+    try {
+      await store.setMeta('settingsRepullNeeded', false);
+      await store.setMeta('settingsRepullIds', []);
+    } catch { /* next repull is harmless */ }
+  }
+  async function settingsRepullNeeded() {
+    if (state.settingsRepullNeeded === true) return true;
+    if ((await settingsRepullIds()).length) return true;
+    try { return (await store.getMeta('settingsRepullNeeded', false)) === true; } catch { return false; }
+  }
+
+  /**
+   * A duplicate-opening-balance rejection quarantines the local row (below),
+   * but when the refused write was a MOVE of a row the server already holds,
+   * the server's own version of that row must land back over the quarantine
+   * or its party loses the opening until the owner discards. The cursor is
+   * already past that row, so — exactly like refused settings — a persisted
+   * flag forces one reset pull, cleared only by a complete unblocked scan.
+   */
+  async function markOpeningRepullNeeded() {
+    state.openingRepullNeeded = true;
+    try { await store.setMeta('openingBalanceRepullNeeded', true); } catch { /* in-memory flag still set */ }
+  }
+  async function openingRepullNeeded() {
+    if (state.openingRepullNeeded === true) return true;
+    try { return (await store.getMeta('openingBalanceRepullNeeded', false)) === true; } catch { return false; }
+  }
+  async function clearOpeningRepullIfRepaired(pulled) {
+    if (!pulled || pulled.complete !== true) return;
+    if (pulled.blockedSeq !== null && pulled.blockedSeq !== undefined) return;
+    state.openingRepullNeeded = false;
+    try { await store.setMeta('openingBalanceRepullNeeded', false); } catch { /* next repull is harmless */ }
+  }
+
+  /**
+   * The server refused this opening balance because another live row already
+   * holds the party+role. Leaving the local row alive would keep counting
+   * BOTH on this device — doubled figures behind a rejected pill. So the
+   * local row is quarantined as a local-only tombstone (never queued: the
+   * server never held this version, and pushing its tombstone would plant
+   * a delete for a record other devices never saw), the surviving server
+   * row lands immediately when this device does not hold it yet, and the
+   * refused body stays in the rejected list with its amount for the owner
+   * to retry (once the server row is gone) or discard. A retry that then
+   * applies restores the row in applyPushResults; a discard's reset pull
+   * proves the server state. Nothing is silently lost, and no other
+   * rejection reason touches the local record.
+   */
+  async function quarantineDuplicateOpening(row, result) {
+    await markOpeningRepullNeeded();
+    const sent = row && row.body;
+    if (sent && !sent.deletedAt) {
+      const local = await db.get('openingBalances', row.recordId);
+      // Only the refused key is quarantined: if the owner already moved the
+      // row to another party+role while the push was in flight, that newer
+      // edit is pending and gets its own verdict.
+      if (local && !local.deletedAt
+        && local.partyId === sent.partyId && local.role === sent.role) {
+        await db.put('openingBalances', { ...local, deletedAt: new Date().toISOString() });
+        store.invalidate();
+      }
+    }
+    const survivor = result.serverVersion && result.serverVersion.body;
+    if (survivor && survivor.id && survivor.id !== row.recordId) {
+      const held = await db.get('openingBalances', survivor.id);
+      const queued = await db.get('outbox', recordKey('openingBalances', survivor.id));
+      // Land it only when absent and unqueued: a held copy (possibly with a
+      // pending edit) is never stomped by the rejection's snapshot.
+      if (!held && !queued) {
+        await applyServerRecordLocked('openingBalances', survivor, result.serverVersion.seq);
+      }
+    }
+  }
+
+  /**
+   * The settings-repair flag may only clear once every refused settings row
+   * has actually landed, or a complete unblocked scan proved there is no
+   * server row left to land. The compound cases that must keep it:
+   *  - a settings row was kept local behind a pending edit (or skipped as
+   *    invalid) while the OTHER settings row landed — `settingsChanged`
+   *    alone used to clear the flag over the row that never arrived;
+   *  - a pending local settings edit plus a complete UNBLOCKED scan: the
+   *    scan reached the end, but the owner's row was never applied;
+   *  - a conversion lock / page boundary / partial failure stopped the scan
+   *    before the settings row (it can sit past the first 500-record page).
+   * A row that landed and was then kept local again in the same pull counts
+   * as unrepaired: the next reset pull settles it.
+   */
+  /**
+   * Settings edited on this device BEFORE its first pull completed (edited
+   * before linking, or while the first pull kept failing) must never push
+   * over the workspace settings: kept local behind the pull, they would win
+   * by stamp on the next push — the owner's settings silently replaced, a
+   * member's refused only after staying on screen. Quarantine them as a
+   * visible rejected row BEFORE the first pull and arm the settings repull,
+   * so the owner's row lands over them and the local edit stays listed for
+   * an explicit retry/discard decision. A first device seeding its own new
+   * workspace pushes through pushAll directly and never passes here.
+   */
+  async function quarantineSettingsBeforeFirstPull() {
+    if (await store.getMeta('hasSyncedBefore', false)) return 0;
+    const queued = (await listPending(db))
+      .filter((row) => row.store === 'settings' && !isDefaultRecord(row.body));
+    if (!queued.length) return 0;
+    await markSettingsRepullNeeded(queued.map((row) => row.recordId));
+    for (const row of queued) await markRejected(db, row, 'settings-before-link');
+    return queued.length;
+  }
+
+  async function clearSettingsRepullIfRepaired(pulled) {
+    if (!pulled) return;
+    const kept = new Set(pulled.settingsKeptIds || []);
+    const landed = new Set(pulled.settingsLandedIds || []);
+    const completeUnblocked = pulled.complete === true
+      && (pulled.blockedSeq === null || pulled.blockedSeq === undefined)
+      && kept.size === 0;
+    const ids = await settingsRepullIds();
+    if (ids.length) {
+      const remaining = ids.filter((id) => kept.has(id) || !landed.has(id));
+      if (!remaining.length || completeUnblocked) {
+        await clearSettingsRepullNeeded();
+        return;
+      }
+      // Partial repair: forget the rows that landed, keep the flag (and the
+      // reset pull it forces) for the rows still unrepaired.
+      if (remaining.length !== ids.length) await persistSettingsRepull(remaining);
+      else state.settingsRepullNeeded = true;
+      return;
+    }
+    // Legacy boolean flag, refused rows unknown: only a complete scan with
+    // nothing kept local may clear it — settings landing on an incomplete
+    // scan may still hide a newer row behind the failure.
+    if (pulled.complete === true && kept.size === 0
+      && (pulled.settingsChanged || completeUnblocked)) {
+      await clearSettingsRepullNeeded();
+    }
+  }
+
+  /** The pull-rejected outbox row for a blocked server change. */
+  function pullRejectedRow(storeName, body, seq, reason = 'conversion-locked-pull') {
+    return {
+      id: `pull\u0000${storeName}\u0000${body.id}`,
+      store: storeName,
+      recordId: body.id,
+      rev: Number(body.rev) || 0,
+      op: 'pull',
+      direction: 'pull',
+      pullSeq: Number(seq) || 0,
+      at: body.updatedAt || new Date().toISOString(),
+      body,
+      rejected: true,
+      reason,
+      rejectedAt: new Date().toISOString(),
+    };
+  }
+
+  /** Would applying this server item rewrite conversion under local movements? */
+  function conversionLockedOver(localItem, body, localDocs) {
+    if (!localItem || localItem.deletedAt || !body || body.deletedAt) return false;
+    if (!conversionChangeLocked(localItem, body)) return false;
+    return (localDocs || []).some((doc) => !doc.deletedAt
+      && (doc.lines || []).some((line) => line.itemId === body.id));
   }
 
   /** Applies the results of one push batch: acknowledged, lost conflicts, rejections. */
   async function applyPushResults(results, rows, session) {
     const byKey = new Map(rows.map((row) => [recordKey(row.store, row.recordId), row]));
     const sent = [];
+    let rejected = 0;
+    let unacknowledged = 0;
     for (const result of results) {
       const row = byKey.get(recordKey(result.store, result.id));
       if (!row) continue;
       if (result.status === 'rejected') {
+        rejected += 1;
+        if (result.store === 'settings') await markSettingsRepullNeeded(result.id);
+        if (result.store === 'openingBalances' && result.reason === 'duplicate-opening-balance') {
+          await quarantineDuplicateOpening(row, result);
+        }
         await markRejected(db, row, result.reason || 'rejected');
         continue;
       }
       if (result.status === 'conflict-lost') {
         const winner = result.serverVersion && result.serverVersion.body;
-        if (winner) await applyServerRecord(result.store, winner, result.seq);
+        if (!winner) {
+          // No winner body to land: acknowledging would drop the local edit
+          // on the server's word alone. Leave it queued; the next push/pull
+          // settles it in the open.
+          unacknowledged += 1;
+          continue;
+        }
+        await applyServerRecordLocked(result.store, winner, result.seq, {
+          logoShrinkSentBody: row.body || null,
+          logoShrinkSentRev: row.rev,
+        });
         sent.push(row);
         continue;
+      }
+      if (result.status !== 'applied' && result.status !== 'conflict-won') {
+        // A status this build does not know is not an acknowledgement:
+        // treating it as one would silently drop the queued edit.
+        unacknowledged += 1;
+        continue;
+      }
+      // `conflict-won` is an acknowledgement exactly like `applied`: the
+      // server stored THIS body and assigned it a seq. Leaving the row
+      // queued (the old behaviour) kept it pending forever and re-pushed it
+      // against its own stored copy, manufacturing a phantom conflict.
+      // Without a real seq there is no base to pin, so it is not an ack:
+      // the row stays queued and the next push/pull settles it in the open.
+      const seq = Number(result.seq);
+      if (result.status === 'conflict-won' && (!Number.isFinite(seq) || seq <= 0)) {
+        unacknowledged += 1;
+        continue;
+      }
+      // A quarantined duplicate opening (local-only tombstone, same rev as
+      // the body just accepted on retry) comes back to life with the exact
+      // accepted body. A newer local delete/edit has a higher rev and is
+      // never undone here; it stays queued for its own verdict.
+      if (result.store === 'openingBalances' && row.body && !row.body.deletedAt) {
+        const local = await db.get('openingBalances', result.id);
+        if (local && local.deletedAt && Number(local.rev || 0) === Number(row.rev || 0)
+          && local.partyId === row.body.partyId && local.role === row.body.role) {
+          await db.put('openingBalances', cleanBody('openingBalances', row.body));
+        }
       }
       await setBaseSeq(result.store, result.id, result.seq);
       sent.push(row);
@@ -250,7 +924,7 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
     if (typeof window !== 'undefined' && window.dispatchEvent) {
       window.dispatchEvent(new CustomEvent('pt:sync-applied'));
     }
-    return { acknowledged: sent.length, rejected: results.filter((row) => row.status === 'rejected').length };
+    return { acknowledged: sent.length, rejected, unacknowledged };
   }
 
   async function checkEmptyGuard() {
@@ -263,34 +937,110 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
    * A logo stored by an older build can exceed the server's text ceiling and
    * would fail the very first settings push with a raw invalid-field error.
    * Re-encode it in place first; the shrunken settings row is what gets pushed.
+   *
+   * Shrinking is async (image decode + canvas) and a sync is running: a
+   * newer logo can land meanwhile — pulled from another device or saved in
+   * another tab. The save therefore carries the logo it shrank as its base
+   * (baseValues, the same per-field base the settings cards use): if the
+   * logo changed underneath, the store refuses inside its transaction
+   * instead of stomping the newer logo with a shrink of the old one, and
+   * this loop re-reads — a newer fitting logo is left alone, a newer
+   * oversized one is shrunk in its turn. A disjoint settings edit during
+   * the shrink (business name, phone) is not in the base and never causes
+   * a false refusal. Bounded: a logo that keeps changing under us blocks
+   * visibly as logo-too-large rather than spinning.
    */
   async function ensureLogoFitsSync() {
-    const row = await db.get('settings', 'public');
-    const logo = row && row.logoDataUrl;
-    if (!logo || logoFitsSync(logo)) return;
-    let shrunk;
-    try {
-      shrunk = await shrinkLogoDataUrl(logo);
-    } catch {
-      const error = new Error('logo-too-large');
-      error.code = 'logo-too-large';
-      throw error;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const row = await db.get('settings', 'public');
+      const logo = row && row.logoDataUrl;
+      if (!logo || logoFitsSync(logo)) return;
+      let shrunk;
+      try {
+        shrunk = await shrinkLogoDataUrl(logo);
+      } catch {
+        const error = new Error('logo-too-large');
+        error.code = 'logo-too-large';
+        throw error;
+      }
+      if (!shrunk || shrunk === logo) return;
+      try {
+        await store.saveSettings('public', { logoDataUrl: shrunk }, {
+          baseValues: { logoDataUrl: logo },
+          // The shrink is of THIS logo only. Its fingerprint rides the
+          // queued change so the server can refuse the shrink — visibly,
+          // as a conflict — if a newer logo already landed there from
+          // another device: push runs before pull, and the shrink save
+          // stamps «now», so timestamp conflict alone stomped the newer
+          // server logo with a shrink of the old one.
+          logoShrinkOf: contentFingerprint(logo),
+        });
+        return;
+      } catch (error) {
+        if (!error || error.code !== 'validation.recordChangedElsewhere') throw error;
+        // The logo moved while shrinking: judge the current one afresh.
+      }
     }
-    if (shrunk && shrunk !== logo) await store.saveSettings('public', { logoDataUrl: shrunk });
+    const current = await db.get('settings', 'public');
+    if (!current || !current.logoDataUrl || logoFitsSync(current.logoDataUrl)) return;
+    const error = new Error('logo-too-large');
+    error.code = 'logo-too-large';
+    throw error;
   }
 
-  async function pushAll(session, options = {}) {
-    await ensureLogoFitsSync();
+  async function pushAllLocked(session, options = {}) {
+    // Settings are the owner's to write, 'public' included: a member device
+    // reads them but never pushes them. The Worker refuses them too; here
+    // they are not even offered, and the queued row is flagged rejected
+    // (visible, reason owner-only) instead of silently dropped, so the next
+    // pull can put the server's settings back over the local edit.
+    const nonOwner = Boolean(session && session.role && session.role !== 'owner');
+    if (!nonOwner) {
+      // A queued settings edit on EITHER row (explicit logo/clearing,
+      // disjoint field, carried row) may predate a winner already on
+      // the server that this device has not pulled: pushing first
+      // would judge the whole pre-winner body by timestamp and revert
+      // winner fields. Pull first so the winner lands and exactly the
+      // fields touched after it are rebased over it; then shrink/push
+      // the rebased row.
+      const queuedSettingsRows = await Promise.all([
+        db.get('outbox', 'settings\u0000public'),
+        db.get('outbox', 'settings\u0000private'),
+      ]);
+      if (queuedSettingsRows.some((queuedSettings) => queuedSettings && !queuedSettings.rejected
+        && (queuedSettings.settingsFieldAt
+          || (Array.isArray(queuedSettings.logoCarriedFields) && queuedSettings.logoCarriedFields.length)))) {
+        await pullAllLocked(session, {});
+      }
+      await ensureLogoFitsSync();
+    }
+    if (nonOwner) {
+      const queuedSettings = (await listPending(db))
+        .filter((row) => row.store === 'settings' && !isDefaultRecord(row.body));
+      // The rejected local edit must not stay on screen: the cursor is
+      // already past the server's settings row, so only a reset pull puts
+      // the owner's settings back over it. The flag is persisted first.
+      if (queuedSettings.length) {
+        await markSettingsRepullNeeded(queuedSettings.map((row) => row.recordId));
+      }
+      for (const row of queuedSettings) await markRejected(db, row, 'owner-only');
+    }
     const guard = await checkEmptyGuard();
     if (!guard.safe) {
       // Never push the absence of data: re-pull everything instead, silently.
-      const pulled = await pullAll(session, { reset: true });
+      const pulled = await pullAllLocked(session, { reset: true });
       return { repulled: true, sent: 0, pulled };
     }
     let sent = 0;
     const total = (await listPending(db)).filter((row) => !isDefaultRecord(row.body)).length;
     if (options.onProgress) options.onProgress({ phase: 'push', sent: 0, total });
-    for (let round = 0; round < SYNC_TIMINGS.maxPushRounds; round += 1) {
+    // Every round below either acknowledges/rejects at least one row or
+    // stops, so the round budget can scale with the queue: a batch halved
+    // by repeated 413s down to one record per request still drains in THIS
+    // sync instead of leaving the tail for a later one. The fixed cap only
+    // bounds edits that keep arriving while the push runs.
+    const maxRounds = SYNC_TIMINGS.maxPushRounds + total;
+    for (let round = 0; round < maxRounds; round += 1) {
       const rows = (await listPending(db)).filter((row) => !isDefaultRecord(row.body));
       if (!rows.length) break;
       const batch = takeBatch(rows, SYNC_TIMINGS.pushBatchLimit, SYNC_TIMINGS.pushMaxBytes);
@@ -315,6 +1065,10 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
             attempt = attempt.slice(0, Math.ceil(attempt.length / 2));
             continue;
           }
+          // A settings record refused for size needs the same repair repull
+          // as any other settings rejection, or the refused local settings
+          // stay on screen past the cursor. Flag first, then the row.
+          if (batch[0].store === 'settings') await markSettingsRepullNeeded(batch[0].recordId);
           await markRejected(db, batch[0], 'payload-too-large');
           attempt = null;
           break;
@@ -324,16 +1078,32 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
       checkProtocol(response);
       checkWorkspace(response, session);
       setServerTime(response.serverTime);
-      await applyPushResults(response.results || [], batch.slice(0, attempt.length), session);
+      const applied = await applyPushResults(response.results || [], batch.slice(0, attempt.length), session);
       sent += attempt.length;
       if (options.onProgress) options.onProgress({ phase: 'push', sent, total });
-      if (batch.length >= rows.length) break;
+      // A halved attempt only sent a PREFIX of the queue: the remainder is
+      // still pending and must go in this same sync, so only an attempt
+      // that covered every queued row ends the loop. A response that
+      // acknowledged and rejected nothing made no progress — stop instead
+      // of re-halving the same rows until the round budget runs out.
+      if (attempt.length >= rows.length) break;
+      if (!applied.acknowledged && !applied.rejected) break;
     }
     return { sent, repulled: false };
   }
 
-  /** One pull page: records and cursor in the same transaction, always. */
-  async function applyPage(changes, nextSeq) {
+  /**
+   * One pull page: records and cursor in the same transaction, always.
+   *
+   * `options.blockedBefore` carries conversion-locked changes blocked on
+   * earlier pages of the same pull ([{ store, id, seq }]): paging continues
+   * past them so records after the first page never starve, but the
+   * persisted cursor stays before the earliest still-blocked change. A
+   * later change for the same record that lands (or that a pending local
+   * edit legitimately keeps local without a conversion rewrite) resolves
+   * its block and lets the cursor pass.
+   */
+  async function applyPageLocked(changes, nextSeq, options = {}) {
     const stores = Array.from(new Set([...SYNCED_STORES, 'recordSync', 'meta', 'outbox']));
     return db.tx(stores, 'readwrite', async (tx) => {
       const outbox = await tx.getAll('outbox');
@@ -341,15 +1111,159 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
       let applied = 0;
       let keptLocal = 0;
       let settingsChanged = false;
-      for (const change of changes) {
+      // Which records actually landed vs were kept local in this page. The
+      // settings-repair flag and the discard verification both decide from
+      // these, never from "some settings row changed" alone.
+      const landedKeys = new Set();
+      const keptKeys = new Set();
+      const settingsLandedIds = new Set();
+      const settingsKeptIds = new Set();
+      // A conversion-locked pull change is a REJECTED row, never a silent
+      // skip: the cursor must not advance over it, the status pill counts it,
+      // and retrying re-pulls it. Later changes still apply (they replay
+      // idempotently next pull); a later change for the same record
+      // supersedes the blocked one and clears its row.
+      const blocked = new Map();
+      for (const row of options.blockedBefore || []) {
+        if (!row || !row.store || !row.id) continue;
+        const seq = Number(row.seq) || 0;
+        if (seq > 0) {
+          blocked.set(recordKey(row.store, row.id), {
+            store: row.store, id: row.id, seq, reason: row.reason || 'conversion-locked-pull',
+          });
+        }
+      }
+      // A corrupt change is blocked exactly like a conversion-locked one.
+      // Only a later change that can itself land supersedes an earlier one:
+      // a valid change followed by a corrupt one lands, then the corrupt one
+      // blocks; a corrupt change followed by a valid fix is superseded by it.
+      const problems = changes.map((change) => serverChangeProblem(change));
+      const superseded = new Set();
+      const earliestSupersededSeq = new Map();
+      for (let index = 0; index < changes.length; index += 1) {
+        for (let later = index + 1; later < changes.length; later += 1) {
+          const laterChange = changes[later];
+          if (laterChange.store === changes[index].store && laterChange.id === changes[index].id
+            && problems[later] === null) {
+            superseded.add(index);
+            const key = recordKey(changes[index].store, changes[index].id);
+            const seq = Number(changes[index].seq) || 0;
+            if (seq > 0 && (!earliestSupersededSeq.has(key) || seq < earliestSupersededSeq.get(key))) {
+              earliestSupersededSeq.set(key, seq);
+            }
+            break;
+          }
+        }
+      }
+      let localDocs = null;
+      for (let changeIndex = 0; changeIndex < changes.length; changeIndex += 1) {
+        const change = changes[changeIndex];
         const rule = storeRule(change.store);
-        if (!rule || !change.body || change.body.id !== change.id) continue;
-        if (pendingKeys.has(recordKey(change.store, change.id))) {
-          // Keep the local edit and its old base seq; the server decides on push.
+        const recordId = typeof change.id === 'string' && change.id ? change.id : 'unknown';
+        const key = recordKey(change.store, recordId);
+        const seq = Number(change.seq) || 0;
+        if (problems[changeIndex]) {
+          if (superseded.has(changeIndex)) continue;
+          // Never a silent skip: visible pull-rejected row, cursor held
+          // before this seq, status/toast warn. A settings change that
+          // cannot land is unrepaired, not absent.
           keptLocal += 1;
+          keptKeys.add(key);
+          if (change.store === 'settings' && change.id) settingsKeptIds.add(change.id);
+          const holdSeq = Math.min(
+            seq > 0 ? seq : (Number(nextSeq) || Infinity),
+            earliestSupersededSeq.get(key) || Infinity,
+          );
+          const prior = blocked.get(key);
+          if (Number.isFinite(holdSeq) && (!prior || holdSeq <= prior.seq)) {
+            blocked.set(key, {
+              store: change.store, id: recordId, seq: holdSeq, reason: 'invalid-server-change',
+            });
+          }
+          const safeBody = change.body && typeof change.body === 'object' && !Array.isArray(change.body)
+            ? change.body : { id: recordId };
+          await tx.put('outbox', pullRejectedRow(change.store, safeBody, seq, 'invalid-server-change'));
           continue;
         }
-        let body = change.body;
+        let body = healedServerBody(change);
+        // Conversion lock on pull too: an older/other device must not rewrite
+        // how existing movements convert by syncing a changed factor over
+        // them. This check runs BEFORE the pending-local-edit keep: a local
+        // edit waiting to push must not let the cursor advance over a
+        // blocked server change for the same item (the push would then
+        // decide against a winner this device never visibly refused).
+        if (change.store === 'items' && !body.deletedAt && !superseded.has(changeIndex)) {
+          const localItem = await tx.get('items', change.id);
+          if (localItem && !localItem.deletedAt && conversionChangeLocked(localItem, body)) {
+            if (localDocs === null) localDocs = await tx.getAll('documents');
+            if (conversionLockedOver(localItem, body, localDocs)) {
+              keptLocal += 1;
+              keptKeys.add(key);
+              // Hold the cursor before the earliest unapplied change for
+              // this record, including one this blocked change superseded
+              // in the same page: never advance over any of them.
+              const holdSeq = Math.min(seq || Infinity, earliestSupersededSeq.get(key) || Infinity);
+              const prior = blocked.get(key);
+              if (Number.isFinite(holdSeq) && (!prior || holdSeq < prior.seq)) {
+                blocked.set(key, {
+                  store: change.store, id: change.id, seq: holdSeq, reason: 'conversion-locked-pull',
+                });
+              }
+              await tx.put('outbox', pullRejectedRow(change.store, body, seq));
+              continue;
+            }
+          }
+        }
+        if (superseded.has(changeIndex)) {
+          // A later change for this record in the page decides the final
+          // state; this one never applies and never blocks on its own.
+          // But a pending settings row touched after THIS winner and
+          // before the next one (explicit logo, disjoint field) must be
+          // rebased onto this winner first, marking those fields carried,
+          // or the next winner's landing judges them by their old touch
+          // time and drops them silently.
+          if (change.store === 'settings' && ['public', 'private'].includes(change.id) && pendingKeys.has(key)) {
+            await rebaseSettingsRowInTx(tx, body, { applyLocal: true });
+          }
+          if (pendingKeys.has(key)) keptLocal += 1;
+          continue;
+        }
+        if (pendingKeys.has(key)) {
+          // A pending settings row (either row) whose fields were touched after
+          // this winner was saved (explicit logo/clearing or a disjoint
+          // edit queued before the pull, an edit over a carried row
+          // before a newer winner) must NOT keep the whole pre-winner
+          // body local: the winner lands and exactly those fields are
+          // rebased over it below, or the next push reverts winner
+          // fields — or a stale shrink loses the disjoint edit silently.
+          const pendingRow = change.store === 'settings' && ['public', 'private'].includes(change.id)
+            ? await tx.get('outbox', `settings\u0000${change.id}`)
+            : null;
+          const fieldAt = pendingRow && pendingRow.settingsFieldAt
+            && typeof pendingRow.settingsFieldAt === 'object' ? pendingRow.settingsFieldAt : {};
+          const rebaseEligible = Boolean(pendingRow) && (
+            (Array.isArray(pendingRow.logoCarriedFields) && pendingRow.logoCarriedFields.length > 0)
+            || touchedAfterWinnerFields(fieldAt, body).length > 0
+            || compositeMergeFields(pendingRow, body).length > 0);
+          if (!rebaseEligible) {
+          // Keep the local edit and its old base seq; the server decides on
+          // push. The newest server state is not conversion-locked (checked
+          // above), so it supersedes any earlier blocked change for this
+          // record: clear that block instead of holding the cursor forever.
+          keptLocal += 1;
+          keptKeys.add(key);
+          if (change.store === 'settings') settingsKeptIds.add(change.id);
+          const prior = blocked.get(key);
+          if (prior && seq >= prior.seq) {
+            blocked.delete(key);
+            const pullRow = await tx.get('outbox', `pull\u0000${change.store}\u0000${change.id}`);
+            if (pullRow && pullRow.direction === 'pull') await tx.remove('outbox', pullRow.id);
+          }
+          continue;
+          }
+          // Eligible: fall through — the winner lands and the rebase
+          // below rides the touched-after-winner fields over it.
+        }
         // A field marked neverSync lives on this device only, so the server's copy of the row
         // never carries it. Replacing the row wholesale would delete the quick-unlock secret
         // and the id->name map on every pull; carry the local values over instead.
@@ -357,25 +1271,106 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
           const local = await tx.get(change.store, change.id);
           if (local) {
             const keep = {};
-            for (const key of rule.neverSync) {
-              if (local[key] !== undefined) keep[key] = local[key];
+            for (const key2 of rule.neverSync) {
+              if (local[key2] !== undefined) keep[key2] = local[key2];
             }
             if (Object.keys(keep).length) body = { ...body, ...keep };
           }
         }
         await tx.put(change.store, body);
-        await tx.put('recordSync', { id: `${change.store}:${change.id}`, store: change.store, recordId: change.id, seq: Number(change.seq) || 0 });
+        await tx.put('recordSync', { id: `${change.store}:${change.id}`, store: change.store, recordId: change.id, seq });
+        // A rejected settings row survives the repull that lands the
+        // winner; rebased onto it here, retrying it later pushes only
+        // its disjoint fields, never the stale body over the winner.
+        if (change.store === 'settings' && ['public', 'private'].includes(change.id)) {
+          await rebaseSettingsRowInTx(tx, body, { applyLocal: true });
+        }
+        // This record landed: any pull-rejected row / block for it is resolved.
+        const prior = blocked.get(key);
+        if (prior && seq >= prior.seq) blocked.delete(key);
+        const pullRow = await tx.get('outbox', `pull\u0000${change.store}\u0000${change.id}`);
+        if (pullRow && pullRow.direction === 'pull'
+          && seq >= (Number(pullRow.pullSeq) || 0)) {
+          await tx.remove('outbox', pullRow.id);
+        }
         // The two settings rows decide what the open screen looks like, so the caller is told
         // a pull carried one: a device that is already running must repaint, not wait for a reload.
-        if (change.store === 'settings') settingsChanged = true;
+        if (change.store === 'settings') {
+          settingsChanged = true;
+          settingsLandedIds.add(change.id);
+        }
+        landedKeys.add(key);
         applied += 1;
       }
-      await tx.put('meta', { key: 'syncCursor', value: Number(nextSeq) || 0 });
-      return { applied, keptLocal, settingsChanged };
+      const blockedRows = [...blocked.values()].sort((a, b) => a.seq - b.seq);
+      const blockedSeq = blockedRows.length ? blockedRows[0].seq : null;
+      const cursor = blockedSeq === null
+        ? (Number(nextSeq) || 0)
+        : Math.min(Number(nextSeq) || 0, Math.max(0, blockedSeq - 1));
+      await tx.put('meta', { key: 'syncCursor', value: cursor });
+      return {
+        applied, keptLocal, settingsChanged, blockedSeq, blocked: blockedRows, cursor,
+        landedKeys: [...landedKeys], keptKeys: [...keptKeys],
+        settingsLandedIds: [...settingsLandedIds], settingsKeptIds: [...settingsKeptIds],
+      };
     });
   }
 
-  async function pullAll(session, options = {}) {
+  /**
+   * Settles discard-verification markers after a COMPLETE reset scan, the
+   * only scan that can prove a record's absence from the server. A marker
+   * clears when the server copy landed in this scan, when a pending or
+   * rejected row already makes the record's state visible, or when the
+   * local record is gone/deleted/default. Otherwise the discarded record
+   * exists only on this device: it is re-flagged rejected
+   * (`not-on-server`) instead of staying silently diverged, and the caller
+   * reports it as a warning, never a success. The record itself is never
+   * deleted — discarding promised not to delete any record.
+   */
+  async function verifyDiscardMarkers(landedKeys, keptKeys) {
+    const markers = await listDiscardVerify(db);
+    if (!markers.length) return { diverged: [], unverified: 0 };
+    const landed = new Set(landedKeys || []);
+    const kept = new Set(keptKeys || []);
+    const diverged = [];
+    const stores = Array.from(new Set([...SYNCED_STORES, 'meta', 'outbox']));
+    await db.tx(stores, 'readwrite', async (tx) => {
+      const outbox = await tx.getAll('outbox');
+      const queuedKeys = new Set(outbox.map((row) => recordKey(row.store, row.recordId)));
+      for (const marker of markers) {
+        const key = recordKey(marker.store, marker.id);
+        if (!SYNCED_STORES.includes(marker.store)) continue;
+        if (landed.has(key) || kept.has(key) || queuedKeys.has(key)) continue;
+        const local = await tx.get(marker.store, marker.id);
+        if (!local || local.deletedAt || isDefaultRecord(local)) continue;
+        await tx.put('outbox', {
+          id: key,
+          store: marker.store,
+          recordId: marker.id,
+          rev: Number(local.rev) || 0,
+          op: 'put',
+          at: local.updatedAt || new Date().toISOString(),
+          body: local,
+          rejected: true,
+          reason: 'not-on-server',
+          rejectedAt: new Date().toISOString(),
+        });
+        diverged.push({ store: marker.store, id: marker.id });
+      }
+      // Only the markers this scan settled are cleared: a discard that
+      // happened while the pull was running left a newer marker behind,
+      // and wiping it would re-open the silent-divergence hole.
+      const settled = new Set(markers.map((marker) => recordKey(marker.store, marker.id)));
+      const currentRow = await tx.get('meta', DISCARD_VERIFY_META_KEY);
+      const current = currentRow && Array.isArray(currentRow.value) ? currentRow.value : [];
+      const remaining = current.filter((entry) => entry && entry.store && entry.id
+        && !settled.has(recordKey(entry.store, entry.id)));
+      await tx.put('meta', { key: DISCARD_VERIFY_META_KEY, value: remaining });
+    });
+    return { diverged, unverified: 0 };
+  }
+
+  async function pullAllLocked(session, options = {}) {
     const reset = Boolean(options.reset);
     let since = reset ? 0 : Number(await store.getMeta('syncCursor', 0)) || 0;
     if (reset) await store.setMeta('syncCursor', 0);
@@ -383,6 +1378,13 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
     let keptLocal = 0;
     let pages = 0;
     let settingsChanged = false;
+    const landedKeys = new Set();
+    const keptKeys = new Set();
+    const settingsLandedIds = new Set();
+    const settingsKeptIds = new Set();
+    let blocked = [];
+    let cursor = since;
+    let complete = false;
     for (let guard = 0; guard < SYNC_TIMINGS.maxPullPages; guard += 1) {
       const response = await api.pull({ workspaceId: session.workspaceId, since, limit: SYNC_TIMINGS.pullLimit }, session.token);
       checkProtocol(response);
@@ -393,24 +1395,69 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
       setServerTime(response.serverTime);
       const changes = Array.isArray(response.changes) ? response.changes : [];
       const nextSeq = Number.isFinite(response.nextSeq) ? Number(response.nextSeq) : since;
-      const page = await applyPage(changes, nextSeq);
+      const page = await applyPageLocked(changes, nextSeq, { blockedBefore: blocked });
       applied += page.applied;
       keptLocal += page.keptLocal;
       settingsChanged = settingsChanged || page.settingsChanged;
-      since = nextSeq;
+      for (const key of page.landedKeys || []) landedKeys.add(key);
+      for (const key of page.keptKeys || []) keptKeys.add(key);
+      for (const id of page.settingsLandedIds || []) settingsLandedIds.add(id);
+      for (const id of page.settingsKeptIds || []) settingsKeptIds.add(id);
+      blocked = page.blocked || [];
+      cursor = page.cursor;
       pages += 1;
       state.applied = applied;
-      if (options.onProgress) options.onProgress({ applied, keptLocal, since, pages, hasMore: Boolean(response.hasMore) });
-      if (onProgress) onProgress({ applied, keptLocal, since, pages, hasMore: Boolean(response.hasMore) });
-      if (!response.hasMore) break;
+      state.pullBlocked = blocked;
+      const hasMore = Boolean(response.hasMore);
+      if (options.onProgress) options.onProgress({ applied, keptLocal, since: nextSeq, cursor, pages, hasMore, blockedSeq: page.blockedSeq });
+      if (onProgress) onProgress({ applied, keptLocal, since: nextSeq, cursor, pages, hasMore, blockedSeq: page.blockedSeq });
+      if (!hasMore) {
+        complete = true;
+        break;
+      }
+      // A blocked change holds the PERSISTED cursor before it, but fetching
+      // continues from nextSeq: records after the first page (the client's
+      // book is ~720 records against a 500 page) must never starve behind
+      // one locked item. They replay idempotently on the next pull, which
+      // starts again from the held cursor.
+      if (nextSeq <= since) break; // server not advancing: stop, incomplete
+      since = nextSeq;
+    }
+    // Discard verification needs a complete reset scan: an incremental or
+    // partial pull cannot prove a discarded record is absent from the
+    // server, so its marker survives (and keeps the status rejected) until
+    // a scan that can prove it. A conversion-blocked but complete scan did
+    // fetch every page, so absence is proven even while the cursor is held.
+    let diverged = [];
+    let unverifiedDiscardCount = 0;
+    if (reset && complete) {
+      const verified = await verifyDiscardMarkers(landedKeys, keptKeys);
+      diverged = verified.diverged;
+    } else {
+      unverifiedDiscardCount = (await listDiscardVerify(db)).length;
     }
     // The store's cached dataset was built before these records arrived, and the derived
     // stores are rebuilt once for the whole pull, never per record.
     store.invalidate();
     await store.refreshDerivedStores();
-    await store.setMeta('hasSyncedBefore', true);
+    // Only a complete, unblocked scan earns «has synced»: an incomplete or
+    // blocked first pull must keep pull-before-first-push (and the settings
+    // quarantine) armed for the next attempt instead of letting this device
+    // push over a book it never fully received.
+    state.pullIncomplete = !complete || blocked.length > 0;
+    if (complete && !blocked.length) await store.setMeta('hasSyncedBefore', true);
     state.initialDone = true;
-    return { applied, keptLocal, pages, settingsChanged };
+    state.pullBlocked = blocked;
+    const blockedSeq = blocked.length ? Math.min(...blocked.map((row) => row.seq)) : null;
+    return {
+      applied, keptLocal, pages, settingsChanged,
+      settingsLandedIds: [...settingsLandedIds],
+      settingsKeptIds: [...settingsKeptIds],
+      blocked, blockedSeq, blockedCount: blocked.length,
+      blockedReason: blocked.length ? (blocked[0].reason || 'conversion-locked-pull') : null,
+      diverged, divergedCount: diverged.length, unverifiedDiscardCount,
+      cursor, complete,
+    };
   }
 
   async function handleError(error) {
@@ -469,10 +1516,25 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
 
   async function syncNow(options = {}) {
     if (mode === 'demo') return { skipped: 'demo' };
-    let session = getSession ? getSession() : null;
-    if (!session || !session.workspaceId) return { skipped: 'not-linked' };
+    const session0 = getSession ? getSession() : null;
+    if (!session0 || !session0.workspaceId) return { skipped: 'not-linked' };
+    // Logo and revoked blocks are the ones an explicit resync can clear:
+    // the logo by fixing it in settings, revoked by the owner un-revoking
+    // the device — after which «زامن الآن» (manual) or signing in (login)
+    // must actually retry instead of staying blocked forever. If either
+    // still holds, the attempt re-blocks visibly. Protocol/mismatch stay
+    // blocked. Automatic reasons never release either block, and offline
+    // manual does not clear-then-reblock over the work.
+    if (state.blocked && ['logo', 'revoked'].includes(state.blocked.kind)
+      && ['manual', 'login'].includes(options.reason)
+      && isOnline()) {
+      state.blocked = null;
+      state.lastError = null;
+    }
     if (state.blocked) return { skipped: 'blocked' };
-    if (state.running) {
+    // The one lock is held (or queued for): syncNow never queues behind an
+    // explicit pull/discard — it asks for a rerun once the lock goes idle.
+    if (lockBusy > 0) {
       state.rerun = true;
       return { skipped: 'busy' };
     }
@@ -480,7 +1542,10 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
       await publish();
       return { skipped: 'offline' };
     }
-    state.running = true;
+    return withSyncLock(() => syncNowLocked(session0));
+  }
+
+  async function syncNowLocked(session) {
     state.lastError = null;
     let result = {};
     try {
@@ -492,30 +1557,47 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
         return { skipped: 'login' };
       }
       const first = pullBeforeFirstPush && !(await store.getMeta('hasSyncedBefore', false));
+      if (first) await quarantineSettingsBeforeFirstPull();
       // A locked licence stops writes at the door: nothing is even offered to the server.
       const locked = typeof store.licenseLocked === 'function' ? await store.licenseLocked() : false;
       const pushed = locked
         ? { sent: 0, skipped: 'license-locked' }
-        : (first ? { sent: 0, skipped: 'first-pull' } : await pushAll(session));
-      const pulled = await pullAll(session, { reset: first });
+        : (first ? { sent: 0, skipped: 'first-pull' } : await pushAllLocked(session));
+      const repullSettings = await settingsRepullNeeded();
+      // A discarded rejected row whose verification re-pull failed (or never
+      // ran) forces a reset scan here: an incremental pull past the cursor
+      // cannot prove the server copy landed and must not call the record
+      // synced while it may exist only on this device.
+      const verifyDiscards = (await listDiscardVerify(db)).length > 0;
+      const repullOpening = await openingRepullNeeded();
+      const pulled = await pullAllLocked(session, { reset: first || repullSettings || verifyDiscards || repullOpening });
+      // Only once the owner's settings actually landed (or a complete
+      // unblocked scan proved none exist): a conversion lock before the
+      // settings row must not clear the repair flag early.
+      if (repullSettings || first) await clearSettingsRepullIfRepaired(pulled);
+      if (repullOpening) await clearOpeningRepullIfRepaired(pulled);
       if (first && onFirstPull) await onFirstPull();
       else if (pulled.applied && onRemoteData) onRemoteData(pulled);
-      state.lastSyncAt = syncedNow();
-      await store.setMeta('lastSyncAt', state.lastSyncAt);
-      state.checkedThisRun = true;
+      const pullClean = pulled.complete === true && !(pulled.blockedCount > 0);
+      if (pullClean) {
+        state.lastSyncAt = syncedNow();
+        await store.setMeta('lastSyncAt', state.lastSyncAt);
+      }
+      state.checkedThisRun = pullClean;
       state.backoffMs = 0;
-      result = { pushed, pulled };
+      result = {
+        pushed, pulled,
+        blockedSeq: pulled.blockedSeq, blockedCount: pulled.blockedCount,
+        blockedReason: pulled.blockedReason || null,
+        divergedCount: pulled.divergedCount || 0,
+        complete: pulled.complete,
+      };
     } catch (error) {
       const outcome = await handleError(error);
       if (outcome.retry) scheduleRetry();
       result = { error: state.lastError };
     } finally {
-      state.running = false;
       await publish();
-    }
-    if (state.rerun) {
-      state.rerun = false;
-      noteChange();
     }
     return result;
   }
@@ -531,38 +1613,136 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
     if (state.debounceTimer && typeof state.debounceTimer.unref === 'function') state.debounceTimer.unref();
   }
 
-  async function initialPull(options = {}) {
+  async function initialPullLocked(options = {}) {
     const session = ensureAccess ? await ensureAccess() : (getSession ? getSession() : null);
     if (!session || !session.workspaceId) throw new SyncEngineNotAvailableError('initial pull');
     if (!session.token || (session.expiresAt && Date.parse(session.expiresAt) <= Date.now())) throw new api.SyncHttpError(401, 'login-required');
-    const pulled = await pullAll(session, { ...options, reset: options.reset !== false });
-    state.lastSyncAt = syncedNow();
-    await store.setMeta('lastSyncAt', state.lastSyncAt);
-    state.checkedThisRun = true;
+    await quarantineSettingsBeforeFirstPull();
+    const pulled = await pullAllLocked(session, { ...options, reset: options.reset !== false });
+    if (options.reset !== false) {
+      await clearSettingsRepullIfRepaired(pulled);
+      await clearOpeningRepullIfRepaired(pulled);
+    }
+    const pullClean = pulled.complete === true && !(pulled.blockedCount > 0);
+    if (pullClean) {
+      state.lastSyncAt = syncedNow();
+      await store.setMeta('lastSyncAt', state.lastSyncAt);
+    }
+    state.checkedThisRun = pullClean;
     await publish();
     return pulled;
   }
 
-  async function fullRepull() {
-    state.running = true;
+  async function fullRepullLocked() {
     await publish();
     try {
       const session = ensureAccess ? await ensureAccess() : (getSession ? getSession() : null);
       if (!session || !session.workspaceId) throw new SyncEngineNotAvailableError('full re-pull');
       if (!session.token || (session.expiresAt && Date.parse(session.expiresAt) <= Date.now())) throw new api.SyncHttpError(401, 'login-required');
-      const pulled = await pullAll(session, { reset: true });
-      state.lastSyncAt = syncedNow();
-      await store.setMeta('lastSyncAt', state.lastSyncAt);
-      state.checkedThisRun = true;
-      state.lastError = null;
+      const pulled = await pullAllLocked(session, { reset: true });
+      await clearSettingsRepullIfRepaired(pulled);
+      await clearOpeningRepullIfRepaired(pulled);
+      const pullClean = pulled.complete === true && !(pulled.blockedCount > 0);
+      if (pullClean) {
+        state.lastSyncAt = syncedNow();
+        await store.setMeta('lastSyncAt', state.lastSyncAt);
+      }
+      state.checkedThisRun = pullClean;
+      state.lastError = pullClean ? null : 'pull-incomplete';
       return pulled;
     } catch (error) {
       await handleError(error);
       throw error;
     } finally {
-      state.running = false;
       await publish();
     }
+  }
+
+  // Public entry points: every one of them takes the SAME lock. Explicit
+  // operations queue in arrival order; none can interleave with another.
+  function initialPull(options = {}) {
+    return withSyncLock(() => initialPullLocked(options));
+  }
+  function fullRepull() {
+    return withSyncLock(() => fullRepullLocked());
+  }
+  function pushAll(session, options = {}) {
+    return withSyncLock(() => pushAllLocked(session, options));
+  }
+  function pullAll(session, options = {}) {
+    return withSyncLock(() => pullAllLocked(session, options));
+  }
+  function applyPage(changes, nextSeq, options = {}) {
+    return withSyncLock(() => applyPageLocked(changes, nextSeq, options));
+  }
+  function applyServerRecord(storeName, body, seq) {
+    return withSyncLock(() => applyServerRecordLocked(storeName, body, seq));
+  }
+
+  /**
+   * Discard + verification re-pull as ONE locked operation: the discard can
+   * never race a push deciding the same row, and no sync can slip between
+   * the discard and the scan that proves the server copy landed. Returns
+   * { discarded, outcome }; discarded:false (a newer pending edit already
+   * replaced the row, or it is gone) runs NO pull and claims no success.
+   * A failed re-pull is an incomplete outcome, never a success — the
+   * verification marker keeps the status rejected until a scan proves it.
+   */
+  async function repullOutcomeLocked() {
+    try {
+      return await fullRepullLocked();
+    } catch {
+      return { complete: false, blockedSeq: null };
+    }
+  }
+  function discardRejectedAndRepull(rowId) {
+    return withSyncLock(async () => {
+      const discarded = await discardRejected(db, rowId);
+      if (!discarded) return { discarded: false, outcome: null };
+      return { discarded: true, outcome: await repullOutcomeLocked() };
+    });
+  }
+  function discardAllRejectedAndRepull() {
+    return withSyncLock(async () => {
+      const discarded = await discardAllRejected(db);
+      if (!discarded) return { discarded: 0, outcome: null };
+      return { discarded, outcome: await repullOutcomeLocked() };
+    });
+  }
+  /**
+   * Retry under the same lock. A pull-side row retries by re-pulling; a
+   * push-side row is un-flagged and queued. { retried:false } when the row
+   * is no longer rejected — the caller must not announce a retry that
+   * never happened.
+   */
+  function retryRejectedAndRepull(rowId) {
+    return withSyncLock(async () => {
+      const row = await db.get('outbox', rowId);
+      if (!row || !row.rejected) return { retried: false, outcome: null };
+      if (row.direction === 'pull') {
+        return { retried: true, outcome: await repullOutcomeLocked() };
+      }
+      if (row.store === 'settings' && ['public', 'private'].includes(row.recordId)
+        && (row.logoShrinkOf || row.settingsFieldAt
+          || (Array.isArray(row.logoCarriedFields) && row.logoCarriedFields.length))) {
+        // An explicit retry is the owner's decision to push this edit:
+        // rebase it onto the landed local winner first, so exactly its
+        // disjoint fields push — never the whole pre-winner body over
+        // winner fields, and a quarantined edit rides only now.
+        await db.tx(['settings', 'outbox'], 'readwrite', async (tx) => {
+          const local = await tx.get('settings', row.recordId);
+          if (local) {
+            await rebaseSettingsRowInTx(tx, local, {
+              applyLocal: true, requireLogoMoved: true, allowQuarantinedTouch: true,
+            });
+          }
+        });
+      }
+      const next = await retryRejected(db, rowId);
+      if (!next) return { retried: false, outcome: null };
+      noteChange();
+      return { retried: true, outcome: null };
+    });
   }
 
   function addListener(target, event, handler) {
@@ -616,6 +1796,10 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
     fullRepull,
     pushAll,
     pullAll,
+    discardRejectedAndRepull,
+    discardAllRejectedAndRepull,
+    retryRejectedAndRepull,
+    withSyncLock,
     publish,
     applyPage,
     applyServerRecord,

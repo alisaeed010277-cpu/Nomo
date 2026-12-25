@@ -6,7 +6,7 @@ import { el, card, pageHeader, emptyState, button, inlineError, field, textInput
 import { t } from '../../i18n/ar.js';
 import * as api from '../../sync/api.js';
 import { getSession } from '../../auth/session.js';
-import { openSheet, closeTopSheet, confirmSheet } from '../sheet.js';
+import { openSheet, confirmSheet } from '../sheet.js';
 import { toast } from '../toast.js';
 import { dateTime, digits } from '../format.js';
 
@@ -101,7 +101,9 @@ export async function render(ctx) {
   }
   holder.appendChild(card({
     title: t('users.title'),
-    subtitle: t('users.count', { count: digits(users.length), limit: digits(state.limit) }),
+    // The cap counts ACTIVE users only, so the counter does too: a disabled
+    // user must not make the screen claim the limit is already reached.
+    subtitle: t('users.count', { count: digits(users.filter((user) => user.active).length), limit: digits(state.limit) }),
     children: rows,
   }));
   holder.appendChild(el('p', { class: 'muted' }, t('users.hint')));
@@ -152,7 +154,7 @@ function openAddUser({ ctx, limit }) {
       hint: t('users.usernameHint'),
     }),
     pin.body);
-  openSheet({
+  const sheet = openSheet({
     title: t('users.add'),
     content: body,
     actions: [
@@ -163,10 +165,10 @@ function openAddUser({ ctx, limit }) {
         closeOnClick: false,
         onClick: async () => {
           if (!display.name.trim() || !display.username.trim()) {
-            pin.errorNode.replaceChildren(inlineError(t('users.nameRequired')));
+            sheet.showError(t('users.nameRequired'));
             return;
           }
-          if (!validatePin(pin)) return;
+          if (!validatePin(pin)) { sheet.showError(pin.errorNode.textContent); return; }
           try {
             const session = getSession();
             await api.createUser({
@@ -175,10 +177,10 @@ function openAddUser({ ctx, limit }) {
               pin: pin.values.pin,
             }, session.token);
             toast(t('users.created'), { tone: 'success' });
-            closeTopSheet();
+            sheet.close();
             ctx.rerender();
           } catch (error) {
-            pin.errorNode.replaceChildren(inlineError(userErrorText(error, limit)));
+            sheet.showError(userErrorText(error, limit));
           }
         },
       },
@@ -188,7 +190,7 @@ function openAddUser({ ctx, limit }) {
 
 function openResetPin({ ctx, user, token }) {
   const pin = pinFields();
-  openSheet({
+  const sheet = openSheet({
     title: t('users.resetPin'),
     content: el('div', { class: 'stack' },
       el('p', { class: 'muted' }, t('users.resetPinHint', { name: user.displayName })),
@@ -200,14 +202,14 @@ function openResetPin({ ctx, user, token }) {
         primary: true,
         closeOnClick: false,
         onClick: async () => {
-          if (!validatePin(pin)) return;
+          if (!validatePin(pin)) { sheet.showError(pin.errorNode.textContent); return; }
           try {
             await api.updateUser(user.id, { pin: pin.values.pin }, token);
             toast(t('users.pinReset'), { tone: 'success' });
-            closeTopSheet();
+            sheet.close();
             ctx.rerender();
           } catch (error) {
-            pin.errorNode.replaceChildren(inlineError(userErrorText(error, state.limit)));
+            sheet.showError(userErrorText(error, state.limit));
           }
         },
       },
@@ -247,7 +249,7 @@ function toggleActive({ ctx, user, token }) {
 
 async function openDevices({ ctx, user, token }) {
   const holder = el('div', { class: 'stack' }, el('p', { class: 'muted' }, t('common.loading')));
-  openSheet({ title: `${t('users.devices')} · ${user.displayName}`, content: holder, size: 'tall' });
+  const sheet = openSheet({ title: `${t('users.devices')} · ${user.displayName}`, content: holder, size: 'tall' });
   try {
     const response = await api.listDevices(token);
     const mine = (response.devices || []).filter((device) => device.userId === user.id || device.user_id === user.id);
@@ -261,9 +263,31 @@ async function openDevices({ ctx, user, token }) {
         subtitle: device.revokedAt
           ? t('sync.devicesRevokedAt', { date: dateTime(device.revokedAt) })
           : t('sync.devicesLastSeen', { date: device.lastSeenAt ? dateTime(device.lastSeenAt) : t('sync.never') }),
-        trailing: device.revokedAt || device.current
-          ? null
-          : button({
+        trailing: device.revokedAt
+          ? button({
+            label: t('sync.devicesUnrevoke'),
+            tone: 'primary',
+            onClick: () => {
+              confirmSheet({
+                title: t('sync.devicesUnrevoke'),
+                message: t('sync.devicesUnrevokeConfirm', { label: device.label }),
+                confirmLabel: t('sync.devicesUnrevoke'),
+                onConfirm: async () => {
+                  try {
+                    await api.unrevokeDevice(device.id, token);
+                    toast(t('sync.devicesUnrevoked'), { tone: 'success' });
+                    sheet.close();
+                    ctx.rerender();
+                  } catch (error) {
+                    toast(t('sync.devicesErrorHint'), { tone: 'error' });
+                  }
+                },
+              });
+            },
+          })
+          : device.current
+            ? null
+            : button({
             label: t('sync.devicesRevoke'),
             tone: 'danger',
             onClick: () => {
@@ -276,7 +300,7 @@ async function openDevices({ ctx, user, token }) {
                   try {
                     await api.revokeDevice(device.id, token);
                     toast(t('sync.devicesRevoked'), { tone: 'success' });
-                    closeTopSheet();
+                    sheet.close();
                     ctx.rerender();
                   } catch (error) {
                     toast(t('sync.devicesErrorHint'), { tone: 'error' });

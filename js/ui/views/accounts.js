@@ -8,9 +8,9 @@ import { t } from '../../i18n/ar.js';
 import { money, date as fmtDate, today } from '../format.js';
 import {
   el, frag, clear, pageHeader, card, button, field, textInput, numberInput,
-  searchSelect, emptyState, dataTable, segmented, kpiCard, dateInput, afterSave, chip,
+  searchSelect, emptyState, dataTable, segmented, kpiCard, dateInput, afterSave, consumeNewRoute, chip,
 } from '../components.js';
-import { openSheet, closeTopSheet } from '../sheet.js';
+import { openSheet } from '../sheet.js';
 import { toast } from '../toast.js';
 import { confirmNegativeTreasury } from '../treasury-warning.js';
 
@@ -108,7 +108,7 @@ export async function render(ctx) {
     }));
   }
 
-  if (route.id === 'new') openAccountSheet(ctx);
+  if (route.id === 'new') { consumeNewRoute(ctx); openAccountSheet(ctx); }
 }
 
 function openAccountSheet(ctx) {
@@ -133,7 +133,7 @@ function openAccountSheet(ctx) {
     label: t('accounts.opening'),
     control: numberInput({ value: draft.openingBalance, scale: 2, onChange: (value) => { draft.openingBalance = value || 0; } }),
   }));
-  openSheet({
+  const sheet = openSheet({
     title: t('accounts.new'),
     content: body,
     actions: [
@@ -146,10 +146,10 @@ function openAccountSheet(ctx) {
           try {
             await store.create('accounts', draft);
             toast(t('accounts.created'), { tone: 'success' });
-            afterSave(ctx, 'accounts');
+            afterSave(ctx, 'accounts', sheet);
           } catch (error) {
             const message = error && error.code ? t(error.code) : String(error && error.message ? error.message : error);
-            body.insertBefore(el('p', { class: 'inline-error' }, message), body.firstChild);
+            sheet.showError(message);
           }
         },
       },
@@ -182,7 +182,7 @@ function openTransferSheet(ctx, { accounts }) {
   body.appendChild(field({ label: t('common.date'), control: dateInput({ value: draft.date, onChange: (value) => { draft.date = value || ''; } }) }));
   body.appendChild(field({ label: t('common.notes'), control: textInput({ value: draft.note, onInput: (value) => { draft.note = value; } }) }));
   body.appendChild(el('p', { class: 'muted' }, t('accounts.transferHint')));
-  openSheet({
+  const sheet = openSheet({
     title: t('accounts.transfer'),
     content: body,
     actions: [
@@ -196,11 +196,11 @@ function openTransferSheet(ctx, { accounts }) {
             if (!(await confirmNegativeTreasury(store, [{ accountId: draft.fromAccountId, amount: draft.amount }]))) return;
             await store.create('transfers', draft);
             toast(t('accounts.transferred'), { tone: 'success' });
-            closeTopSheet();
+            sheet.close();
             ctx.rerender();
           } catch (error) {
             const message = error && error.code ? t(error.code) : String(error && error.message ? error.message : error);
-            body.insertBefore(el('p', { class: 'inline-error' }, message), body.firstChild);
+            sheet.showError(message);
           }
         },
       },

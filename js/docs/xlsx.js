@@ -288,7 +288,7 @@ export function statementSheet({ party, movements = [], opening = 0, closing = 0
     rows.push([
       { value: index + 1, type: 'number' },
       { value: excelDate(movement.date), type: 'date' },
-      movement.label || '',
+      (movement.label || '') + (movement.chequeAmount && !movement.debit && !movement.credit ? ` — ${(movement.chequeAmount / 100).toFixed(2)} جنيه (لا يؤثر في الرصيد)` : ''),
       movement.reference || '',
       { value: (movement.debit || 0) / 100, type: 'number' },
       { value: (movement.credit || 0) / 100, type: 'number' },

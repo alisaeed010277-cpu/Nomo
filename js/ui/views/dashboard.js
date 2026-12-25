@@ -4,7 +4,7 @@
 
 import { DIVISION_IDS, DIVISIONS } from '../../config/divisions.js';
 import { computeProfit } from '../../domain/profit.js';
-import { computeOverdueList, computeSupplierDues, computeDocumentTotals } from '../../domain/ledger.js';
+import { computeOverdueList, computeSupplierDues, computePartyBalancesByDivision } from '../../domain/ledger.js';
 import { monthlyNetSales } from '../../domain/reports.js';
 import { expiryReport, costPerBaseUnit } from '../../domain/stock.js';
 import { chequeAlerts } from '../../domain/cheques.js';
@@ -110,12 +110,14 @@ export async function render(ctx) {
       documents: dataset.documents,
       docCosts: derived.stock.docCosts,
       expenses: dataset.expenses,
+      items: dataset.items,
       range,
     });
     const previousProfit = computeProfit({
       documents: dataset.documents,
       docCosts: derived.stock.docCosts,
       expenses: dataset.expenses,
+      items: dataset.items,
       range: previous,
     });
     // Same scope rule as todaySummaryReport: a division card shows its own movements
@@ -146,32 +148,42 @@ export async function render(ctx) {
 function divisionKpis(division, profit, previousProfit, figures, dataset, derived, chequeOptions) {
   const figuresNow = profit.divisions[division];
   const figuresBefore = previousProfit.divisions[division];
+  // Every indicator on a division dashboard reads the DOCUMENT division,
+  // never the party's current one: a legacy moved party's feed invoices
+  // belong to the feed dashboard (and its meds invoices to meds), with
+  // cross-division vouchers/returns already settled against the invoice
+  // they pointed at, exactly as in the aging report. Filtering parties by
+  // party.division hid the feed debt from feed and showed the party's
+  // whole book on the meds dashboard.
   const overdue = computeOverdueList({
-    parties: dataset.parties.filter((party) => party.division === division),
+    parties: dataset.parties,
     documents: dataset.documents,
     payments: dataset.payments,
     openingBalances: dataset.openingBalances,
+          items: dataset.items,
     role: 'customer',
     asOf: today(),
+    division,
   }, chequeOptions || {});
   const dues = computeSupplierDues({
-    parties: dataset.parties.filter((party) => party.division === division),
+    parties: dataset.parties,
     documents: dataset.documents,
     payments: dataset.payments,
     openingBalances: dataset.openingBalances,
+          items: dataset.items,
     asOf: today(),
+    division,
   }, chequeOptions || {});
+  // No role-flag filter: a legacy party whose customer role was removed
+  // under a balance still owes, and the card must show it.
+  const balancesByDivision = computePartyBalancesByDivision(dataset, chequeOptions || {});
   let customerBalance = 0;
-  for (const party of dataset.parties) {
-    if (party.division !== division || !party.isCustomer) continue;
-    const entry = derived.partyBalances.get(party.id);
-    if (entry) customerBalance += Math.max(0, entry.customer);
-  }
   let supplierBalance = 0;
-  for (const party of dataset.parties) {
-    if (party.division !== division || !party.isSupplier) continue;
-    const entry = derived.partyBalances.get(party.id);
-    if (entry) supplierBalance += Math.max(0, entry.supplier);
+  for (const byDivision of balancesByDivision.values()) {
+    const entry = byDivision.get(division);
+    if (!entry) continue;
+    customerBalance += Math.max(0, entry.customer);
+    supplierBalance += Math.max(0, entry.supplier);
   }
   let stockValue = 0;
   if (DIVISIONS[division].features.stockValue) {
@@ -182,7 +194,13 @@ function divisionKpis(division, profit, previousProfit, figures, dataset, derive
     }
   }
   const overdueAmount = overdue.reduce((sum, row) => sum + row.amount, 0);
-  const duesSoon = [...dues.soon, ...dues.overdue].reduce((sum, row) => sum + row.amount, 0);
+  const duesOverdue = dues.overdue.reduce((sum, row) => sum + row.amount, 0);
+  const duesSoon = dues.soon.reduce((sum, row) => sum + row.amount, 0);
+  // Overdue dues are not «due within 7 days»: each part keeps its name.
+  const duesHint = [
+    duesOverdue ? t('dashboard.overduePart', { amount: money(duesOverdue) }) : '',
+    duesSoon ? t('dashboard.dueSoonPart', { amount: money(duesSoon) }) : '',
+  ].filter(Boolean).join(' · ');
   const cards = el('div', { class: 'kpi-grid' },
     kpiCard({
       label: t('dashboard.sales'),
@@ -209,8 +227,8 @@ function divisionKpis(division, profit, previousProfit, figures, dataset, derive
     kpiCard({
       label: t('dashboard.supplierDues'),
       value: money(supplierBalance),
-      hint: duesSoon ? t('dashboard.dueSoonPart', { amount: money(duesSoon) }) : '',
-      tone: duesSoon ? 'warning' : null,
+      hint: duesHint,
+      tone: duesHint ? 'warning' : null,
     }),
     DIVISIONS[division].features.stockValue
       ? kpiCard({ label: t('dashboard.stockValue'), value: money(stockValue) })
@@ -238,6 +256,7 @@ function consolidatedCards(profit, previousProfit, figures, dataset, derived, se
     documents: dataset.documents,
     payments: dataset.payments,
     openingBalances: dataset.openingBalances,
+          items: dataset.items,
     role: 'customer',
     asOf: today(),
   }, { chequeBalanceAt: settings.private.chequeBalanceAt });
@@ -304,21 +323,26 @@ function accountCards(dataset, derived) {
 
 function alertsCard(division, dataset, derived, settings, chequeOptions, asOf) {
   const scope = (row) => division === 'consolidated' || row.division === division;
-  const parties = dataset.parties.filter(scope);
+  // Overdue/dues rows carry their document division (see divisionKpis);
+  // cheques and items below keep their own record division via scope.
   const overdue = computeOverdueList({
-    parties,
+    parties: dataset.parties,
     documents: dataset.documents,
     payments: dataset.payments,
     openingBalances: dataset.openingBalances,
+          items: dataset.items,
     role: 'customer',
     asOf,
+    division,
   }, chequeOptions);
   const dues = computeSupplierDues({
-    parties,
+    parties: dataset.parties,
     documents: dataset.documents,
     payments: dataset.payments,
     openingBalances: dataset.openingBalances,
+          items: dataset.items,
     asOf,
+    division,
   }, chequeOptions);
   const cheques = chequeAlerts(dataset.payments.filter(scope), asOf);
   const expiry = expiryReport({
@@ -344,7 +368,12 @@ function alertsCard(division, dataset, derived, settings, chequeOptions, asOf) {
     rows.push(alertRow('negative', `${t('alerts.overdueCustomer')} · ${row.name}${division === 'consolidated' ? ` (${t(`divisions.${row.division}`)})` : ''} · ${t('credit.daysLate', { days: digits(row.daysLate) })}`, money(row.amount), () => navigate(row.division, 'parties', row.partyId)));
   }
   for (const row of [...dues.overdue, ...dues.soon].slice(0, 5)) {
-    rows.push(alertRow('warning', `${t('alerts.supplierDue')} · ${row.name} · ${t('credit.dueIn', { days: digits(Math.abs(row.daysLeft)) })}`, money(row.amount), () => navigate(row.division, 'parties', row.partyId)));
+    // An overdue due is late, not «due in N days»; today is today.
+    const when = row.daysLeft < 0
+      ? t('credit.daysLate', { days: digits(-row.daysLeft) })
+      : row.daysLeft === 0 ? t('credit.dueToday')
+        : t('credit.dueIn', { days: digits(row.daysLeft) });
+    rows.push(alertRow(row.daysLeft < 0 ? 'negative' : 'warning', `${t('alerts.supplierDue')} · ${row.name}${row.label ? ` (${row.label})` : ''} · ${when}`, money(row.amount), () => navigate(row.division, 'parties', row.partyId)));
   }
   for (const row of [...cheques.received.overdue, ...cheques.issued.overdue].slice(0, 5)) {
     rows.push(alertRow('negative', `${t('alerts.chequeDue')} · ${row.number} · ${fmtDate(row.dueDate)}`, money(row.amount), () => navigate(row.division || division, 'cheques')));
@@ -387,20 +416,18 @@ function alertRow(tone, text, amount, onClick) {
 }
 
 function debtorsCard(division, dataset, chequeOptions, asOf) {
-  const parties = dataset.parties.filter((party) => party.division === division && party.isCustomer);
-  const rows = [];
-  for (const party of parties) {
-    const aging = computeOverdueList({
-      parties: [party],
-      documents: dataset.documents,
-      payments: dataset.payments,
-      openingBalances: dataset.openingBalances,
-      role: 'customer',
-      asOf,
-    }, chequeOptions);
-    if (aging.length) rows.push(aging[0]);
-  }
-  rows.sort((a, b) => b.amount - a.amount);
+  // Document division, not the party's current one; removed-role debtors
+  // stay visible. One row per party in this division, biggest first.
+  const rows = computeOverdueList({
+    parties: dataset.parties,
+    documents: dataset.documents,
+    payments: dataset.payments,
+    openingBalances: dataset.openingBalances,
+          items: dataset.items,
+    role: 'customer',
+    asOf,
+    division,
+  }, chequeOptions);
   return card({
     title: t('credit.topDebtors'),
     children: rows.length
@@ -432,10 +459,11 @@ export async function openTodaySummary({ store, division, dataset, settings }) {
   const data = dataset || await store.loadDataset();
   const balances = await store.derived();
   const report = todaySummaryReport({
+    items: data.items,
     documents: data.documents,
     payments: data.payments,
     accounts: data.accounts,
-    accountBalances: balances,
+    accountBalances: balances.accountBalances,
     asOf: today(),
     division,
   });
@@ -450,15 +478,19 @@ export async function openTodaySummary({ store, division, dataset, settings }) {
     alerts.push(`${t('cheque.issuedOverdue')}: ${digits(chequeState.issued.overdue.length)}`);
   }
   const overdueCustomers = computeOverdueList({
-    parties: (data.parties || []).filter((party) => scoped(party)),
+    parties: data.parties || [],
     documents: data.documents,
     payments: data.payments,
     openingBalances: data.openingBalances,
+    items: data.items,
     role: 'customer',
     asOf: today(),
+    division,
   }, { chequeBalanceAt: settings.private.chequeBalanceAt });
-  if (overdueCustomers.length) {
-    alerts.push(`${t('credit.overdueCustomers')}: ${digits(overdueCustomers.length)}`);
+  // Rows split by document division; the label counts customers.
+  const overdueCustomerCount = new Set(overdueCustomers.map((row) => row.partyId)).size;
+  if (overdueCustomerCount) {
+    alerts.push(`${t('credit.overdueCustomers')}: ${digits(overdueCustomerCount)}`);
   }
   const plan = buildLinesPlan({
     settings,

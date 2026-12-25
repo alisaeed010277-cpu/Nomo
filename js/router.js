@@ -27,6 +27,22 @@ import * as chequesView from './ui/views/cheques.js';
 
 export const VALID_DIVISIONS = ['consolidated', ...DIVISION_IDS];
 
+// Screens a linked non-owner member may not open even by typing the hash
+// directly: hiding the menu entry is not a guard. Settings edits the owner's
+// public/private rows; backup exports and imports the whole book.
+// The sync screen itself is NOT in this map: a member whose session died or
+// whose device was revoked must reach sign-in, their rejected changes and
+// the revoked-device exits — gating it left them at a dead «no access»
+// screen. Owner-only actions inside it (devices, server export, pairing)
+// are gated in the view, and the server enforces them regardless.
+export const ROUTE_PERMISSIONS = {
+  settings: 'manageSettings',
+  backup: 'exportData',
+  users: 'manageUsers',
+  devices: 'manageUsers',
+  integrity: 'manageSettings',
+};
+
 const ROUTES = {
   home: (ctx) => launcherView.render(ctx),
   dashboard: (ctx) => dashboardView.render(ctx),
@@ -118,11 +134,14 @@ export function createRouter({ container, baseContext, onRouteChange }) {
       : route.division === 'consolidated'
         ? can('viewConsolidated')
         : can('view', route.division);
-    if (!allowedDivision) {
+    const routePermission = ROUTE_PERMISSIONS[route.view];
+    if (!allowedDivision || (routePermission && !can(routePermission))) {
       clear(container);
       container.appendChild(emptyState({
         title: t('errors.noAccessTitle'),
         hint: t('errors.noAccessHint'),
+        actionLabel: t('nav.home'),
+        onAction: () => navigate('launcher', 'home'),
       }));
       return;
     }
@@ -152,7 +171,9 @@ export function createRouter({ container, baseContext, onRouteChange }) {
       clear(container);
       container.appendChild(emptyState({
         title: t('errors.viewFailed'),
-        hint: String(error && error.message ? error.message : error),
+        hint: t('errors.viewFailedHint'),
+        actionLabel: t('nav.home'),
+        onAction: () => navigate('launcher', 'home'),
       }));
       console.error(error);
     }

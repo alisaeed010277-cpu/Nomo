@@ -6,7 +6,7 @@ import { el, card, pageHeader, emptyState, listRow, button, inlineError, field, 
 import { t } from '../../i18n/ar.js';
 import * as api from '../../sync/api.js';
 import { getSession } from '../../auth/session.js';
-import { openSheet, closeTopSheet, confirmSheet } from '../sheet.js';
+import { openSheet, confirmSheet } from '../sheet.js';
 import { toast } from '../toast.js';
 import { dateTime, digits } from '../format.js';
 
@@ -53,7 +53,8 @@ export async function render(ctx) {
       ? t('sync.devicesRevokedAt', { date: dateTime(device.revokedAt) })
       : t('sync.devicesLastSeen', { date: device.lastSeenAt ? dateTime(device.lastSeenAt) : t('sync.never') });
     const trailing = device.revokedAt
-      ? null
+      ? el('div', { class: 'row-actions' },
+        button({ label: t('sync.devicesUnrevoke'), tone: 'primary', onClick: () => unrevoke({ ctx, device }) }))
       : el('div', { class: 'row-actions' },
         button({ label: t('sync.devicesRename'), tone: 'ghost', onClick: () => openRename({ ctx, device }) }),
         device.current ? null : button({ label: t('sync.devicesRevoke'), tone: 'danger', onClick: () => revoke({ ctx, device }) }));
@@ -92,7 +93,7 @@ function openRename({ ctx, device }) {
   const errorNode = el('div', {});
   const input = textInput({ value: device.label, onInput: (value) => { state.label = value; } });
   const body = el('div', { class: 'stack' }, field({ label: t('sync.devicesRenameLabel'), control: input }), errorNode);
-  openSheet({
+  const sheet = openSheet({
     title: t('sync.devicesRename'),
     content: body,
     actions: [
@@ -103,17 +104,17 @@ function openRename({ ctx, device }) {
         closeOnClick: false,
         onClick: async () => {
           if (!state.label.trim()) {
-            errorNode.replaceChildren(inlineError(t('sync.devicesRenameRequired')));
+            sheet.showError(t('sync.devicesRenameRequired'));
             return;
           }
           try {
             const session = getSession();
             await api.renameDevice(device.id, state.label.trim(), session.token);
             toast(t('common.saved'), { tone: 'success' });
-            closeTopSheet();
+            sheet.close();
             ctx.rerender();
           } catch (error) {
-            errorNode.replaceChildren(inlineError(t('sync.devicesErrorHint')));
+            sheet.showError(t('sync.devicesErrorHint'));
           }
         },
       },
@@ -132,6 +133,24 @@ function revoke({ ctx, device }) {
         const session = getSession();
         await api.revokeDevice(device.id, session.token);
         toast(t('sync.devicesRevoked'), { tone: 'success' });
+        ctx.rerender();
+      } catch (error) {
+        toast(t('sync.devicesErrorHint'), { tone: 'error' });
+      }
+    },
+  });
+}
+
+function unrevoke({ ctx, device }) {
+  confirmSheet({
+    title: t('sync.devicesUnrevoke'),
+    message: t('sync.devicesUnrevokeConfirm', { label: device.label }),
+    confirmLabel: t('sync.devicesUnrevoke'),
+    onConfirm: async () => {
+      try {
+        const session = getSession();
+        await api.unrevokeDevice(device.id, session.token);
+        toast(t('sync.devicesUnrevoked'), { tone: 'success' });
         ctx.rerender();
       } catch (error) {
         toast(t('sync.devicesErrorHint'), { tone: 'error' });

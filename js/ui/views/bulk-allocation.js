@@ -4,21 +4,21 @@
 import { t } from '../../i18n/ar.js';
 import { money, digits, today } from '../format.js';
 import { el, frag, card, button, dataTable } from '../components.js';
-import { openSheet, closeTopSheet } from '../sheet.js';
+import { openSheet } from '../sheet.js';
 import { toast } from '../toast.js';
 import { planBulkAllocationRepair } from '../../domain/ledger.js';
 import { planFingerprint, applyBulkAllocations, bulkCardState } from '../../domain/bulk-apply.js';
 import { can } from '../../auth/permissions.js';
 
 // Every store the plan reads plus every store it writes, so the reads are locked with the writes.
-const PLAN_STORES = ['parties', 'documents', 'payments', 'openingBalances', 'settings', 'outbox', 'auditLog'];
+const PLAN_STORES = ['parties', 'documents', 'payments', 'openingBalances', 'items', 'settings', 'outbox', 'auditLog'];
 
 /** Everything the plan is computed from, read in one place so preview and commit agree. */
-function buildPlan({ parties, documents, payments, openingBalances, settingsPrivate, asOf }) {
+function buildPlan({ parties, documents, payments, openingBalances, items, settingsPrivate, asOf }) {
   const chequeBalanceAt = (settingsPrivate && settingsPrivate.chequeBalanceAt) || 'receipt';
   const permitted = parties.some((party) => bulkAllow(party, 'customer') || bulkAllow(party, 'supplier'));
   const plan = planBulkAllocationRepair({
-    parties, documents, payments, openingBalances, asOf, allow: bulkAllow,
+    parties, documents, payments, openingBalances, items, asOf, allow: bulkAllow,
   }, { chequeBalanceAt });
   return Object.assign(plan, { permitted, asOf });
 }
@@ -35,6 +35,7 @@ export async function currentBulkPlan(ctx) {
     documents: dataset.documents,
     payments: dataset.payments,
     openingBalances: dataset.openingBalances,
+    items: dataset.items,
     settingsPrivate: settings.private,
     asOf: today(),
   });
@@ -77,7 +78,7 @@ export async function openBulkDistribution(ctx, plan) {
   });
   body.appendChild(table);
 
-  openSheet({
+  const sheet = openSheet({
     title: t('backup.bulkTitle'),
     content: body,
     size: 'tall',
@@ -96,7 +97,7 @@ export async function openBulkDistribution(ctx, plan) {
             // a stale plan could point money at an invoice that no longer has room.
             const fresh = await currentBulkPlan(ctx);
             if (planFingerprint(fresh) !== planFingerprint(plan)) {
-              closeTopSheet();
+              sheet.close();
               toast(t('backup.bulkStale'), { tone: 'warning', duration: 5000 });
               ctx.rerender();
               return;
@@ -105,7 +106,7 @@ export async function openBulkDistribution(ctx, plan) {
               plan,
               commit: () => commitAllocations(ctx, plan),
             });
-            closeTopSheet();
+            sheet.close();
             if (result.ok) {
               toast(t('backup.bulkDone', { amount: money(result.applied), count: digits(plan.invoiceCount) }), { tone: 'success' });
             } else {
@@ -143,11 +144,12 @@ export async function commitAllocations(ctx, previewPlan) {
   if (!previewPlan || !(previewPlan.rows || []).length) return 0;
   let applied = 0;
   await store.db.tx(PLAN_STORES, 'readwrite', async (tx) => {
-    const [parties, documents, payments, openingBalances, settingsPrivate] = await Promise.all([
+    const [parties, documents, payments, openingBalances, items, settingsPrivate] = await Promise.all([
       tx.getAll('parties'),
       tx.getAll('documents'),
       tx.getAll('payments'),
       tx.getAll('openingBalances'),
+      tx.getAll('items'),
       tx.get('settings', 'private'),
     ]);
     const live = buildPlan({
@@ -155,6 +157,7 @@ export async function commitAllocations(ctx, previewPlan) {
       documents: alive(documents),
       payments: alive(payments),
       openingBalances: alive(openingBalances),
+      items: alive(items),
       settingsPrivate,
       asOf,
     });
@@ -171,7 +174,9 @@ export async function commitAllocations(ctx, previewPlan) {
         documentId: allocation.documentId, amount: allocation.amount,
       }))];
       const pointed = allocations.reduce((sum, entry) => sum + Math.max(0, Math.trunc(entry.amount || 0)), 0);
-      if (pointed > Math.trunc(existing.amount || 0)) throw new Error(t('backup.bulkOver', { id: existing.number || existing.id }));
+      // Pointed may reach amount + settlement discount: the discount
+      // settles debt like the cash (see planAllocationRepair).
+      if (pointed > Math.trunc(existing.amount || 0) + Math.trunc(existing.discount || 0)) throw new Error(t('backup.bulkOver', { id: existing.number || existing.id }));
       const merged = store.stampUpdate(existing, { allocations });
       byId.set(merged.id, merged);
       await tx.put('payments', merged);
@@ -195,8 +200,8 @@ export async function commitAllocations(ctx, previewPlan) {
 }
 
 /** The card in the backup centre: the plan at a glance, and one button to open the preview. */
-export function renderBulkCard(ctx, plan) {
-  const state = bulkCardState({ permitted: plan.permitted !== false, paymentCount: plan.paymentCount });
+export function renderBulkCard(ctx, plan, { emptyBook = false } = {}) {
+  const state = bulkCardState({ permitted: plan.permitted !== false, paymentCount: plan.paymentCount, emptyBook });
   return card({
     title: t('backup.bulkTitle'),
     subtitle: t('backup.bulkSubtitle'),
@@ -208,6 +213,6 @@ export function renderBulkCard(ctx, plan) {
         })),
         el('div', { class: 'row-actions' },
           button({ label: t('backup.bulkButton'), onClick: () => openBulkDistribution(ctx, plan) })))
-      : el('p', { class: 'muted' }, state === 'denied' ? t('backup.bulkNoPermission') : t('backup.bulkNone')),
+      : el('p', { class: 'muted' }, state === 'empty' ? t('backup.bulkEmptyBook') : state === 'denied' ? t('backup.bulkNoPermission') : t('backup.bulkNone')),
   });
 }

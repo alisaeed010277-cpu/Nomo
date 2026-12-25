@@ -4,12 +4,14 @@
 import { SYNCED_STORES, SCHEMA_VERSION } from './db.js';
 import { normalizeArabic } from './domain/search.js';
 import { computeDocumentTotals } from './domain/ledger.js';
-import { computePartyBalances, computeAccountBalances } from './domain/ledger.js';
-import { replayStock, stockShortages, negativeStockAfter, STOCK_OUT_TYPES } from './domain/stock.js';
+import { computePartyBalances, computeAccountBalances, planAllocationRepair, allocationAnomalies } from './domain/ledger.js';
+import { planFingerprint } from './domain/bulk-apply.js';
+import { replayStock, stockShortages, negativeStockAfter, purchaseCreditExcess, STOCK_OUT_TYPES } from './domain/stock.js';
 import { DOCUMENT_TYPE_CODE, DIVISION_IDS, DIVISIONS, SHARED } from './config/divisions.js';
 import { makeAuditRow } from './audit.js';
-import { unitsForItem } from './domain/qty.js';
+import { unitsForItem, conversionChangeLocked } from './domain/qty.js';
 import { CHEQUE_STATUSES, PAYMENT_METHODS } from './domain/cheques.js';
+import { normalizeLegacyBody, storeRule } from './sync/rules.js';
 
 // Fixed password guarding every delete and every edit of an existing record
 // (3.3.11, owner's decision). Typed masked (stars) in the UI; Arabic-Indic
@@ -22,6 +24,14 @@ export function isEditDeletePassword(value) {
     .replace(/[\u06f0-\u06f9]/g, (digit) => String(digit.charCodeAt(0) - 0x06f0));
   return normalized === EDIT_DELETE_PASSWORD;
 }
+
+// One id per page load (= per tab). BroadcastChannel does not echo to the
+// channel OBJECT that posted, but main.js listens on a second channel object
+// in the same tab, so without a sender id every save warned its own tab
+// «saved in another tab». Receivers ignore their own sender id.
+export const TAB_ID = (globalThis.crypto && typeof globalThis.crypto.randomUUID === 'function')
+  ? globalThis.crypto.randomUUID()
+  : `tab-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
 export class StoreError extends Error {
   constructor(code, details) {
@@ -170,8 +180,24 @@ const STORE_VALIDATORS = {
     if (!data.fromAccountId || !data.toAccountId) throw new StoreError('validation.accountRequired');
     if (data.fromAccountId === data.toAccountId) throw new StoreError('validation.transferSameAccount');
   },
-  payments(data) {
+  payments(data, context = {}) {
     if (!Number.isInteger(data.amount) || data.amount <= 0) throw new StoreError('validation.amountRequired');
+    const allocationTouched = !context.patch
+      || ['allocations', 'amount', 'discount', 'direction', 'role', 'partyId']
+        .some((key) => key in context.patch);
+    if (allocationTouched) {
+      if (data.discount !== undefined && data.discount !== null
+        && (!Number.isInteger(data.discount) || data.discount < 0)) {
+        throw new StoreError('validation.amountRequired');
+      }
+      // Anomalous allocations are refused at write time, not absorbed:
+      // pointed beyond the voucher's value, written on a refund voucher,
+      // or a non-positive amount. Target validity (exists, same party,
+      // an invoice of this side) is re-checked inside the transaction.
+      if (allocationAnomalies({ payments: [data], checkTargets: false }).length) {
+        throw new StoreError('validation.allocationInvalid');
+      }
+    }
     if (!data.partyId) throw new StoreError('validation.partyRequired');
     if (!['in', 'out'].includes(data.direction)) throw new StoreError('validation.directionRequired');
     if (data.date && !isValidDateText(data.date)) throw new StoreError('validation.dateInvalid');
@@ -250,6 +276,9 @@ export function validateDocument(input, context = {}) {
     if (item.division !== input.division) push(errors, 'validation.itemWrongDivision', 'lines', index);
     if (!Number.isInteger(line.qty3) || line.qty3 <= 0) push(errors, 'validation.qtyRequired', 'lines', index);
     if (!Number.isInteger(line.unitPrice) || line.unitPrice < 0) push(errors, 'validation.priceRequired', 'lines', index);
+    // A zero price can be genuine (a gift line), but it is far more often a
+    // typing slip: warn visibly, never block.
+    else if (line.unitPrice === 0) push(warnings, 'validation.zeroPrice', 'lines', index, { item: item.name });
     const unitOptions = unitsForItem(item);
     const chosenUnit = unitOptions.find((unit) => unit.name === line.unit);
     if (line.unit && !chosenUnit) push(errors, 'validation.unitUnknown', 'lines', index);
@@ -274,11 +303,25 @@ export function validateDocument(input, context = {}) {
   if (input.paidNow && (input.type === 'compensation' || input.type === 'purchaseCredit')) {
     push(errors, 'validation.paidNowNotAllowed', 'paidNow');
   }
-  if (input.paidNow && Number.isInteger(input.paidNow) && lines.length) {
+  if (lines.length) {
     const totals = computeDocumentTotals(input);
+    // A discount written beyond the invoice is clamped to a zero total in
+    // the figures; without a warning the excess vanishes silently and a
+    // typing slip (an extra zero) looks like a deliberate free invoice.
+    const discount = input.invoiceDiscount || null;
+    if (discount && discount.type === 'amount' && Number.isInteger(discount.value)
+      && discount.value > totals.subtotal) {
+      push(warnings, 'validation.discountExceedsTotal', 'invoiceDiscount');
+    }
+    if (discount && discount.type === 'percent' && Number.isInteger(discount.value)
+      && discount.value > 10000) {
+      push(warnings, 'validation.discountExceedsTotal', 'invoiceDiscount');
+    }
     // Warning only: paying more than the invoice can be a genuine advance, and
     // aging now carries the excess as party credit instead of losing it.
-    if (input.paidNow > totals.total) push(warnings, 'validation.paidNowExceedsTotal', 'paidNow');
+    if (input.paidNow && Number.isInteger(input.paidNow) && input.paidNow > totals.total) {
+      push(warnings, 'validation.paidNowExceedsTotal', 'paidNow');
+    }
   }
   // No sale without stock. The caller passes the live documents (and, on an edit, the
   // document being edited) so the check sees the real on-hand quantity; without them
@@ -294,6 +337,27 @@ export function validateDocument(input, context = {}) {
         item: shortage.itemName,
         available: shortage.availableText,
         requested: shortage.requestedText,
+      });
+    }
+    // A supplier discount notice may only draw on eligible purchases from
+    // that supplier before it: dated before the purchase, written for more
+    // quantity than was bought net of returns, or for more money than is
+    // still undiscounted, it is refused here with the eligible figures —
+    // never silently clipped in the profit and stock figures.
+    for (const excess of purchaseCreditExcess({
+      documents: context.documents,
+      items,
+      candidate: input,
+      original: context.original || null,
+    })) {
+      push(errors, excess.isCandidate
+        ? 'validation.purchaseCreditExceedsPurchases'
+        : 'validation.purchaseCreditStrandsLater', 'lines', excess.index, {
+        item: excess.itemName,
+        eligibleQty: excess.eligibleQtyText,
+        requestedQty: excess.requestedQtyText,
+        eligibleAmount: excess.eligibleAmountText,
+        requestedAmount: excess.requestedAmountText,
       });
     }
   }
@@ -316,9 +380,169 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
    * seconds later without every view having to remember to say so. Views may still
    * dispatch it themselves; a duplicate only re-arms the same debounce.
    */
-  function notifySaved() {
-    if (typeof document === 'undefined' || typeof CustomEvent !== 'function') return;
-    document.dispatchEvent(new CustomEvent('pt:saved'));
+  let savedChannel = null;
+  function notifySaved(detail) {
+    if (typeof document !== 'undefined' && typeof CustomEvent === 'function') {
+      document.dispatchEvent(new CustomEvent('pt:saved', { detail: detail || null }));
+    }
+    // The same save in ANOTHER tab: BroadcastChannel never echoes to the
+    // sender, so the receiving tab knows its open editor (if any) is now
+    // stale and its cached dataset must be dropped. The rev check inside
+    // every update transaction is what refuses the stale save itself.
+    if (typeof window !== 'undefined' && typeof window.BroadcastChannel === 'function') {
+      try {
+        if (!savedChannel) savedChannel = new window.BroadcastChannel('nomo:record-saved');
+        savedChannel.postMessage({ kind: 'saved', senderId: TAB_ID, ...(detail || {}) });
+      } catch { /* a closed channel must never fail a save */ }
+    }
+  }
+
+  /**
+   * Optimistic concurrency for two tabs editing the same record: an editor
+   * draft carries the rev it was opened at (patch.rev, or options.expectedRev
+   * for deletes). If the stored rev has moved — the other tab saved first —
+   * the stale save is refused visibly instead of silently overwriting it.
+   * A patch with no rev is a partial/internal update merged onto the current
+   * row, and stays allowed.
+   */
+  function expectedRevOf(patch, options) {
+    if (options && Number.isInteger(options.expectedRev)) return options.expectedRev;
+    if (patch && Number.isInteger(patch.rev)) return patch.rev;
+    return null;
+  }
+  function assertRevCurrent(storeName, id, current, expectedRev) {
+    if (expectedRev === null || expectedRev === undefined) return;
+    if (!current || Number(current.rev || 0) !== expectedRev) {
+      throw new StoreError('validation.recordChangedElsewhere', { store: storeName, id });
+    }
+  }
+
+  // Settings cards are separate drafts over ONE singleton row. Each draft
+  // carries the values of only the fields it owns, as drawn; inside the
+  // write transaction those fields must still hold the drawn values, or
+  // another tab/device changed that card's field and this stale draft must
+  // not stomp it. A sibling card's save (disjoint fields) neither refreshes
+  // nor invalidates this draft — the old shared privateRev did both wrong:
+  // a profile save reloaded it and let a stale categories draft overwrite.
+  function sameSettingValue(a, b) {
+    if (Object.is(a, b)) return true;
+    if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+    if (Array.isArray(a) !== Array.isArray(b)) return false;
+    const aKeys = Object.keys(a);
+    const bKeys = Object.keys(b);
+    if (aKeys.length !== bKeys.length) return false;
+    return aKeys.every((key) => Object.prototype.hasOwnProperty.call(b, key)
+      && sameSettingValue(a[key], b[key]));
+  }
+  function assertSettingsBaseCurrent(part, current, baseValues) {
+    if (!baseValues || typeof baseValues !== 'object') return;
+    for (const [key, base] of Object.entries(baseValues)) {
+      const fallback = DEFAULT_SETTINGS[part] ? DEFAULT_SETTINGS[part][key] : undefined;
+      const held = current && current[key] !== undefined ? current[key] : fallback;
+      if (!sameSettingValue(held, base)) {
+        throw new StoreError('validation.recordChangedElsewhere', { store: 'settings', id: part, field: key });
+      }
+    }
+  }
+
+  // Group cards (division names, expense categories, expiry thresholds)
+  // own a whole object/list, so a whole-field base refused a second tab's
+  // DISJOINT edit — one tab renamed «الكتاكيت», the other «العلف», and the
+  // second save died with «تعذّر الحفظ» and no way out but abandoning the
+  // draft. Those cards instead pass options.mergeFields: a three-way merge
+  // spec judged per sub-field/group/item inside the same write
+  // transaction, against the row as it stands at commit.
+  //   { kind: 'record', base, children: { key: spec } } — per-key merge;
+  //     a child without its own spec is a plain value.
+  //   { kind: 'set', base } — list merge: this draft's additions and
+  //     removals relative to base are applied onto the current list, so
+  //     disjoint adds/removes from two tabs both land and the same name
+  //     added twice lands once. Order is the draft's when the other tab
+  //     did not touch the list.
+  //   { kind: 'value', base } — one leaf: unchanged on either side takes
+  //     the other side; changed to the same thing takes it; changed to
+  //     two different things is a real conflict and throws, naming the
+  //     path so the card can say WHICH name clashed and offer a way out.
+  function mergeSettingValue(part, field, path, current, draft, spec) {
+    if (draft === undefined) return current;
+    const base = spec ? spec.base : undefined;
+    const kind = (spec && spec.kind) || 'value';
+    if (kind === 'set') {
+      const baseList = Array.isArray(base) ? base : [];
+      const currentList = Array.isArray(current) ? current : [];
+      const draftList = Array.isArray(draft) ? draft : [];
+      const inList = (list, item) => list.some((row) => sameSettingValue(row, item));
+      const sameSet = (a, b) => a.length === b.length && a.every((item) => inList(b, item));
+      const dedupe = (list) => list.filter((item, index) => !inList(list.slice(0, index), item));
+      if (sameSet(currentList, baseList)) return dedupe([...draftList]);
+      const removed = baseList.filter((item) => !inList(draftList, item));
+      const added = draftList.filter((item) => !inList(baseList, item));
+      return dedupe([...currentList.filter((item) => !inList(removed, item)), ...added]);
+    }
+    if (kind === 'record') {
+      const baseObj = base && typeof base === 'object' ? base : {};
+      const currentObj = current && typeof current === 'object' ? current : {};
+      const draftObj = draft && typeof draft === 'object' ? draft : {};
+      const children = (spec && spec.children) || {};
+      const mergedRecord = {};
+      for (const key of new Set([...Object.keys(baseObj), ...Object.keys(currentObj), ...Object.keys(draftObj)])) {
+        const childSpec = { ...(children[key] || { kind: 'value' }), base: baseObj[key] };
+        const value = mergeSettingValue(part, field, [...path, key], currentObj[key], draftObj[key], childSpec);
+        if (value !== undefined) mergedRecord[key] = value;
+      }
+      return mergedRecord;
+    }
+    if (sameSettingValue(current, base)) return draft;
+    if (sameSettingValue(draft, base)) return current;
+    if (sameSettingValue(current, draft)) return current;
+    throw new StoreError('validation.recordChangedElsewhere', {
+      store: 'settings', id: part, field, path,
+    });
+  }
+  // A legacy/synced row may lack nested keys settings() fills from the
+  // defaults when drawing the card (a missing direct.meds list, a missing
+  // division name). The merge must judge against that same filled shape,
+  // or the missing branch reads as «the other tab emptied it» and the
+  // defaults the user sees are dropped by their own save. Only absent
+  // keys fill; an explicitly emptied list/name stays emptied.
+  function fillSettingDefaults(held, fallback) {
+    if (held === undefined) return fallback;
+    if (!held || !fallback || typeof held !== 'object' || typeof fallback !== 'object'
+      || Array.isArray(held) || Array.isArray(fallback)) return held;
+    const filled = { ...held };
+    for (const key of Object.keys(fallback)) {
+      filled[key] = fillSettingDefaults(held[key], fallback[key]);
+    }
+    return filled;
+  }
+  function mergeSettingsFields(part, current, patch, mergeFields) {
+    if (!mergeFields || typeof mergeFields !== 'object') return patch;
+    const next = { ...patch };
+    for (const [key, spec] of Object.entries(mergeFields)) {
+      const fallback = DEFAULT_SETTINGS[part] ? DEFAULT_SETTINGS[part][key] : undefined;
+      const held = fillSettingDefaults(current ? current[key] : undefined, fallback);
+      next[key] = mergeSettingValue(part, key, [key], held, patch ? patch[key] : undefined, spec);
+    }
+    return next;
+  }
+
+  // One live opening balance per party+role. The editor searches outside
+  // any transaction when it opens, so two tabs can both see «none» and both
+  // create — the balance then sums both rows and doubles. The uniqueness
+  // check therefore lives inside the creation/update transaction itself.
+  // Historical duplicates already in the book are left alone (they sum, as
+  // before); only a write that would ADD a second live row is refused, and
+  // editing one of two historical rows in place stays allowed.
+  async function assertOpeningBalanceUniqueInTx(tx, candidate, selfId) {
+    if (!candidate || candidate.deletedAt) return;
+    const rows = await tx.getAll('openingBalances');
+    const clash = rows.some((row) => row && !row.deletedAt && row.id !== selfId
+      && row.partyId === candidate.partyId && row.role === candidate.role);
+    if (!clash) return;
+    const self = selfId ? rows.find((row) => row && row.id === selfId) : null;
+    const alreadyDuplicate = Boolean(self && !self.deletedAt
+      && self.partyId === candidate.partyId && self.role === candidate.role);
+    if (!alreadyDuplicate) throw new StoreError('validation.openingBalanceExists');
   }
 
   // 3.3.19: editor-only fields (keys starting with «_», e.g. the conversion
@@ -327,12 +551,13 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
   // and every feed document in طن/كيلو silently failed to save.
   function sanitizeDocumentLines(lines) {
     if (!Array.isArray(lines)) return lines;
-    return lines.map((line) => {
+    return lines.map((line, index) => {
       if (!line || typeof line !== 'object') return line;
       const clean = {};
       for (const [key, value] of Object.entries(line)) {
         if (!key.startsWith('_')) clean[key] = value;
       }
+      clean.index = index;
       return clean;
     });
   }
@@ -372,6 +597,51 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
       // warning carries its override to the Worker, which otherwise refuses a
       // change that starves an earlier sale. Never set for an oversell.
       ...(options.stockTimelineOverride === true ? { stockTimelineOverride: true } : {}),
+      // A logo shrink carries the fingerprint of the logo it shrank to
+      // the Worker, which refuses it over a newer server logo.
+      ...(typeof options.logoShrinkOf === 'string' && options.logoShrinkOf
+        ? {
+          logoShrinkOf: options.logoShrinkOf,
+          // Fields edited disjointly after the shrink queued: if the
+          // shrink loses to a newer logo, exactly these fields are
+          // rebased onto the landed logo instead of the whole stale body.
+          logoShrinkFields: Array.isArray(options.logoShrinkFields)
+            ? [...new Set(options.logoShrinkFields.filter((key) => typeof key === 'string' && key && key !== 'logoDataUrl' && key !== 'rev'))]
+            : [],
+        } : {}),
+      // Fields rebased onto a landed winner (a rejected disjoint field,
+      // or an explicit logo chosen while a batch was in flight) ride
+      // over every later landing and every whole-row replacement until
+      // the row is acknowledged: they live only in this row's body once
+      // the winner has overwritten local settings.
+      ...(Array.isArray(options.logoCarriedFields) && options.logoCarriedFields.length
+        ? {
+          logoCarriedFields: [...new Set(options.logoCarriedFields
+            .filter((key) => typeof key === 'string' && key && key !== 'rev'
+              && key !== 'quickUnlock' && key !== 'userNames'))],
+        } : {}),
+      // Per-field edit times for BOTH settings rows: a field the user
+      // touched AFTER a server winner was saved rides over that winner
+      // when it lands; a field touched before it does not, so an
+      // explicit logo (or a disjoint edit) queued before the pull never
+      // reverts winner fields the user never touched after it. The
+      // device-only fields are never touch-stamped and never carried.
+      ...(options.settingsFieldAt && typeof options.settingsFieldAt === 'object'
+        && Object.keys(options.settingsFieldAt).length
+        ? {
+          settingsFieldAt: Object.fromEntries(Object.entries(options.settingsFieldAt)
+            .filter(([key]) => key !== 'quickUnlock' && key !== 'userNames')),
+        } : {}),
+      // The value each touched field held before its first queued edit:
+      // a composite field (categories, division names, thresholds) can
+      // then merge three-way against a landed winner instead of riding
+      // whole over a disjoint sub-field the winner changed.
+      ...(options.settingsFieldBase && typeof options.settingsFieldBase === 'object'
+        && Object.keys(options.settingsFieldBase).length
+        ? {
+          settingsFieldBase: Object.fromEntries(Object.entries(options.settingsFieldBase)
+            .filter(([key]) => key !== 'quickUnlock' && key !== 'userNames')),
+        } : {}),
       // One row per record: a second write before the first is pushed replaces it, so the
       // queue can never send an older body after a newer one. The key is stable on purpose.
       id: `${storeName}\u0000${record.id}`,
@@ -394,7 +664,10 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
       action,
       entity,
       entityId,
-      division,
+      // Only a real division may stamp the audit row: a scope like 'default'
+      // (allocation policies) used to land here and heal to null at sync, so
+      // this device read a different audit row than every other device.
+      division: DIVISION_IDS.includes(division) || division === SHARED ? division : null,
       summary,
       before,
     });
@@ -406,7 +679,10 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
   }
 
   async function list(storeName, options = {}) {
-    const rows = await db.getAll(storeName);
+    // Every read presents the healed legacy shape — the same shape sync and
+    // import write — so an old/imported row reads identically before and
+    // after a sync round-trip, and on a device that never syncs at all.
+    const rows = (await db.getAll(storeName)).map((row) => normalizeLegacyBody(storeName, row));
     const filtered = options.includeDeleted ? rows : rows.filter((row) => !row.deletedAt);
     if (options.division) return filtered.filter((row) => row.division === options.division);
     return filtered;
@@ -417,7 +693,7 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     if (id === undefined || id === null || id === '') return null;
     const row = await db.get(storeName, id);
     if (!row || row.deletedAt) return null;
-    return row;
+    return normalizeLegacyBody(storeName, row);
   }
 
 
@@ -542,6 +818,52 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
   }
 
   /**
+   * Commit-time discount-notice re-check, inside the write transaction on
+   * every document save path (editor create/edit, generic create/update,
+   * conflict restore), for the same reason as the stock re-check: no path
+   * may persist an إشعار خصم beyond the eligible purchases from its supplier
+   * before it — by date, quantity or cumulative amount — and no edit may
+   * push a later notice beyond them either. Throwing aborts the
+   * transaction: nothing is saved and no number is consumed. A historical
+   * excess notice already stored is untouched by reading or deleting it;
+   * editing it is refused until it is brought within the eligible figures.
+   */
+  async function assertPurchaseCreditInsideTx(tx, candidate, original) {
+    const basis = (doc) => doc && ['purchase', 'purchaseReturn', 'purchaseCredit'].includes(doc.type) && !doc.deletedAt;
+    if (!basis(candidate) && !basis(original)) return;
+    const [documents, items] = await Promise.all([
+      tx.getAll('documents'),
+      tx.getAll('items'),
+    ]);
+    const excesses = purchaseCreditExcess({
+      documents: documents.filter((row) => !row.deletedAt),
+      items: items.filter((row) => !row.deletedAt),
+      candidate,
+      original: original || null,
+    });
+    if (excesses.length) {
+      throw new StoreError('validation.documentInvalid', {
+        ok: false,
+        warnings: [],
+        errors: excesses.map((excess) => ({
+          code: excess.isCandidate
+            ? 'validation.purchaseCreditExceedsPurchases'
+            : 'validation.purchaseCreditStrandsLater',
+          field: 'lines',
+          index: excess.index,
+          params: {
+            item: excess.itemName,
+            eligibleQty: excess.eligibleQtyText,
+            requestedQty: excess.requestedQtyText,
+            eligibleAmount: excess.eligibleAmountText,
+            requestedAmount: excess.requestedAmountText,
+          },
+        })),
+      });
+    }
+  }
+
+  /**
    * Receipt-side timeline guard: editing or deleting a purchase / sale return
    * so an earlier sale loses its cover (date moved past the sale, quantity cut,
    * delete covered only by a later purchase) deepens the chronological
@@ -585,20 +907,45 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     return data;
   }
 
+  /**
+   * Commit-time allocation target re-check, inside the write transaction:
+   * every pointed row must name a live invoice of the same party and the
+   * voucher's side. The shape/value/refund checks already ran in the
+   * payments validator; this is the part that needs the book. Throwing
+   * aborts the transaction — nothing is saved, no outbox or audit row.
+   * Historical anomalous rows are untouched until an update touches the
+   * allocation fields, so clearing a legacy cheque is never trapped.
+   */
+  async function assertAllocationsInsideTx(tx, payment) {
+    if (!payment || !Array.isArray(payment.allocations) || !payment.allocations.length) return;
+    const documents = await tx.getAll('documents');
+    if (allocationAnomalies({ documents, payments: [payment] }).length) {
+      throw new StoreError('validation.allocationInvalid');
+    }
+  }
+
   async function create(storeName, data) {
     await assertWritable();
     data = cleanRecordName(storeName, data);
+    if (storeName === 'items' && !Array.isArray(data.defaultCostHistory)) {
+      data = { ...data, defaultCostHistory: [{ at: now(), value: Math.trunc(data.defaultCost || 0) }] };
+    }
     const validator = STORE_VALIDATORS[storeName];
     if (validator) validator(data);
     const record = stampCreate(data);
     const txStores = storeName === 'documents'
       ? [storeName, 'outbox', 'auditLog', 'items']
-      : [storeName, 'outbox', 'auditLog'];
+      : storeName === 'payments'
+        ? [storeName, 'outbox', 'auditLog', 'documents']
+        : [storeName, 'outbox', 'auditLog'];
     await db.tx(txStores, 'readwrite', async (tx) => {
       if (storeName === 'documents') {
         await assertStockInsideTx(tx, record, null);
         await assertNoDuplicateItemLinesInsideTx(tx, record);
+        await assertPurchaseCreditInsideTx(tx, record, null);
       }
+      if (storeName === 'payments') await assertAllocationsInsideTx(tx, record);
+      if (storeName === 'openingBalances') await assertOpeningBalanceUniqueInTx(tx, record, null);
       await tx.put(storeName, record);
       await tx.put('outbox', outboxRow(storeName, record, 'put'));
       await auditInside(tx, {
@@ -610,7 +957,7 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
       });
     });
     invalidate();
-    notifySaved();
+    notifySaved({ store: storeName, id: record.id, rev: record.rev });
     return record;
   }
 
@@ -618,19 +965,100 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     await assertWritable();
     patch = cleanRecordName(storeName, patch);
     const existing = await get(storeName, id);
-    if (!existing) throw new StoreError('validation.recordNotFound');
+    if (!existing) {
+      // Deleted in another tab while this editor was open: say so, instead
+      // of a bare not-found over a record the user is looking at.
+      const raw = await db.get(storeName, id);
+      if (raw && raw.deletedAt && expectedRevOf(patch, options) !== null) {
+        throw new StoreError('validation.recordChangedElsewhere', { store: storeName, id });
+      }
+      throw new StoreError('validation.recordNotFound');
+    }
+    const expectedRev = expectedRevOf(patch, options);
+    assertRevCurrent(storeName, id, existing, expectedRev);
+    if (storeName === 'items' && patch.defaultCost !== undefined
+      && Math.trunc(patch.defaultCost || 0) !== Math.trunc(existing.defaultCost || 0)
+      && !Array.isArray(patch.defaultCostHistory)) {
+      // Date the change so replay keeps pricing old documents at the old
+      // default cost; a legacy item seeds its old value at the epoch.
+      const history = Array.isArray(existing.defaultCostHistory) && existing.defaultCostHistory.length
+        ? [...existing.defaultCostHistory]
+        : [{ at: '1970-01-01T00:00:00.000Z', value: Math.trunc(existing.defaultCost || 0) }];
+      history.push({ at: now(), value: Math.trunc(patch.defaultCost || 0) });
+      patch = { ...patch, defaultCostHistory: history };
+    }
+    if (storeName === 'parties') {
+      // Removing a role that has movements would hide its balance from every
+      // list and block editing its invoices (the picker filters by role).
+      // Changing the division of a party with movements is refused the same
+      // way an item's conversion is locked: its documents, vouchers and
+      // opening balances belong to the old division, and moving the party
+      // would strand them there (the server already refuses every division
+      // change as an immutable field; this keeps the local book honest too).
+      const removingCustomer = existing.isCustomer && patch.isCustomer === false;
+      const removingSupplier = existing.isSupplier && patch.isSupplier === false;
+      const changingDivision = patch.division !== undefined && patch.division !== existing.division;
+      if (removingCustomer || removingSupplier || changingDivision) {
+        const [documents, payments, openings] = await Promise.all([
+          list('documents'), list('payments'), list('openingBalances'),
+        ]);
+        const sideTypes = {
+          customer: ['sale', 'saleReturn', 'compensation'],
+          supplier: ['purchase', 'purchaseReturn', 'purchaseCredit'],
+        };
+        const hasMovements = (role) => documents.some((doc) => doc.partyId === id && sideTypes[role].includes(doc.type))
+          || payments.some((pay) => pay.partyId === id && pay.role === role)
+          || openings.some((row) => row.partyId === id && row.role === role);
+        if ((removingCustomer && hasMovements('customer'))
+          || (removingSupplier && hasMovements('supplier'))) {
+          throw new StoreError('validation.partyRoleHasMovements');
+        }
+        if (changingDivision
+          && (documents.some((doc) => doc.partyId === id)
+            || payments.some((pay) => pay.partyId === id)
+            || openings.some((row) => row.partyId === id))) {
+          throw new StoreError('validation.partyDivisionHasMovements');
+        }
+      }
+    }
     const merged = stampUpdate(existing, patch);
+    if (storeName === 'items') {
+      // Completing a missing conversion datum (empty -> value) stays allowed
+      // even with movements; changing/clearing a recorded one — including a
+      // stored alt-unit factor dropped by a name-only edit — does not.
+      if (conversionChangeLocked(existing, merged)) {
+        const documents = await list('documents');
+        if (documents.some((document) => (document.lines || []).some((line) => line.itemId === id))) {
+          throw new StoreError('validation.conversionLocked');
+        }
+      }
+    }
     const validator = STORE_VALIDATORS[storeName];
-    if (validator) validator(merged);
+    if (validator) validator(merged, { existing, patch });
+    const allocationTouched = storeName === 'payments'
+      && ['allocations', 'amount', 'discount', 'direction', 'role', 'partyId']
+        .some((key) => key in patch);
     const txStores = storeName === 'documents'
       ? [storeName, 'outbox', 'auditLog', 'items']
-      : [storeName, 'outbox', 'auditLog'];
+      : allocationTouched
+        ? [storeName, 'outbox', 'auditLog', 'documents']
+        : [storeName, 'outbox', 'auditLog'];
     await db.tx(txStores, 'readwrite', async (tx) => {
+      // Re-read inside the transaction: a save from another tab that landed
+      // while this one was validating must not be overwritten by a merge
+      // computed from the older row.
+      const current = await tx.get(storeName, id);
+      if (!current || Number(current.rev || 0) !== Number(existing.rev || 0)) {
+        throw new StoreError('validation.recordChangedElsewhere', { store: storeName, id });
+      }
       if (storeName === 'documents') {
         await assertStockInsideTx(tx, merged, existing);
         await assertNoDuplicateItemLinesInsideTx(tx, merged);
+        await assertPurchaseCreditInsideTx(tx, merged, existing);
         await assertTimelineInsideTx(tx, merged, existing, options.allowNegativeStockTimeline === true);
       }
+      if (allocationTouched) await assertAllocationsInsideTx(tx, merged);
+      if (storeName === 'openingBalances') await assertOpeningBalanceUniqueInTx(tx, merged, id);
       await tx.put(storeName, merged);
       await tx.put('outbox', outboxRow(storeName, merged, 'put', {
         stockTimelineOverride: options.allowNegativeStockTimeline === true,
@@ -645,7 +1073,7 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
       });
     });
     invalidate();
-    notifySaved();
+    notifySaved({ store: storeName, id: merged.id, rev: merged.rev });
     return merged;
   }
 
@@ -671,11 +1099,17 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     if (options.confirmText !== undefined && !isEditDeletePassword(options.confirmText)) {
       throw new StoreError('validation.passwordMismatch');
     }
+    assertRevCurrent(storeName, id, existing, expectedRevOf(null, options));
     const tombstone = stampUpdate(existing, { deletedAt: now() });
     const removeStores = storeName === 'documents'
       ? [storeName, 'outbox', 'auditLog', 'items'] : [storeName, 'outbox', 'auditLog'];
     await db.tx(removeStores, 'readwrite', async (tx) => {
+      const current = await tx.get(storeName, id);
+      if (!current || Number(current.rev || 0) !== Number(existing.rev || 0)) {
+        throw new StoreError('validation.recordChangedElsewhere', { store: storeName, id });
+      }
       if (storeName === 'documents') {
+        await assertPurchaseCreditInsideTx(tx, null, existing);
         await assertTimelineInsideTx(tx, null, existing, options.allowNegativeStockTimeline === true);
       }
       await tx.put(storeName, tombstone);
@@ -692,7 +1126,7 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
       });
     });
     invalidate();
-    notifySaved();
+    notifySaved({ store: storeName, id: tombstone.id, rev: tombstone.rev });
     return tombstone;
   }
 
@@ -722,6 +1156,7 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     const record = await db.tx(['documents', 'outbox', 'auditLog', 'meta', 'items'], 'readwrite', async (tx) => {
       await assertStockInsideTx(tx, payload, null);
       await assertNoDuplicateItemLinesInsideTx(tx, payload);
+      await assertPurchaseCreditInsideTx(tx, payload, null);
       const number = await nextNumberInTx(tx, payload.division, payload.type);
       const created = stampCreate({
         ...payload,
@@ -741,14 +1176,21 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
       return created;
     });
     invalidate();
-    notifySaved();
+    notifySaved({ store: 'documents', id: record.id, rev: record.rev });
     return { record, warnings: validation.warnings };
   }
 
   async function updateDocument(id, patch, options = {}) {
     await assertWritable();
     const existing = await get('documents', id);
-    if (!existing) throw new StoreError('validation.recordNotFound');
+    if (!existing) {
+      const raw = await db.get('documents', id);
+      if (raw && raw.deletedAt && expectedRevOf(patch, options) !== null) {
+        throw new StoreError('validation.recordChangedElsewhere', { store: 'documents', id });
+      }
+      throw new StoreError('validation.recordNotFound');
+    }
+    assertRevCurrent('documents', id, existing, expectedRevOf(patch, options));
     const clean = { ...patch };
     if (clean.lines !== undefined) clean.lines = sanitizeDocumentLines(clean.lines);
     delete clean.id;
@@ -772,8 +1214,13 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     });
     if (!validation.ok) throw new StoreError('validation.documentInvalid', validation);
     const record = await db.tx(['documents', 'outbox', 'auditLog', 'items'], 'readwrite', async (tx) => {
+      const current = await tx.get('documents', id);
+      if (!current || Number(current.rev || 0) !== Number(existing.rev || 0)) {
+        throw new StoreError('validation.recordChangedElsewhere', { store: 'documents', id });
+      }
       await assertStockInsideTx(tx, merged, existing);
       await assertNoDuplicateItemLinesInsideTx(tx, merged);
+      await assertPurchaseCreditInsideTx(tx, merged, existing);
       await assertTimelineInsideTx(tx, merged, existing, options.allowNegativeStockTimeline === true);
       const updated = stampUpdate(existing, clean);
       await tx.put('documents', updated);
@@ -791,7 +1238,7 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
       return updated;
     });
     invalidate();
-    notifySaved();
+    notifySaved({ store: 'documents', id: record.id, rev: record.rev });
     return { record, warnings: validation.warnings };
   }
 
@@ -799,9 +1246,15 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     await assertWritable();
     const existing = await get('documents', id);
     if (!existing) throw new StoreError('validation.recordNotFound');
+    assertRevCurrent('documents', id, existing, expectedRevOf(null, options));
     if (!isEditDeletePassword(confirmPassword)) throw new StoreError('validation.passwordMismatch');
     const tombstone = stampUpdate(existing, { deletedAt: now() });
     await db.tx(['documents', 'outbox', 'auditLog', 'items'], 'readwrite', async (tx) => {
+      const current = await tx.get('documents', id);
+      if (!current || Number(current.rev || 0) !== Number(existing.rev || 0)) {
+        throw new StoreError('validation.recordChangedElsewhere', { store: 'documents', id });
+      }
+      await assertPurchaseCreditInsideTx(tx, null, existing);
       await assertTimelineInsideTx(tx, null, existing, options.allowNegativeStockTimeline === true);
       await tx.put('documents', tombstone);
       await tx.put('outbox', outboxRow('documents', tombstone, 'delete', {
@@ -837,7 +1290,11 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     if (!body || typeof body !== 'object') throw new StoreError('validation.recordNotFound');
     const txStores = storeName === 'documents'
       ? [storeName, 'outbox', 'auditLog', 'items']
-      : [storeName, 'outbox', 'auditLog'];
+      : storeName === 'items'
+        ? [storeName, 'outbox', 'auditLog', 'documents']
+        : storeName === 'parties'
+          ? [storeName, 'outbox', 'auditLog', 'documents', 'payments', 'openingBalances']
+          : [storeName, 'outbox', 'auditLog'];
     const record = await db.tx(txStores, 'readwrite', async (tx) => {
       const existing = await tx.get(storeName, recordId);
       const timestamp = now();
@@ -855,7 +1312,30 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
       if (storeName === 'documents') {
         await assertStockInsideTx(tx, restored, existing && !existing.deletedAt ? existing : null);
         await assertNoDuplicateItemLinesInsideTx(tx, restored);
+        await assertPurchaseCreditInsideTx(tx, restored, existing && !existing.deletedAt ? existing : null);
       }
+      if (storeName === 'parties' && existing && restored.division !== existing.division) {
+        // Same division lock as an ordinary edit: a restored version from
+        // another division must not strand this party's movements.
+        const [documents, payments, openings] = await Promise.all([
+          tx.getAll('documents'), tx.getAll('payments'), tx.getAll('openingBalances'),
+        ]);
+        const alive = (rows) => (rows || []).filter((row) => row && !row.deletedAt && row.partyId === recordId);
+        if (alive(documents).length || alive(payments).length || alive(openings).length) {
+          throw new StoreError('validation.partyDivisionHasMovements');
+        }
+      }
+      if (storeName === 'items' && existing && conversionChangeLocked(existing, restored)) {
+        // A conflict restore is an edit like any other: it may complete a
+        // missing conversion datum, never rewrite a recorded one under
+        // existing movements. Throwing aborts the transaction, so the
+        // conflict stays listed and nothing is queued.
+        const documents = await tx.getAll('documents');
+        if ((documents || []).some((document) => (document.lines || []).some((line) => line.itemId === recordId))) {
+          throw new StoreError('validation.conversionLocked');
+        }
+      }
+      if (storeName === 'openingBalances') await assertOpeningBalanceUniqueInTx(tx, restored, recordId);
       await tx.put(storeName, restored);
       // `restore` tells the Worker this is a deliberate resurrection: a plain edit cannot
       // bring a deleted record back, only this path can.
@@ -881,9 +1361,10 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
    * the live rows, so the money effect goes with it: the party balance, the treasury, and
    * the remaining amount of any invoice the voucher had settled.
    */
-  async function tombstoneByPassword(storeName, id, confirmPassword, summaryOf) {
+  async function tombstoneByPassword(storeName, id, confirmPassword, summaryOf, options = {}) {
     const existing = await db.get(storeName, id);
     if (!existing) throw new StoreError('validation.recordNotFound');
+    assertRevCurrent(storeName, id, existing, expectedRevOf(null, options));
     if (!isEditDeletePassword(confirmPassword)) throw new StoreError('validation.passwordMismatch');
     // A party or item with movements cannot be deleted: its documents would be
     // left pointing at «غير معروف» while still moving balances and stock.
@@ -898,6 +1379,10 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     }
     const tombstone = stampUpdate(existing, { deletedAt: now() });
     await db.tx([storeName, 'outbox', 'auditLog'], 'readwrite', async (tx) => {
+      const current = await tx.get(storeName, id);
+      if (!current || Number(current.rev || 0) !== Number(existing.rev || 0)) {
+        throw new StoreError('validation.recordChangedElsewhere', { store: storeName, id });
+      }
       await tx.put(storeName, tombstone);
       await tx.put('outbox', outboxRow(storeName, tombstone, 'delete'));
       await auditInside(tx, {
@@ -914,14 +1399,14 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     return tombstone;
   }
 
-  async function deletePayment(id, confirmPassword) {
+  async function deletePayment(id, confirmPassword, options = {}) {
     await assertWritable();
-    return tombstoneByPassword('payments', id, confirmPassword, (row) => `payment ${row.direction || ''} ${row.amount}`.trim());
+    return tombstoneByPassword('payments', id, confirmPassword, (row) => `payment ${row.direction || ''} ${row.amount}`.trim(), options);
   }
 
-  async function deleteExpense(id, confirmPassword) {
+  async function deleteExpense(id, confirmPassword, options = {}) {
     await assertWritable();
-    return tombstoneByPassword('expenses', id, confirmPassword, (row) => `expense ${row.category || ''} ${row.amount}`.trim());
+    return tombstoneByPassword('expenses', id, confirmPassword, (row) => `expense ${row.category || ''} ${row.amount}`.trim(), options);
   }
 
   async function getMeta(key, fallback = null) {
@@ -986,8 +1471,8 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
   }
 
   async function settings() {
-    const publicRow = await db.get('settings', 'public');
-    const privateRow = await db.get('settings', 'private');
+    const publicRow = normalizeLegacyBody('settings', await db.get('settings', 'public'));
+    const privateRow = normalizeLegacyBody('settings', await db.get('settings', 'private'));
     return {
       public: { ...DEFAULT_SETTINGS.public, ...(publicRow || {}) },
       private: {
@@ -1011,7 +1496,7 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     };
   }
 
-  async function saveSettings(part, patch) {
+  async function saveSettings(part, patch, options = {}) {
     await assertWritable();
     if (patch && patch.negativeStockAllowed !== undefined) {
       patch = { ...patch, negativeStockAllowed: false };
@@ -1027,25 +1512,173 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
       }
       patch = fixed;
     }
-    const existing = await db.get('settings', part);
-    const base = existing || stampCreate({ ...DEFAULT_SETTINGS[part], id: part });
-    const merged = existing
-      ? stampUpdate(existing, { ...patch })
-      : { ...base, ...patch };
+    // The read, the draft-base check and the merge all happen inside ONE
+    // transaction, on the row as it stands at commit: a card draft carries
+    // options.baseValues (the fields it owns, as drawn) and is refused if
+    // another tab/device changed one of those fields meanwhile, while a
+    // sibling card's disjoint save merges cleanly underneath it. A group
+    // card carries options.mergeFields instead (see mergeSettingValue):
+    // disjoint sub-field/group/item edits from two tabs merge, and only a
+    // same-leaf clash is refused. A patch rev (older callers/tests) still
+    // means the whole row must not have moved. Internal partial saves
+    // (logo shrink, demo seed) pass neither and merge onto the current
+    // row, never a pre-transaction snapshot.
+    let merged = null;
     await db.tx(['settings', 'outbox', 'auditLog'], 'readwrite', async (tx) => {
+      const current = await tx.get('settings', part);
+      if (patch && Number.isInteger(patch.rev)) {
+        assertRevCurrent('settings', part, current, patch.rev);
+      }
+      assertSettingsBaseCurrent(part, current, options.baseValues);
+      const effectivePatch = mergeSettingsFields(part, current, patch, options.mergeFields);
+      merged = current
+        ? stampUpdate(current, { ...effectivePatch })
+        : { ...stampCreate({ ...DEFAULT_SETTINGS[part], id: part }), ...effectivePatch, id: part };
+      // A disjoint settings edit queued after a logo shrink replaces the
+      // outbox row whole; without carrying the shrink fingerprint over,
+      // the queued shrink would lose its server-side guard and stomp a
+      // newer server logo after all. An explicit new logo drops it:
+      // that edit is the owner's, judged by the normal conflict rules.
+      let logoShrinkOf = part === 'public' ? options.logoShrinkOf : undefined;
+      let logoShrinkFields = logoShrinkOf ? [] : undefined;
+      let logoCarriedFields;
+      const queued = await tx.get('outbox', `settings\u0000${part}`);
+      // Fields that may carry a stamp/touch time: the synced settings
+      // fields themselves. The device-only fields (quickUnlock,
+      // userNames) are never stamped, never touch-timed, never carried,
+      // so they cannot ride a rebase or leave in a stamp map.
+      const settingsRule = storeRule('settings') || {};
+      const stampable = new Set(Object.keys(settingsRule.fields || {})
+        .filter((key) => key !== 'fieldUpdatedAt'));
+      const neverStamp = new Set(settingsRule.neverSync || []);
+      const cloneValue = (value) => (value && typeof value === 'object'
+        ? JSON.parse(JSON.stringify(value)) : value);
+      // Accumulate per-field edit times (and first-touch bases) across
+      // queued saves, on BOTH settings rows. A logo SHRINK is not an
+      // explicit choice, so it never stamps the logo field: the
+      // fingerprint guard judges it, not the clock.
+      const settingsFieldAt = {
+        ...(queued && queued.settingsFieldAt && typeof queued.settingsFieldAt === 'object'
+          ? queued.settingsFieldAt : {}),
+      };
+      const settingsFieldBase = {
+        ...(queued && queued.settingsFieldBase && typeof queued.settingsFieldBase === 'object'
+          ? queued.settingsFieldBase : {}),
+      };
+      for (const key of Object.keys(settingsFieldAt)) {
+        if (!stampable.has(key) || neverStamp.has(key)) delete settingsFieldAt[key];
+      }
+      for (const key of Object.keys(settingsFieldBase)) {
+        if (!stampable.has(key) || neverStamp.has(key)) delete settingsFieldBase[key];
+      }
+      for (const key of Object.keys(effectivePatch || {})) {
+        if (!stampable.has(key) || neverStamp.has(key)) continue;
+        if (key === 'logoDataUrl' && options.logoShrinkOf) continue;
+        if (!(key in settingsFieldAt) && current && key in current) {
+          settingsFieldBase[key] = cloneValue(current[key]);
+        }
+        settingsFieldAt[key] = merged.updatedAt;
+      }
+      if (queued) {
+        // Carried fields (rebased disjoint fields, an explicit logo or
+        // its clearing) may live ONLY in the queued/rejected row's body:
+        // a landed winner overwrote local settings, so replacing the
+        // row whole from local would silently drop them. Preserve every
+        // carried field this patch does not itself touch, and keep the
+        // marker until the row is acknowledged. A field the patch does
+        // touch is superseded by the patch and drops off the marker.
+        const carried = new Set([
+          ...(Array.isArray(queued.logoCarriedFields) ? queued.logoCarriedFields : []),
+          ...(Array.isArray(queued.logoShrinkFields) ? queued.logoShrinkFields : []),
+        ].filter((field) => stampable.has(field) && !neverStamp.has(field)));
+        const kept = [];
+        for (const field of carried) {
+          if (patch && patch[field] !== undefined) continue;
+          if (queued.body && field in queued.body
+            && JSON.stringify(queued.body[field]) !== JSON.stringify(current && current[field])) {
+            merged[field] = queued.body[field];
+          }
+          kept.push(field);
+        }
+        if (kept.length) logoCarriedFields = kept;
+        if (part === 'public' && !logoShrinkOf && !(patch && patch.logoDataUrl !== undefined)
+          && typeof queued.logoShrinkOf === 'string' && queued.logoShrinkOf) {
+          // If the local logo already moved off the queued shrink body
+          // (a newer logo landed over it), this edit is already based
+          // on the landed logo: the fingerprint is obsolete and must
+          // not ride along to be judged against a logo it never shrank.
+          if ((current && current.logoDataUrl) === (queued.body && queued.body.logoDataUrl)) {
+            logoShrinkOf = queued.logoShrinkOf;
+            logoShrinkFields = [
+              ...(Array.isArray(queued.logoShrinkFields) ? queued.logoShrinkFields : []),
+              ...Object.keys(effectivePatch || {}),
+            ].filter((field) => stampable.has(field) && !neverStamp.has(field));
+          }
+        }
+      }
+      {
+        // Stamp each touched field ON the row itself, on BOTH settings
+        // rows: pull delivers only the latest settings row, so another
+        // device judging an edit made after a first winner (but before
+        // a second winner that never touched the field) needs when that
+        // field last changed on the server, not the row's updatedAt. A
+        // shrink never stamps the logo (fingerprint judges it); carried
+        // fields keep their original touch time; device-only fields
+        // are never stamped.
+        const priorStamps = current && current.fieldUpdatedAt
+          && typeof current.fieldUpdatedAt === 'object' ? current.fieldUpdatedAt : null;
+        const stamps = {};
+        for (const [key, at] of Object.entries(priorStamps || {})) {
+          if (stampable.has(key) && !neverStamp.has(key)
+            && typeof at === 'string' && Number.isFinite(Date.parse(at))) stamps[key] = at;
+        }
+        // A field with no stamp yet — above all every untouched field
+        // on the first stamped save of a pre-upgrade row — baselines at
+        // the PREVIOUS row's updatedAt, never at this save: this save
+        // did not change that field, so stamping it now would make a
+        // disjoint edit made on another device before this save (but
+        // after the previous row) look older than a field nobody here
+        // touched, and it would revert silently from the book. The
+        // touched-field loop below then stamps exactly what this save
+        // changed, so a later same-field save still wins. A brand-new
+        // row asserts its defaults at creation, so it baselines there.
+        const priorAt = current && typeof current.updatedAt === 'string'
+          && Number.isFinite(Date.parse(current.updatedAt))
+          ? current.updatedAt : merged.updatedAt;
+        for (const key of Object.keys(merged)) {
+          if (!stampable.has(key) || neverStamp.has(key)) continue;
+          if (!(key in stamps)) stamps[key] = priorAt;
+        }
+        for (const key of Object.keys(effectivePatch || {})) {
+          if (!stampable.has(key) || neverStamp.has(key)) continue;
+          if (key === 'logoDataUrl' && options.logoShrinkOf) continue;
+          stamps[key] = merged.updatedAt;
+        }
+        for (const field of logoCarriedFields || []) {
+          if (patch && patch[field] !== undefined) continue;
+          const at = (queued && queued.settingsFieldAt && queued.settingsFieldAt[field])
+            || (queued && queued.body && queued.body.fieldUpdatedAt
+              && queued.body.fieldUpdatedAt[field]);
+          if (at) stamps[field] = at;
+        }
+        if (Object.keys(stamps).length) merged.fieldUpdatedAt = stamps;
+        else delete merged.fieldUpdatedAt;
+      }
       await tx.put('settings', merged);
-      await tx.put('outbox', outboxRow('settings', merged, 'put'));
+      await tx.put('outbox', outboxRow('settings', merged, 'put', {
+        logoShrinkOf, logoShrinkFields, logoCarriedFields, settingsFieldAt, settingsFieldBase,
+      }));
       await auditInside(tx, {
         action: 'settings',
         entity: 'settings',
         entityId: part,
         division: null,
         summary: `settings:${part}`,
-        before: existing,
+        before: current || null,
       });
     });
     invalidate();
-    notifySaved();
+    notifySaved({ store: 'settings', id: part, rev: merged.rev });
     return merged;
   }
 
@@ -1054,7 +1687,9 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     const snapshot = await db.readSnapshot(SYNCED_STORES);
     const dataset = {};
     for (const storeName of SYNCED_STORES) {
-      dataset[storeName] = (snapshot[storeName] || []).filter((row) => !row.deletedAt);
+      dataset[storeName] = (snapshot[storeName] || [])
+        .map((row) => normalizeLegacyBody(storeName, row))
+        .filter((row) => !row.deletedAt);
     }
     dataset.settingsPublic = dataset.settings.find((row) => row.id === 'public') || null;
     dataset.settingsPrivate = dataset.settings.find((row) => row.id === 'private') || null;
@@ -1112,9 +1747,27 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
    * "not empty" on a brand-new device and a login would warn him about data he does not
    * have. This is the narrower question the login flow needs to ask.
    */
-  async function isPristineDefaults() {
+  /**
+   * Settings edited on this device before it ever linked. Such a device is
+   * NOT pristine and NOT empty for linking purposes: treating it as a fresh
+   * device let its settings queue behind the first pull (kept local, cursor
+   * past the owner's row) and then push over the workspace settings.
+   */
+  async function hasEditedSettingsInTx(tx) {
+    const rows = await tx.getAll('settings');
+    return rows.some((row) => row && !row.deletedAt
+      && !(Number(row.rev || 0) === 0 && row.updatedAt === DEFAULT_STAMP
+        && row.createdBy === 'system-default'));
+  }
+
+  async function hasEditedSettings() {
+    return db.tx(['settings'], 'readonly', (tx) => hasEditedSettingsInTx(tx));
+  }
+
+  async function isPristineDefaultsInTx(tx) {
+    if (await hasEditedSettingsInTx(tx)) return false;
     for (const storeName of BUSINESS_STORES) {
-      const rows = (await db.getAll(storeName)).filter((row) => !row.deletedAt);
+      const rows = (await tx.getAll(storeName)).filter((row) => !row.deletedAt);
       if (storeName !== 'accounts') {
         if (rows.length) return false;
         continue;
@@ -1131,28 +1784,71 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     return true;
   }
 
+  async function isPristineDefaults() {
+    return db.tx([...SYNCED_STORES], 'readonly', (tx) => isPristineDefaultsInTx(tx));
+  }
+
+  async function isEmptyInTx(tx) {
+    for (const storeName of BUSINESS_STORES) {
+      const rows = await tx.getAll(storeName);
+      if (rows.some((row) => !row.deletedAt)) return false;
+    }
+    return true;
+  }
+
+  /**
+   * The additional-device landing decision, re-checked INSIDE the commit
+   * transaction: the empty/pristine reading that chose the landing was
+   * taken before the session commit, and another tab writing in between
+   * must turn this into the not-empty decision instead of pulling over
+   * (or clearing) its book. Throwing aborts the commit untouched.
+   */
+  async function assertLoginLandingInTx(tx, landing) {
+    const edited = await hasEditedSettingsInTx(tx);
+    const ok = landing === 'pristine'
+      ? await isPristineDefaultsInTx(tx)
+      : landing === 'empty'
+        ? !edited && await isEmptyInTx(tx)
+        : true;
+    if (!ok) throw new StoreError('sync.loginBookChanged');
+  }
+
   /**
    * Drops the seeded default accounts together with the queue rows and audit rows that
    * seedDefaults() wrote for them, so a first pull can land the server's own accounts
    * without this device pushing two it invented. Only ever called when isPristineDefaults()
    * says nothing else exists on this device.
    */
-  async function clearPristineDefaults() {
-    const accounts = await db.getAll('accounts');
+  /**
+   * The same drop, inside a caller's transaction: the login decision
+   * clears the pristine defaults and commits the session in ONE
+   * transaction, so a reload between the two cannot strand the device
+   * cleared-but-unlinked. Reads happen inside the transaction too.
+   */
+  async function clearPristineDefaultsInTx(tx) {
+    // Re-prove pristine inside the transaction before deleting anything:
+    // a real account another tab added after the landing reading must
+    // never be cleared as if it were a seeded default.
+    await assertLoginLandingInTx(tx, 'pristine');
+    const accounts = await tx.getAll('accounts');
     const accountIds = new Set(accounts.map((row) => row.id));
-    const audit = (await db.getAll('auditLog'))
+    const audit = (await tx.getAll('auditLog'))
       .filter((row) => row.entity === 'accounts' && accountIds.has(row.entityId));
     const auditIds = new Set(audit.map((row) => row.id));
-    const queue = (await db.getAll('outbox'))
+    const queue = (await tx.getAll('outbox'))
       .filter((row) => (row.store === 'accounts' && accountIds.has(row.recordId))
         || (row.store === 'auditLog' && auditIds.has(row.recordId)));
-    await db.tx([...SYNCED_STORES, 'outbox'], 'readwrite', async (tx) => {
-      for (const id of accountIds) await tx.remove('accounts', id);
-      for (const id of auditIds) await tx.remove('auditLog', id);
-      for (const row of queue) await tx.remove('outbox', row.id);
-    });
-    invalidate();
+    for (const id of accountIds) await tx.remove('accounts', id);
+    for (const id of auditIds) await tx.remove('auditLog', id);
+    for (const row of queue) await tx.remove('outbox', row.id);
     return { accounts: accountIds.size, auditRows: auditIds.size, queueRows: queue.length };
+  }
+
+  async function clearPristineDefaults() {
+    const result = await db.tx([...SYNCED_STORES, 'outbox'], 'readwrite',
+      (tx) => clearPristineDefaultsInTx(tx));
+    invalidate();
+    return result;
   }
 
   /** Validate a virgin device and, on success, commit its pairing session and discard
@@ -1223,11 +1919,7 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
 
   /** True when no business record exists (settings and audit rows do not count). */
   async function isEmpty() {
-    for (const storeName of BUSINESS_STORES) {
-      const rows = await db.getAll(storeName);
-      if (rows.some((row) => !row.deletedAt)) return false;
-    }
-    return true;
+    return db.tx([...SYNCED_STORES], 'readonly', (tx) => isEmptyInTx(tx));
   }
 
   async function counts() {
@@ -1236,6 +1928,73 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
       out[storeName] = (await db.getAll(storeName)).filter((row) => !row.deletedAt).length;
     }
     return out;
+  }
+
+  /**
+   * Per-party distribution, atomically and staleness-proof — the same
+   * contract as the bulk distribution: inside ONE transaction the plan is
+   * recomputed from the reads it will write against, and if it is not the
+   * plan the user was shown (a voucher edited, an invoice settled by sync
+   * while the password sheet was open), nothing is written at all. Every
+   * voucher, its outbox row and its audit row land together or not at all;
+   * the old loop of separate updates could leave half a distribution behind.
+   */
+  async function applyPartyAllocation({ partyId, role, plan, asOf, chequeBalanceAt, summary }) {
+    await assertWritable();
+    if (!plan || !(plan.rows || []).length) return 0;
+    const previewPrint = planFingerprint(plan);
+    let applied = 0;
+    await db.tx(['documents', 'payments', 'openingBalances', 'items', 'settings', 'outbox', 'auditLog'], 'readwrite', async (tx) => {
+      const [documents, payments, openingBalances, items, settingsPrivate] = await Promise.all([
+        tx.getAll('documents'),
+        tx.getAll('payments'),
+        tx.getAll('openingBalances'),
+        tx.getAll('items'),
+        tx.get('settings', 'private'),
+      ]);
+      const alive = (rows) => (rows || []).filter((row) => !row.deletedAt);
+      const live = planAllocationRepair({
+        partyId,
+        role,
+        documents: alive(documents),
+        payments: alive(payments),
+        openingBalances: alive(openingBalances),
+        items: alive(items),
+        asOf,
+      }, { chequeBalanceAt: chequeBalanceAt
+        || (settingsPrivate && settingsPrivate.chequeBalanceAt) || 'receipt' });
+      if (!live.rows.length || planFingerprint(live) !== previewPrint) {
+        throw new StoreError('parties.distributeStale');
+      }
+      const byId = new Map(payments.map((payment) => [payment.id, payment]));
+      for (const row of live.rows) {
+        const existing = byId.get(row.paymentId);
+        if (!existing || existing.deletedAt) throw new StoreError('parties.distributeStale');
+        const allocations = [...(row.existing || []), ...row.allocations.map((allocation) => ({
+          documentId: allocation.documentId, amount: allocation.amount,
+        }))];
+        const pointed = allocations.reduce((sum, entry) => sum + Math.max(0, Math.trunc(entry.amount || 0)), 0);
+        // Pointed may reach amount + settlement discount: the discount
+        // settles debt like the cash (see planAllocationRepair).
+        if (pointed > Math.trunc(existing.amount || 0) + Math.trunc(existing.discount || 0)) throw new StoreError('parties.distributeStale');
+        const merged = stampUpdate(existing, { allocations });
+        byId.set(merged.id, merged);
+        await tx.put('payments', merged);
+        await tx.put('outbox', outboxRow('payments', merged, 'put'));
+        await auditInside(tx, {
+          action: 'update',
+          entity: 'payments',
+          entityId: merged.id,
+          division: merged.division || merged.scope || null,
+          summary: summary || 'parties.distributeSummary',
+          before: existing,
+        });
+        applied += row.applied;
+      }
+    });
+    invalidate();
+    notifySaved();
+    return applied;
   }
 
   async function documentTotals(document) {
@@ -1276,9 +2035,13 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     counts,
     isEmpty,
     isPristineDefaults,
+    hasEditedSettings,
     preparePairing,
     clearPristineDefaults,
+    clearPristineDefaultsInTx,
+    assertLoginLandingInTx,
     documentTotals,
+    applyPartyAllocation,
     auditInside,
     notifySaved,
     outboxRow,

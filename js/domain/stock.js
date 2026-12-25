@@ -12,9 +12,9 @@
 //   until a purchase replayed before it can cover it.
 // Cost stays a weighted average per item; expiry never changes the cost.
 
-import { costFor, divRoundHalfUp, lineTotal } from './money.js';
+import { costFor, divRoundHalfUp, formatMoney, lineTotal } from './money.js';
 import { toBaseQty3, formatQty } from './qty.js';
-import { computeDocumentTotals } from './ledger.js';
+import { computeDocumentTotals, purchaseCreditApplied } from './ledger.js';
 import { itemDisplayName } from '../config/divisions.js';
 
 export const STOCK_EFFECT = {
@@ -221,6 +221,75 @@ export function sortDocuments(documents) {
   });
 }
 
+const cairoDayFormat = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit', day: '2-digit',
+});
+
+/** The Cairo calendar day (YYYY-MM-DD) an instant falls on. */
+export function cairoDayOf(at) {
+  const text = String(at || '');
+  if (/^\d{4}-\d{2}-\d{2}$/.test(text)) return text;
+  const time = Date.parse(text);
+  if (!Number.isFinite(time)) return text.slice(0, 10);
+  const parts = {};
+  for (const part of cairoDayFormat.formatToParts(new Date(time))) parts[part.type] = part.value;
+  return `${parts.year}-${parts.month}-${parts.day}`;
+}
+
+/**
+ * The item's default cost as it stood on the document's own date. Changing
+ * «التكلفة الافتراضية» today must not rewrite last month's profit — and
+ * entering a back-dated document today must not price it at today's cost
+ * either: the item carries a dated history (store.js appends on every
+ * change, seeding the old value at the epoch for legacy items), and replay
+ * prices each document at the value in force on its `date`, never at the
+ * value in force when it happened to be typed in (createdAt). A document
+ * with no date falls back to its createdAt. No history = the current value,
+ * as before, for books that never changed it.
+ *
+ * Day boundaries are CAIRO days, never UTC: history stamps are UTC instants
+ * while a document date is the local calendar day, so a cost raised at
+ * 00:30 Cairo on Dec 10 (22:30Z on Dec 9) is Dec 10's cost — slicing the
+ * UTC date leaked it into documents dated Dec 9.
+ *
+ * A document dated before the first history entry (before the item was
+ * created, or before its first recorded cost) takes the oldest known cost.
+ * When that oldest entry is zero — the item was created with the cost left
+ * unset and only priced later — zero is "unset", not a cost: the document
+ * takes the first positive cost ever recorded instead of a silent zero.
+ * A document dated after a zero entry but before any positive one keeps
+ * zero, and the replay flags that cost provisional, never silent.
+ */
+export function defaultCostAt(item, document) {
+  const history = (Array.isArray(item && item.defaultCostHistory) ? item.defaultCostHistory : [])
+    .filter((entry) => entry && entry.at)
+    .slice()
+    .sort((a, b) => (String(a.at) < String(b.at) ? -1 : String(a.at) > String(b.at) ? 1 : 0));
+  if (!history.length) return Math.trunc((item && item.defaultCost) || 0);
+  const date = String((document && document.date) || '').slice(0, 10);
+  let value = null;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    // The document date is a whole Cairo day: a change made on that day is
+    // the cost in force for documents dated that day.
+    for (const entry of history) {
+      if (cairoDayOf(entry.at) <= date) value = Math.trunc(entry.value || 0);
+    }
+  } else {
+    const at = String((document && document.createdAt) || '9999');
+    const atTime = Date.parse(at);
+    for (const entry of history) {
+      const entryTime = Date.parse(String(entry.at));
+      const inForce = Number.isFinite(atTime) && Number.isFinite(entryTime)
+        ? entryTime <= atTime
+        : String(entry.at) <= at;
+      if (inForce) value = Math.trunc(entry.value || 0);
+    }
+  }
+  if (value !== null) return value;
+  const oldestKnown = history.find((entry) => Math.trunc(entry.value || 0) > 0);
+  return Math.trunc((oldestKnown || history[0]).value || 0);
+}
+
 function initialState(item) {
   return {
     itemId: item.id,
@@ -230,11 +299,20 @@ function initialState(item) {
     costMilli: Math.trunc(item.defaultCost || 0) * 1000,
     provisional: false,
     lastMovementDate: null,
+    // False until a receipt/sale actually establishes a cost: before that, a
+    // tracked item with nothing on hand prices at the DATED default cost of
+    // the document being replayed, never today's default.
+    costKnown: false,
+    // Discount-notice shares taken to COGS for goods already gone, by replay
+    // order: if those goods come back as a sale return, the share reverses
+    // instead of leaving interim profit and inflated stock behind.
+    creditCogsEntries: [],
   };
 }
 
 function recomputeCost(state) {
   if (state.qty3 > 0) {
+    if (state.valuePiasters < 0) state.valuePiasters = 0;
     state.costMilli = divRoundHalfUp(state.valuePiasters * 1000000, state.qty3);
   } else {
     // No stock on hand: keep the last known cost and keep value consistent with it.
@@ -260,7 +338,8 @@ function findSourceLine(source, line) {
 function lineCost(item, state, line, document, baseQty3, context) {
   const effect = STOCK_EFFECT[document.type] || 0;
   if (item.tracksStock === false) {
-    return { costMilli: Math.trunc(item.defaultCost || 0) * 1000, provisional: Math.trunc(item.defaultCost || 0) === 0 };
+    const cost = defaultCostAt(item, document);
+    return { costMilli: cost * 1000, provisional: cost === 0 };
   }
   if (effect > 0 && document.type === 'saleReturn' && document.sourceDocumentId) {
     const sourceLine = findSourceLine(context.documents.get(document.sourceDocumentId), line);
@@ -269,18 +348,35 @@ function lineCost(item, state, line, document, baseQty3, context) {
     }
   }
   if (effect < 0 && document.type === 'purchaseReturn' && document.sourceDocumentId) {
+    // A linked return after a discount notice (legacy data the new save
+    // guard now refuses) leaves at the current average, which the notice
+    // already lowered — at the original purchase cost the discount would
+    // be counted twice and inventory value would go negative.
+    if (state.creditApplied > 0 && state.qty3 > 0) {
+      return { costMilli: state.costMilli, provisional: state.provisional };
+    }
     const sourceLine = findSourceLine(context.documents.get(document.sourceDocumentId), line);
     if (sourceLine && sourceLine.costMilli !== undefined) {
       return { costMilli: sourceLine.costMilli, provisional: sourceLine.provisionalCost === true };
     }
   }
   if (effect < 0 && state.qty3 <= 0) {
-    // Nothing on hand: the cost comes from the item default and is provisional until a
-    // purchase is replayed before this sale.
+    // Nothing on hand. With no cost ever established, the cost is the item's
+    // default AS OF this document (dated history), provisional until a
+    // purchase is replayed before this sale; once a real average existed,
+    // the last known average stands.
+    if (!state.costKnown) {
+      const dated = defaultCostAt(item, document);
+      return { costMilli: dated * 1000, provisional: true };
+    }
     return { costMilli: state.costMilli, provisional: true };
   }
-  if (effect > 0 && document.type === 'saleReturn' && state.qty3 <= 0 && state.costMilli === 0) {
-    return { costMilli: 0, provisional: true };
+  if (effect > 0 && document.type === 'saleReturn' && state.qty3 <= 0 && !state.costKnown) {
+    // An unlinked sale return with nothing on hand and no cost ever
+    // established re-enters at the dated default cost of its own moment —
+    // changing the default later must not revalue it.
+    const dated = defaultCostAt(item, document);
+    return { costMilli: dated * 1000, provisional: dated === 0 };
   }
   return { costMilli: state.costMilli, provisional: state.provisional };
 }
@@ -299,6 +395,17 @@ function expiryKey(value) {
 }
 
 function addToBucket(expiryState, expiry, qty3) {
+  // A receipt first covers any unallocated shortfall (a legacy sale with
+  // nothing on hand): the goods that arrive are the goods already gone,
+  // so only the excess is stock in an expiry bucket. Without this a
+  // linked return of a no-stock sale read «undated +5» beside
+  // «unallocated −5» at zero quantity — ghost stock in the expiry report.
+  if (qty3 > 0 && expiryState.unallocated < 0) {
+    const offset = Math.min(qty3, -expiryState.unallocated);
+    expiryState.unallocated += offset;
+    qty3 -= offset;
+    if (qty3 <= 0) return;
+  }
   const key = expiryKey(expiry);
   if (!key) {
     expiryState.undated += qty3;
@@ -337,6 +444,185 @@ function consumeFefo(expiryState, qty3) {
   return allocation;
 }
 
+/* ------------------------------------------------- supplier discount notices */
+
+/**
+ * The eligible-purchases pool behind an إشعار خصم (purchaseCredit), per item.
+ * `netPurchasedQty3` is every supplier's purchases minus purchase returns, in
+ * base units: the actual goods the discount is spread over. `bySupplier`
+ * tracks, for one supplier, that same net quantity and net amount plus the
+ * credit already applied, so a notice can never draw on goods that were not
+ * bought from that supplier before it, were returned to him, or were already
+ * discounted by an earlier notice. Chronology is the replay order
+ * (date, createdAt, id): a purchase dated after the notice is not eligible,
+ * however large it is.
+ */
+function newCreditPool() {
+  return { netPurchasedQty3: 0, bySupplier: new Map() };
+}
+
+function supplierCreditEntry(pool, partyId) {
+  if (!pool.bySupplier.has(partyId)) pool.bySupplier.set(partyId, { qty3: 0, amount: 0, credited: 0, notices: [] });
+  return pool.bySupplier.get(partyId);
+}
+
+function eligibleCredit(entry) {
+  return {
+    qty3: Math.max(0, entry.qty3),
+    amount: Math.max(0, entry.amount - entry.credited),
+  };
+}
+
+function notePurchaseForCredit(pool, partyId, baseQty3, amount, sign) {
+  pool.netPurchasedQty3 += sign * baseQty3;
+  const entry = supplierCreditEntry(pool, partyId);
+  entry.qty3 += sign * baseQty3;
+  entry.amount += sign * Math.trunc(amount || 0);
+}
+
+/**
+ * Purchase-credit lines that exceed the eligible purchases from their
+ * supplier at their point in the chronology — by date (no eligible purchase
+ * before the notice), by written quantity, or by amount (cumulative notices
+ * included). The candidate is simulated in place of `original`; a later
+ * notice is reported only when this candidate is what pushes it over, never
+ * for a pre-existing excess the candidate did not cause. The store refuses
+ * the save on any row returned here, so the excess is a clear Arabic refusal
+ * at entry time instead of a silent cap in the figures. Replay still caps a
+ * legacy excess document at the eligible amount (see replayStock), so old
+ * data cannot invent negative COGS either.
+ */
+export function purchaseCreditExcess({ documents, items, candidate, original }) {
+  const CREDIT_BASIS_TYPES = ['purchase', 'purchaseReturn', 'purchaseCredit'];
+  const basisDoc = (doc) => doc && CREDIT_BASIS_TYPES.includes(doc.type) && !doc.deletedAt;
+  // Any change to the basis revalidates the notice, not only saving the
+  // notice itself: a full purchase return after the notice, a price edit, a
+  // deleted purchase or a moved date must not strand an إشعار خصم that was
+  // eligible when issued — that is a double benefit (refund plus discount)
+  // and profit from nothing. `candidate: null` is a deletion of `original`.
+  if (!basisDoc(candidate) && !basisDoc(original)) return [];
+  const itemMap = new Map((items || []).map((item) => [item.id, item]));
+  const affected = new Set();
+  for (const doc of [candidate, original]) {
+    if (!basisDoc(doc)) continue;
+    for (const line of doc.lines || []) {
+      if (line && itemMap.has(line.itemId)) affected.add(`${doc.partyId}\u0000${line.itemId}`);
+    }
+  }
+  if (affected.size === 0) return [];
+  const live = (documents || []).filter((document) => document
+    && !document.deletedAt && document.status !== 'draft');
+  const simulate = (docs) => {
+    const pools = new Map();
+    const excess = [];
+    for (const document of sortDocuments(docs)) {
+      if (!CREDIT_BASIS_TYPES.includes(document.type)) continue;
+      for (const line of computeDocumentTotals(document).lines) {
+        const key = `${document.partyId}\u0000${line.itemId}`;
+        if (!affected.has(key)) continue;
+        const item = itemMap.get(line.itemId);
+        if (!item || !Number.isInteger(line.qty3)) continue;
+        const baseQty3 = toBaseQty3(item, line.qty3, line.unit);
+        if (!pools.has(key)) pools.set(key, newCreditPool());
+        const pool = pools.get(key);
+        if (document.type === 'purchase') {
+          notePurchaseForCredit(pool, document.partyId, baseQty3, line.netAfterInvoiceDiscount, 1);
+        } else if (document.type === 'purchaseReturn') {
+          notePurchaseForCredit(pool, document.partyId, baseQty3, line.netAfterInvoiceDiscount, -1);
+        } else {
+          const entry = supplierCreditEntry(pool, document.partyId);
+          const eligible = eligibleCredit(entry);
+          const requestedAmount = Math.max(0, line.netAfterInvoiceDiscount || 0);
+          if (baseQty3 > eligible.qty3 || requestedAmount > eligible.amount) {
+            excess.push({
+              documentId: document.id,
+              index: line.index,
+              itemId: item.id,
+              itemName: itemDisplayName(item),
+              unit: item.baseUnit,
+              requestedQty3: baseQty3,
+              eligibleQty3: eligible.qty3,
+              requestedAmount,
+              eligibleAmount: eligible.amount,
+              requestedQtyText: formatQty(baseQty3, { unit: item.baseUnit }),
+              eligibleQtyText: formatQty(eligible.qty3, { unit: item.baseUnit }),
+              requestedAmountText: formatMoney(requestedAmount),
+              eligibleAmountText: formatMoney(eligible.amount),
+            });
+          }
+          entry.credited += Math.min(requestedAmount, eligible.amount);
+          entry.notices.push({
+            documentId: document.id, index: line.index, item,
+            requestedQty3: baseQty3, requestedAmount,
+          });
+        }
+      }
+    }
+    // Final-basis check: a purchase return AFTER the notice does not change
+    // what was eligible at the notice's moment, but it removes the goods the
+    // discount was given on. Total credited may never exceed the final net
+    // purchased amount from that supplier, or refund + discount double-count.
+    for (const pool of pools.values()) {
+      for (const entry of pool.bySupplier.values()) {
+        const finalNet = Math.max(0, entry.amount);
+        if (entry.credited <= finalNet) continue;
+        let cumulative = 0;
+        for (const notice of entry.notices) {
+          cumulative += notice.requestedAmount;
+          if (cumulative <= finalNet) continue;
+          if (excess.some((row) => row.documentId === notice.documentId && row.index === notice.index)) continue;
+          excess.push({
+            documentId: notice.documentId,
+            index: notice.index,
+            itemId: notice.item.id,
+            itemName: itemDisplayName(notice.item),
+            unit: notice.item.baseUnit,
+            requestedQty3: notice.requestedQty3,
+            eligibleQty3: Math.max(0, entry.qty3),
+            requestedAmount: notice.requestedAmount,
+            eligibleAmount: finalNet,
+            requestedQtyText: formatQty(notice.requestedQty3, { unit: notice.item.baseUnit }),
+            eligibleQtyText: formatQty(Math.max(0, entry.qty3), { unit: notice.item.baseUnit }),
+            requestedAmountText: formatMoney(notice.requestedAmount),
+            eligibleAmountText: formatMoney(finalNet),
+          });
+        }
+      }
+    }
+    return excess;
+  };
+  // A new document lands at the end of its own day, exactly as the stock rule
+  // places a candidate; an edit keeps its original timestamp, so moving its
+  // date before the purchase it discounts is refused on the date alone.
+  const candidateDoc = basisDoc(candidate) ? {
+    ...candidate,
+    id: candidate.id || (original && original.id) || '~purchase-credit-candidate',
+    createdAt: candidate.createdAt || (original && original.createdAt) || '9999',
+  } : null;
+  const baseline = new Map(simulate(live).map((row) => [`${row.documentId}:${row.index}`, row]));
+  const withCandidate = [
+    ...live.filter((document) => !(candidateDoc && document.id === candidateDoc.id)
+      && !(original && document.id === original.id)),
+    ...(candidateDoc ? [candidateDoc] : []),
+  ];
+  return simulate(withCandidate)
+    .filter((row) => {
+      if (candidateDoc && row.documentId === candidateDoc.id) return true;
+      const before = baseline.get(`${row.documentId}:${row.index}`);
+      if (!before) return true;
+      // A pre-existing legacy excess is not this change's fault, but making
+      // it deeper (eligible shrinking under the same notice) is refused.
+      return row.eligibleAmount < before.eligibleAmount
+        || row.eligibleQty3 < before.eligibleQty3;
+    })
+    .map((row) => ({
+      ...row,
+      isCandidate: Boolean(candidateDoc && row.documentId === candidateDoc.id
+        && candidateDoc.type === 'purchaseCredit'),
+      index: candidateDoc && row.documentId === candidateDoc.id ? row.index : null,
+    }));
+}
+
 /**
  * Replays every document for every item.
  * Returns { movements, itemState, docCosts, expiry }.
@@ -349,18 +635,33 @@ export function replayStock({ documents, items }) {
   const movements = [];
   const docCosts = new Map();
   const expiry = new Map();
+  const creditPools = new Map();
   const ordered = sortDocuments((documents || []).filter((document) => document.status !== 'draft'));
   const context = { documents: new Map(), itemMap };
+  // The applied amount of every discount notice, final-net capped by the
+  // ledger — the same figure the supplier balance counts. Capping here by
+  // the eligible amount at the notice's moment alone let a legacy notice
+  // stranded by a later purchase return lower stock and COGS by its full
+  // written amount while the supplier balance only gave the trimmed share:
+  // stock + customer − supplier drifted from profit by exactly the excess.
+  const creditAppliedFinal = purchaseCreditApplied({ documents: ordered, items });
 
   function expiryStateFor(itemId) {
     if (!expiry.has(itemId)) expiry.set(itemId, newExpiryState());
     return expiry.get(itemId);
   }
 
+  function creditPoolFor(itemId) {
+    if (!creditPools.has(itemId)) creditPools.set(itemId, newCreditPool());
+    return creditPools.get(itemId);
+  }
+
+  let replayOrder = 0;
   for (const document of ordered) {
+    replayOrder += 1;
     const totals = computeDocumentTotals(document);
     const effect = STOCK_EFFECT[document.type] || 0;
-    const docRecord = { id: document.id, type: document.type, lines: [], totalCost: 0 };
+    const docRecord = { id: document.id, type: document.type, lines: [], totalCost: 0, order: replayOrder };
     context.documents.set(document.id, docRecord);
     for (const line of totals.lines) {
       const item = itemMap.get(line.itemId);
@@ -368,10 +669,53 @@ export function replayStock({ documents, items }) {
       const baseQty3 = toBaseQty3(item, line.qty3, line.unit);
       const itemState = state.get(item.id) || initialState(item);
       state.set(item.id, itemState);
+      // The discount-notice pool is fed by purchases and purchase returns
+      // whether or not the item tracks stock: its net purchased quantity is
+      // the goods a notice spreads over. The applied AMOUNT comes from the
+      // ledger's final-net cap (creditAppliedFinal above): a legacy notice
+      // beyond its eligible purchases, dated before them, or stranded by a
+      // later purchase return applies only up to that cap here exactly as
+      // on the supplier balance, and new saves beyond eligibility are
+      // refused outright by purchaseCreditExcess.
+      const creditPool = creditPoolFor(item.id);
+      let credit = null;
+      if (document.type === 'purchase') {
+        notePurchaseForCredit(creditPool, document.partyId, baseQty3, line.netAfterInvoiceDiscount, 1);
+      } else if (document.type === 'purchaseReturn') {
+        notePurchaseForCredit(creditPool, document.partyId, baseQty3, line.netAfterInvoiceDiscount, -1);
+      } else if (document.type === 'purchaseCredit') {
+        const requested = Math.max(0, line.netAfterInvoiceDiscount || 0);
+        const appliedEntry = creditAppliedFinal.get(document.id);
+        const applied = appliedEntry ? (appliedEntry.lines.get(line.index) || 0) : 0;
+        credit = { requested, applied };
+      }
       if (item.tracksStock === false) {
-        const costMilli = Math.trunc(item.defaultCost || 0) * 1000;
+        if (credit) {
+          // No stock is held, so the whole applied discount lowers COGS.
+          // The old shape charged qty × defaultCost as a positive cost here,
+          // which flipped a supplier discount into a profit loss.
+          docRecord.lines.push({
+            itemId: item.id, index: line.index, baseQty3, costMilli: 0,
+            costPiasters: -credit.applied, provisionalCost: false, noStock: true,
+            creditAmount: credit.requested, creditApplied: credit.applied,
+            inventoryReduction: 0, cogsReduction: credit.applied,
+          });
+          docRecord.totalCost -= credit.applied;
+          continue;
+        }
+        // A linked sale return reverses the cost its own sale booked — the
+        // dated default of the SALE's date — never the default in force on
+        // the return's date: a default-cost rise between sale and return
+        // must not invent profit on goods coming back. Unlinked documents
+        // price at their own date's default.
+        const sourceLine = document.type === 'saleReturn' && document.sourceDocumentId
+          ? findSourceLine(context.documents.get(document.sourceDocumentId), line)
+          : null;
+        const costMilli = sourceLine && sourceLine.costMilli !== undefined
+          ? sourceLine.costMilli
+          : defaultCostAt(item, document) * 1000;
         const costPiasters = costFor(baseQty3, costMilli);
-        docRecord.lines.push({ itemId: item.id, index: line.index, baseQty3, costMilli, costPiasters, provisionalCost: Math.trunc(item.defaultCost || 0) === 0, noStock: true });
+        docRecord.lines.push({ itemId: item.id, index: line.index, baseQty3, costMilli, costPiasters, provisionalCost: costMilli === 0, noStock: true });
         docRecord.totalCost += costPiasters;
         continue;
       }
@@ -390,6 +734,44 @@ export function replayStock({ documents, items }) {
         costPiasters = document.type === 'saleReturn'
           ? costFor(baseQty3, costInfo.costMilli)
           : line.netAfterInvoiceDiscount;
+        if (document.type === 'saleReturn' && document.sourceDocumentId
+          && itemState.creditCogsEntries.length) {
+          // Reverse the discount-notice share that was taken to COGS for
+          // these goods when they were gone. Buy 10 @ 100, sell 5, notice
+          // 100 (50 to stock, 50 to COGS), return the 5: the return
+          // re-enters at 450, not 500 — stock is 10 @ 90 = 900 and the
+          // interim 50 of profit disappears with the sale. Only entries
+          // created AFTER the source sale belong to its goods; a return of
+          // a sale made after the notice already carries the lowered cost.
+          // An UNLINKED return never touches the entries: it re-enters at
+          // the current average, which is already post-notice, so consuming
+          // an entry there would steal the reversal from the linked return
+          // of the actual discounted sale when it comes later.
+          const source = context.documents.get(document.sourceDocumentId);
+          if (source) {
+            // Each notice entry is its own share over the same gone goods,
+            // so a partial return reverses the same fraction of EVERY
+            // eligible entry — never a shared quantity budget spent on the
+            // first entry alone. Two notices of 100 after selling 5 of 10
+            // leave two entries of 50 over 5 gone; returning 2 reverses
+            // 20 + 20 = 40 and re-enters at 160 (2 @ 80), not 180.
+            let reversal = 0;
+            for (const entry of itemState.creditCogsEntries) {
+              if (entry.qty3 <= 0 || entry.amount <= 0) continue;
+              if (entry.order <= source.order) continue;
+              const takeQty3 = Math.min(baseQty3, entry.qty3);
+              const takeAmount = takeQty3 >= entry.qty3
+                ? entry.amount
+                : divRoundHalfUp(entry.amount * takeQty3, entry.qty3);
+              entry.qty3 -= takeQty3;
+              entry.amount -= takeAmount;
+              reversal += takeAmount;
+            }
+            itemState.creditCogsEntries = itemState.creditCogsEntries
+              .filter((entry) => entry.qty3 > 0 && entry.amount > 0);
+            if (reversal > 0) costPiasters = Math.max(0, costPiasters - reversal);
+          }
+        }
         const receiptMilli = baseQty3 > 0 ? divRoundHalfUp(costPiasters * 1000000, baseQty3) : costInfo.costMilli;
         // A sale return that arrives before any purchase (or before its source
         // sale) with no known cost enters at zero. That must be flagged
@@ -401,6 +783,13 @@ export function replayStock({ documents, items }) {
         if (provisionalReceipt) itemState.provisional = true;
         itemState.qty3 += baseQty3;
         itemState.valuePiasters += costPiasters;
+        if (costPiasters > 0 || document.type === 'purchase') itemState.costKnown = true;
+        // Still short after a sale return: the short position is valued at
+        // the return's own (dated/source) cost, never at today's default
+        // cost seeded into the initial state.
+        if (document.type === 'saleReturn' && itemState.qty3 <= 0) {
+          itemState.costMilli = receiptMilli;
+        }
         recomputeCost(itemState);
         if (document.type === 'purchase') {
           addToBucket(expiryState, line.expiry, baseQty3);
@@ -460,8 +849,28 @@ export function replayStock({ documents, items }) {
       if (effect < 0) {
         if (costInfo.provisional === true) itemState.provisional = true;
         costPiasters = costFor(baseQty3, costInfo.costMilli);
+        if (itemState.qty3 > 0 && baseQty3 <= itemState.qty3) {
+          // Goods leaving a weighted-average shelf never carry out more
+          // than the shelf is worth, and the last units carry the whole
+          // remaining value: a linked purchase return priced at its source
+          // purchase cost otherwise drove stock value negative (clamped to
+          // zero by recomputeCost) or left a residual at zero quantity
+          // (wiped), breaking stock + customer − supplier = profit by that
+          // amount either way. The gain/loss on the return (or the sale's
+          // COGS) absorbs the difference.
+          costPiasters = baseQty3 === itemState.qty3
+            ? itemState.valuePiasters
+            : Math.min(costPiasters, itemState.valuePiasters);
+          costInfo.costMilli = divRoundHalfUp(costPiasters * 1000000, baseQty3);
+        }
+        if (costInfo.costMilli > 0 && !costInfo.provisional) itemState.costKnown = true;
         itemState.qty3 -= baseQty3;
         itemState.valuePiasters -= costPiasters;
+        // No cost ever established: this issue was priced at the dated
+        // default of its own document date, so the short position carries
+        // that cost — the initial state's today-default must not leak in
+        // through recomputeCost's qty<=0 valuation.
+        if (!itemState.costKnown) itemState.costMilli = costInfo.costMilli;
         recomputeCost(itemState);
         if (document.type === 'purchaseReturn') {
           // Take from the typed expiry bucket first, then FEFO for any rest, so a
@@ -510,8 +919,49 @@ export function replayStock({ documents, items }) {
         itemState.lastMovementDate = document.date;
         continue;
       }
-      // purchaseCredit: no stock movement, keeps the item cost untouched.
-      docRecord.lines.push({ itemId: item.id, index: line.index, baseQty3, costMilli: itemState.costMilli, costPiasters: 0, provisionalCost: false });
+      // purchaseCredit: no quantity movement. The applied discount is spread
+      // over the ACTUAL goods — on-hand quantity against net purchased
+      // quantity (purchases minus purchase returns, all suppliers, at this
+      // point in the chronology) — never over the quantity typed on the
+      // notice line: writing qty 1 or qty 100 for the same 100.00 discount
+      // on 10 bought / 5 sold used to send it all to inventory or 95% to
+      // COGS instead of half and half. The on-hand share lowers stock
+      // value; the share for goods already gone lowers COGS.
+      const applied = credit ? credit.applied : 0;
+      itemState.creditApplied = (itemState.creditApplied || 0) + applied;
+      const netPurchasedQty3 = creditPool.netPurchasedQty3;
+      const onHandQty3 = Math.min(Math.max(0, itemState.qty3), Math.max(0, netPurchasedQty3));
+      const inventoryShare = netPurchasedQty3 > 0
+        ? divRoundHalfUp(applied * onHandQty3, netPurchasedQty3)
+        : 0;
+      const stockValueBefore = itemState.valuePiasters;
+      const inventoryReduction = Math.min(Math.max(0, stockValueBefore), inventoryShare);
+      itemState.valuePiasters -= inventoryReduction;
+      recomputeCost(itemState);
+      const cogsReduction = applied - inventoryReduction;
+      if (cogsReduction > 0) {
+        // The gone-goods share, remembered by quantity and replay order so a
+        // later sale return of those goods reverses exactly this share.
+        const goneQty3 = Math.max(0, netPurchasedQty3 - onHandQty3);
+        itemState.creditCogsEntries.push({
+          order: replayOrder,
+          qty3: goneQty3 > 0 ? goneQty3 : baseQty3,
+          amount: cogsReduction,
+        });
+      }
+      docRecord.lines.push({
+        itemId: item.id, index: line.index, baseQty3, costMilli: itemState.costMilli,
+        costPiasters: -cogsReduction, provisionalCost: false,
+        creditAmount: credit ? credit.requested : 0, creditApplied: applied,
+        inventoryReduction, cogsReduction,
+        // Split basis at the notice moment, so a historical profit reading
+        // (period ending before a stranding return) can re-split the
+        // applied-as-of-then amount exactly — see purchaseCreditCogsShare.
+        creditOnHandQty3: onHandQty3,
+        creditNetPurchasedQty3: netPurchasedQty3,
+        creditStockValueBefore: stockValueBefore,
+      });
+      docRecord.totalCost -= cogsReduction;
     }
     docCosts.set(document.id, docRecord);
   }

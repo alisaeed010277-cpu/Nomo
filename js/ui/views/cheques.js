@@ -2,7 +2,7 @@
 // المجمّع. Status changes are normal edits on the payment record (rev bump, audit row,
 // synced). A cheque is never deleted; bounced and cancelled stay visible.
 
-import { applyChequeAction, isChequePayment, chequeAlerts } from '../../domain/cheques.js';
+import { applyChequeAction, isChequePayment, chequeAlerts, chequeStatus, chequeStatusLabelKey } from '../../domain/cheques.js';
 import { t } from '../../i18n/ar.js';
 import { exportExcel } from '../../docs/exports.js';
 import { reportFileName } from '../../docs/files.js';
@@ -10,7 +10,7 @@ import { money, date as fmtDate, today, digits } from '../format.js';
 import {
   el, clear, pageHeader, button, field, searchSelect, emptyState, dataTable, tabs, chip, dateInput, sectionTitle,
 } from '../components.js';
-import { openSheet, closeTopSheet, confirmSheet, requirePasswordSheet } from '../sheet.js';
+import { openSheet, confirmSheet, requirePasswordSheet } from '../sheet.js';
 import { toast } from '../toast.js';
 import { confirmNegativeTreasury } from '../treasury-warning.js';
 
@@ -67,7 +67,7 @@ export async function render(ctx) {
               payment.cheque.bankName || '',
               payment.cheque.dueDate || '',
               payment.amount || 0,
-              t(`cheque.status.${payment.cheque.status || 'pending'}`),
+              t(chequeStatusLabelKey(payment.cheque.status)),
               t(payment.direction === 'in' ? 'cheque.received' : 'cheque.issued'),
             ];
           }),
@@ -127,7 +127,7 @@ export async function render(ctx) {
   function filtered() {
     return cheques
       .filter((payment) => payment.direction === state.direction)
-      .filter((payment) => (state.status ? payment.cheque.status === state.status : true))
+      .filter((payment) => (state.status ? (payment.cheque.status || 'pending') === state.status : true))
       .filter((payment) => (state.from ? payment.date >= state.from : true))
       .filter((payment) => (state.to ? payment.date <= state.to : true))
       .sort((a, b) => String(a.cheque.dueDate || '').localeCompare(String(b.cheque.dueDate || ''))
@@ -162,7 +162,7 @@ export async function render(ctx) {
         }
         if (column.key === 'number') return el('span', { class: 'mono' }, payment.cheque.number || '—');
         if (column.key === 'bank') return payment.cheque.bankName || '—';
-        if (column.key === 'status') return chip(t(`cheque.status.${payment.cheque.status}`), STATUS_TONE[payment.cheque.status] || 'neutral');
+        if (column.key === 'status') return chip(t(chequeStatusLabelKey(payment.cheque.status)), STATUS_TONE[payment.cheque.status || 'pending'] || 'neutral');
         if (column.key === 'amount') return money(payment.amount);
         if (column.key === 'actions') return actionButtons(ctx, payment);
         return '';
@@ -208,7 +208,9 @@ export async function render(ctx) {
 
 function actionButtons(ctx, payment) {
   const wrapper = el('div', { class: 'row-actions' });
-  const status = payment.cheque.status;
+  // Unknown legacy status reads pending for actions too: the first
+  // action writes a known status, so it is never a silent trap.
+  const status = chequeStatus(payment);
   if (status === 'pending') {
     wrapper.appendChild(button({
       label: t('cheque.clear'),
@@ -264,7 +266,7 @@ async function saveAction(ctx, payment, action, extra, summary) {
     toast(t(result.error), { tone: 'error' });
     return false;
   }
-  await ctx.store.update('payments', payment.id, result.patch, { summary });
+  await ctx.store.update('payments', payment.id, result.patch, { summary, expectedRev: payment.rev });
   toast(t('cheque.saved'), { tone: 'success' });
   ctx.rerender();
   return true;
@@ -272,7 +274,7 @@ async function saveAction(ctx, payment, action, extra, summary) {
 
 function openClearSheet(ctx, payment) {
   const body = el('div', { class: 'stack' });
-  const draft = { date: today(), accountId: null };
+  const draft = { date: today(), accountId: null, rev: payment.rev };
   let accountsReady = false;
   const accountNode = el('div', {}, el('p', { class: 'muted' }, t('common.loading')));
   body.appendChild(field({ label: t('cheque.clearAccount'), control: accountNode }));
@@ -293,11 +295,11 @@ function openClearSheet(ctx, payment) {
           // The account is checked first: no treasury warning and no password
           // prompt for a clearing that cannot be saved anyway.
           if (!accountsReady) {
-            toast(t('cheque.accountsLoading'), { tone: 'warning' });
+            sheet.showError(t('cheque.accountsLoading'));
             return;
           }
           if (!draft.accountId) {
-            toast(t('validation.accountRequired'), { tone: 'error' });
+            sheet.showError(t('validation.accountRequired'));
             return;
           }
           // Clearing an issued cheque is the moment money actually leaves the account.
@@ -305,7 +307,7 @@ function openClearSheet(ctx, payment) {
             && !(await confirmNegativeTreasury(ctx.store, [{ accountId: draft.accountId, amount: payment.amount }]))) return;
           if (!(await requirePasswordSheet())) return;
           const done = await saveAction(ctx, payment, 'clear', { date: draft.date, accountId: draft.accountId }, t('cheque.clearTitle'));
-          if (done) closeTopSheet();
+          if (done) sheet.close();
         },
       },
     ],
@@ -339,7 +341,7 @@ async function confirmAction(ctx, payment, action, message) {
   // The day the bank actually returned (or the cheque was cancelled) is chosen
   // here, defaulting to today: recording it as today when it happened last week
   // would move the money in the wrong day's figures.
-  const draft = { date: today() };
+  const draft = { date: today(), rev: payment.rev };
   const confirmed = await confirmSheet({
     title: action === 'bounce' ? t('cheque.bounce') : t('cheque.cancel'),
     message,

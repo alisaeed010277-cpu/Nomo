@@ -49,7 +49,10 @@ export function planFingerprint(plan) {
  * 'none'   — everything is already pointed at invoices.
  * 'denied' — there is money to spread, but this user may not collect or pay for any of it.
  */
-export function bulkCardState({ permitted, paymentCount }) {
+export function bulkCardState({ permitted, paymentCount, emptyBook = false }) {
+  // An empty book has no parties, so permitted reads false; naming that
+  // «no permission» on a fresh book is wrong. Empty wins over denied.
+  if (emptyBook) return 'empty';
   if (!permitted) return 'denied';
   return paymentCount ? 'ready' : 'none';
 }

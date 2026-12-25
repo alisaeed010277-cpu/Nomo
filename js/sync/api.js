@@ -164,6 +164,10 @@ export async function revokeDevice(deviceId, token) {
   return request(`${ENDPOINTS.devices}/${encodeURIComponent(deviceId)}/revoke`, { method: 'POST', token });
 }
 
+export async function unrevokeDevice(deviceId, token) {
+  return request(`${ENDPOINTS.devices}/${encodeURIComponent(deviceId)}/unrevoke`, { method: 'POST', token });
+}
+
 export async function renameDevice(deviceId, label, token) {
   return request(`${ENDPOINTS.devices}/${encodeURIComponent(deviceId)}`, { method: 'PATCH', body: { label }, token });
 }
