@@ -231,6 +231,66 @@ export async function discardAllRejected(db) {
   return discarded;
 }
 
+/**
+ * Dependency rank for «أعد محاولة الكل»: reference rows land before the rows
+ * that point at them, so an item refused at the first seed reaches the
+ * server before its documents instead of every document bouncing again as
+ * unknown-item. Settings first (they carry conversion policy), then
+ * accounts/parties/items, then opening balances, then documents, then the
+ * money that allocates against them.
+ */
+const RETRY_RANK = {
+  settings: 0, accounts: 1, parties: 2, items: 3, openingBalances: 4,
+  documents: 5, payments: 6, expenses: 7, transfers: 8,
+  recurringExpenseTemplates: 9, allocationPolicies: 10, auditLog: 11,
+};
+
+export function retryOrder(rows) {
+  return [...(rows || [])].sort((left, right) => {
+    const rank = (RETRY_RANK[left.store] ?? 99) - (RETRY_RANK[right.store] ?? 99);
+    if (rank) return rank;
+    return String(left.at || '') < String(right.at || '') ? -1
+      : String(left.at || '') > String(right.at || '') ? 1 : 0;
+  });
+}
+
+/**
+ * «أعد محاولة الكل»: un-flags every push-side rejected row in ONE
+ * transaction, in dependency order (items before documents), stamping `at`
+ * in that order so listPending — which queues by first-touch time — pushes
+ * them in the same order in the one sync that follows. Pull-side rows are
+ * counted separately: their retry is a re-pull, never a push of the
+ * server's body. A row a newer pending edit replaced is left alone.
+ */
+export async function retryAllRejected(db) {
+  const rows = await listRejected(db);
+  const pushRows = retryOrder(rows.filter((row) => row.direction !== 'pull'));
+  const pullIds = rows.filter((row) => row.direction === 'pull').map((row) => row.id);
+  const pullCount = pullIds.length;
+  if (!pushRows.length) return { retried: 0, pullCount, ids: [], pullIds };
+  let retried = 0;
+  const ids = [];
+  const base = Date.now();
+  await db.tx([OUTBOX_STORE], 'readwrite', async (tx) => {
+    let index = 0;
+    for (const row of pushRows) {
+      const current = await tx.get(OUTBOX_STORE, row.id);
+      if (!current || !current.rejected || current.direction === 'pull') continue;
+      const next = { ...current };
+      delete next.rejected;
+      delete next.reason;
+      delete next.rejectedAt;
+      next.attempt = (Number(next.attempt) || 0) + 1;
+      next.at = new Date(base + index).toISOString();
+      index += 1;
+      await tx.put(OUTBOX_STORE, next);
+      retried += 1;
+      ids.push(row.id);
+    }
+  });
+  return { retried, pullCount, ids, pullIds };
+}
+
 export async function retryRejected(db, rowId) {
   const row = await db.get(OUTBOX_STORE, rowId);
   if (!row || !row.rejected) return null;

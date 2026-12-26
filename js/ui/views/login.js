@@ -295,7 +295,7 @@ export function openSetupFlow({ db, store, engine, session, onDone, onCancel }) 
             },
           });
           panel.setMessage(t('sync.verifying'));
-          if (!result.verification.ok) {
+          if (!result.verification.ok || (await rejectedCount(db).catch(() => 0)) > 0) {
             panel.close();
             showSeedFailure({ db, store, engine, result, onDone, onCancel });
             return;
@@ -380,6 +380,14 @@ function showSeedFailure({ db, store, engine, result, onDone, onCancel }) {
     list.appendChild(el('li', {}, t('sync.verifyCounts', { local: String(verification.total), server: String(serverTotal) })));
   }
   overlay.body.appendChild(list);
+  // Name the rejected rows HERE, at linking time — the 23 Dec seed left 54
+  // of them to be discovered days later after an update, which frightened
+  // the client. The count and the one-press fix are on this screen.
+  const rejectedLine = el('p', { class: 'inline-error' });
+  overlay.body.appendChild(rejectedLine);
+  rejectedCount(db).then((count) => {
+    if (count > 0) rejectedLine.textContent = t('sync.seedRejected', { count: digits(count) });
+  }).catch(() => {});
   overlay.body.appendChild(el('p', { class: 'muted' }, t('sync.verifyChecksum', { local: verification.localChecksum, server: verification.serverChecksum })));
   overlay.setFooter([
     button({ label: t('common.cancel'), tone: 'ghost', onClick: () => { overlay.close(); if (onCancel) onCancel(); } }),
@@ -393,7 +401,7 @@ function showSeedFailure({ db, store, engine, result, onDone, onCancel }) {
           const seedSession = getSession();
           const again = await seedDevice({ db, store, engine, session: seedSession, retry: true });
           panel.close();
-          if (again.verification.ok) {
+          if (again.verification.ok && (await rejectedCount(db).catch(() => 0)) === 0) {
             if (!(await markSeedSyncedIfLinked(db, seedSession && seedSession.workspaceId))) return;
             if (engine) {
               engine.start();
@@ -813,8 +821,15 @@ export async function runInitialPull({ db, store, engine, onDone, onCancel }) {
     }
     // Success only for a completed pull (3.3.27): a blocked/incomplete
     // initial pull warns; the rejected row stays visible after reload.
-    const notice = pullOutcomeToast(outcome);
-    toast(t(notice.key), { tone: notice.tone });
+    // Rejected rows are named at linking time, never left to surface days
+    // later as a surprise count.
+    const rejected = await rejectedCount(db).catch(() => 0);
+    if (rejected > 0) {
+      toast(t('sync.pullRejected', { count: digits(rejected) }), { tone: 'warning', duration: 10000 });
+    } else {
+      const notice = pullOutcomeToast(outcome);
+      toast(t(notice.key), { tone: notice.tone });
+    }
     location.reload();
   } catch (error) {
     panel.close();

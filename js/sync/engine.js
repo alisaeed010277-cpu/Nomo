@@ -15,7 +15,7 @@ import * as api from './api.js';
 import {
   listPending, markSent, markRejected, pendingCount, rejectedCount, batchIdFor,
   listDiscardVerify, DISCARD_VERIFY_META_KEY,
-  discardRejected, discardAllRejected, retryRejected, contentFingerprint,
+  discardRejected, discardAllRejected, retryRejected, retryAllRejected, contentFingerprint,
 } from './outbox.js';
 import { storeRule, normalizeLegacyBody, validateBody } from './rules.js';
 import { setServerTime, syncedNow } from './clock.js';
@@ -2410,6 +2410,24 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
    * is no longer rejected — the caller must not announce a retry that
    * never happened.
    */
+  async function rebaseRejectedSettingsRow(row) {
+    if (row.store === 'settings' && ['public', 'private'].includes(row.recordId)
+      && (row.logoShrinkOf || row.settingsFieldAt
+        || (Array.isArray(row.logoCarriedFields) && row.logoCarriedFields.length))) {
+      // An explicit retry is the owner's decision to push this edit:
+      // rebase it onto the landed local winner first, so exactly its
+      // disjoint fields push — never the whole pre-winner body over
+      // winner fields, and a quarantined edit rides only now.
+      await db.tx(['settings', 'outbox'], 'readwrite', async (tx) => {
+        const local = await tx.get('settings', row.recordId);
+        if (local) {
+          await rebaseSettingsRowInTx(tx, local, {
+            applyLocal: true, requireLogoMoved: true, allowQuarantinedTouch: true,
+          });
+        }
+      });
+    }
+  }
   function retryRejectedAndRepull(rowId) {
     return withSyncLock(async () => {
       const row = await db.get('outbox', rowId);
@@ -2417,26 +2435,53 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
       if (row.direction === 'pull') {
         return { retried: true, outcome: await repullOutcomeLocked() };
       }
-      if (row.store === 'settings' && ['public', 'private'].includes(row.recordId)
-        && (row.logoShrinkOf || row.settingsFieldAt
-          || (Array.isArray(row.logoCarriedFields) && row.logoCarriedFields.length))) {
-        // An explicit retry is the owner's decision to push this edit:
-        // rebase it onto the landed local winner first, so exactly its
-        // disjoint fields push — never the whole pre-winner body over
-        // winner fields, and a quarantined edit rides only now.
-        await db.tx(['settings', 'outbox'], 'readwrite', async (tx) => {
-          const local = await tx.get('settings', row.recordId);
-          if (local) {
-            await rebaseSettingsRowInTx(tx, local, {
-              applyLocal: true, requireLogoMoved: true, allowQuarantinedTouch: true,
-            });
-          }
-        });
-      }
+      await rebaseRejectedSettingsRow(row);
       const next = await retryRejected(db, rowId);
       if (!next) return { retried: false, outcome: null };
       noteChange();
       return { retried: true, outcome: null };
+    });
+  }
+  /**
+   * «أعد محاولة الكل»: every push-side rejected row re-queued in dependency
+   * order (items before documents), then ONE sync under the same lock — the
+   * owner never presses retry 41 times. Pull-side rows retry by the re-pull
+   * inside that same sync. Returns the counts and how many are STILL
+   * rejected after the sync, so the screen reports the truth, not hope.
+   */
+  function retryAllRejectedAndSync() {
+    return withSyncLock(async () => {
+      const rows = await db.getAll('outbox');
+      for (const row of rows.filter((entry) => entry.rejected && entry.direction !== 'pull')) {
+        await rebaseRejectedSettingsRow(row);
+      }
+      const { retried, pullCount, ids, pullIds } = await retryAllRejected(db);
+      if (!retried && !pullCount) {
+        return {
+          retried: 0, pullCount: 0, remaining: 0,
+          pendingRemaining: 0, rejectedRemaining: 0, synced: false, outcome: null,
+        };
+      }
+      const session = getSession ? getSession() : null;
+      const outcome = session && session.workspaceId ? await syncNowLocked(session) : null;
+      // The truth the screen reports: of the rows THIS press re-queued,
+      // how many the server has not acknowledged yet. A re-queued row is
+      // pending, not rejected, so counting rejected rows alone reported
+      // «وصلت كلها للخادم» over a failed sync / no session while every
+      // row still sat in the queue. Any of the retried ids still in the
+      // outbox — pending or rejected again — is unacknowledged; pull-side
+      // rows still rejected are unrepaired.
+      const retriedIds = new Set([...(ids || []), ...(pullIds || [])]);
+      const after = (await db.getAll('outbox')).filter((row) => retriedIds.has(row.id));
+      const rejectedRemaining = after.filter((row) => row.rejected).length;
+      const pendingRemaining = after.length - rejectedRemaining;
+      const remaining = after.length;
+      const synced = Boolean(outcome && !outcome.error && !outcome.skipped
+        && outcome.complete !== false);
+      return {
+        retried, pullCount, remaining, pendingRemaining, rejectedRemaining,
+        synced, outcome,
+      };
     });
   }
 
@@ -2494,6 +2539,7 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
     discardRejectedAndRepull,
     discardAllRejectedAndRepull,
     retryRejectedAndRepull,
+    retryAllRejectedAndSync,
     withSyncLock,
     publish,
     applyPage,

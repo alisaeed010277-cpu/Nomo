@@ -326,10 +326,10 @@ const TYPE_CHECKS = {
     && typeof row.name === 'string' && row.name.length <= 60
     && typeof row.factor === 'number' && Number.isFinite(row.factor) && row.factor > 0
     && row.factor <= 1000000),
-  attrs: (value) => isPlainObject(value) && Object.keys(value).length <= 40
+  attrs: (value) => isPlainObject(value) && Object.keys(value).length <= 200
     && Object.keys(value).every((key) => {
       const item = value[key];
-      return typeof item === 'string' ? item.length <= 500 : typeof item === 'number' ? Number.isFinite(item) : typeof item === 'boolean';
+      return typeof item === 'string' ? item.length <= 4000 : typeof item === 'number' ? Number.isFinite(item) : typeof item === 'boolean';
     }),
   // Line quantities are always positive; the sign comes from the document type
   // (a return is a positive quantity coming back). A non-positive line in a crafted
@@ -400,6 +400,84 @@ export function storeRule(store) {
  * validateBody below. The normalised body is what gets stored and pulled back,
  * so the legacy shape heals instead of being re-rejected on every sync.
  */
+const NUMERIC_ATTR_KEYS = ['packWeightKg', 'bagsPerTon', 'packSize'];
+const TEXT_ATTR_KEYS = ['strain', 'stage', 'packUnit', 'activeIngredient', 'manufacturer'];
+
+/** A number written as text (Western or Arabic-Indic digits) -> the number, else null. */
+function legacyNumber(value) {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value !== 'string') return null;
+  const text = value.trim()
+    .replace(/[٠-٩]/g, (digit) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(digit)))
+    .replace(/٫/g, '.')
+    .replace(/٬/g, '');
+  if (!/^-?\d+(\.\d+)?$/.test(text)) return null;
+  const parsed = Number(text);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/**
+ * Item attrs from an old book (the 23 Dec first-seed rejections): untouched
+ * optional attrs written as null, numbers written as text, a number in a
+ * text attr, a nested legacy value, or attrs itself not an object. Every
+ * value is preserved — a nested value as its JSON text, a non-numeric value
+ * in a numeric attr under a `legacy<Key>` key — so healing never loses data
+ * and conversion maths only ever sees real numbers.
+ */
+function normalizeAttrs(attrs) {
+  let source = attrs;
+  if (Array.isArray(source)) {
+    const pairs = source.filter((row) => Array.isArray(row) && typeof row[0] === 'string');
+    source = pairs.length === source.length && source.length
+      ? Object.fromEntries(pairs)
+      : { legacy: JSON.stringify(source) };
+  } else if (!isPlainObject(source)) {
+    source = source === null || source === undefined ? {} : { legacy: String(source) };
+  }
+  const out = {};
+  for (const [key, value] of Object.entries(source)) {
+    if (value === null || value === undefined) continue;
+    if (NUMERIC_ATTR_KEYS.indexOf(key) !== -1) {
+      if (value === '') continue;
+      const parsed = legacyNumber(value);
+      if (parsed !== null) { out[key] = parsed; continue; }
+      out[`legacy${key.charAt(0).toUpperCase()}${key.slice(1)}`] = isPlainObject(value) || Array.isArray(value)
+        ? JSON.stringify(value) : String(value);
+      continue;
+    }
+    if (TEXT_ATTR_KEYS.indexOf(key) !== -1 && typeof value !== 'string') {
+      out[key] = isPlainObject(value) || Array.isArray(value) ? JSON.stringify(value) : String(value);
+      continue;
+    }
+    out[key] = isPlainObject(value) || Array.isArray(value) ? JSON.stringify(value) : value;
+  }
+  return out;
+}
+
+/** A legacy expiry in any written shape -> YYYY-MM-DD, or the value untouched. */
+function normalizeExpiry(value) {
+  if (typeof value !== 'string') return value;
+  const text = value.trim();
+  if (/^\d{4}-\d{2}$/.test(text)) {
+    const [year, month] = text.split('-').map(Number);
+    if (month >= 1 && month <= 12) {
+      return new Date(Date.UTC(year, month, 0)).toISOString().slice(0, 10);
+    }
+    return value;
+  }
+  const dmy = text.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/);
+  if (dmy) {
+    const candidate = `${dmy[3]}-${dmy[2].padStart(2, '0')}-${dmy[1].padStart(2, '0')}`;
+    return TYPE_CHECKS.date(candidate) ? candidate : value;
+  }
+  const ymd = text.match(/^(\d{4})[/-](\d{1,2})[/-](\d{1,2})/);
+  if (ymd) {
+    const candidate = `${ymd[1]}-${ymd[2].padStart(2, '0')}-${ymd[3].padStart(2, '0')}`;
+    return TYPE_CHECKS.date(candidate) ? candidate : value;
+  }
+  return value;
+}
+
 export function normalizeLegacyBody(store, body) {
   if (!isPlainObject(body)) return body;
   const out = { ...body };
@@ -422,28 +500,64 @@ export function normalizeLegacyBody(store, body) {
     nonNegOrNull('defaultSalePrice');
     nonNegOrNull('defaultCost');
     if (Number.isInteger(out.minStock) && out.minStock < 0) out.minStock = null;
+    if ('attrs' in out) out.attrs = normalizeAttrs(out.attrs);
   }
   if (store === 'documents') {
     if (Number.isInteger(out.paidNow) && out.paidNow < 0) out.paidNow = 0;
-    if (isPlainObject(out.invoiceDiscount)
-      && Number.isInteger(out.invoiceDiscount.value) && out.invoiceDiscount.value < 0) {
-      out.invoiceDiscount = { ...out.invoiceDiscount, value: 0 };
+    if (out.invoiceDiscount === null) out.invoiceDiscount = { type: 'amount', value: 0 };
+    if (isPlainObject(out.invoiceDiscount)) {
+      const discount = legacyNumber(out.invoiceDiscount.value);
+      if (discount !== null) out.invoiceDiscount = { ...out.invoiceDiscount, value: Math.max(0, Math.round(discount)) };
+      if (out.invoiceDiscount.type !== 'amount' && out.invoiceDiscount.type !== 'percent') {
+        out.invoiceDiscount = { ...out.invoiceDiscount, type: 'amount' };
+      }
     }
     if (Array.isArray(out.lines)) {
-      out.lines = out.lines.map((line, index) => {
-        if (!isPlainObject(line)) return line;
-        const next = { ...line, index };
-        if (Number.isInteger(next.discountValue) && next.discountValue < 0) next.discountValue = 0;
+      // Legacy line shapes (the 3 invalid-field:lines of the first seed):
+      // numbers written as text, fractional thousandths/piasters, a signed
+      // quantity (the document type already carries the sign), a numeric
+      // lot, an expiry in a written shape. A zero-quantity line moved no
+      // stock and no money, so dropping it changes no total. A value that
+      // is not a number at all stays untouched and still fails validation.
+      const healed = [];
+      for (const line of out.lines) {
+        if (!isPlainObject(line)) { healed.push(line); continue; }
+        const next = { ...line };
+        // Sign is NOT healed: a negative quantity/price is the crafted
+        // netting shape the lines check exists to refuse, and it stays
+        // refused. Only the written form (text/fraction) heals.
+        const qty = legacyNumber(next.qty3);
+        if (qty !== null) next.qty3 = Math.round(qty);
+        const price = legacyNumber(next.unitPrice);
+        if (price !== null) next.unitPrice = Math.round(price);
+        if (next.discountValue !== undefined && next.discountValue !== null) {
+          const discount = legacyNumber(next.discountValue);
+          if (discount !== null) next.discountValue = Math.max(0, Math.round(discount));
+        }
+        if (next.discountType !== undefined && next.discountType !== 'amount' && next.discountType !== 'percent') {
+          if (Number.isInteger(next.discountValue) && next.discountValue > 0) next.discountType = 'amount';
+          else { delete next.discountType; delete next.discountValue; }
+        }
+        if (next.lotNo !== undefined && next.lotNo !== null && typeof next.lotNo !== 'string') {
+          next.lotNo = isPlainObject(next.lotNo) || Array.isArray(next.lotNo)
+            ? JSON.stringify(next.lotNo) : String(next.lotNo);
+        }
+        if (next.unit !== undefined && next.unit !== null && typeof next.unit !== 'string') {
+          next.unit = String(next.unit);
+        }
+        if (next.itemId !== undefined && next.itemId !== null && typeof next.itemId !== 'string') {
+          next.itemId = String(next.itemId);
+        }
+        if (next.sourceLineIndex !== undefined && next.sourceLineIndex !== null) {
+          const source = legacyNumber(next.sourceLineIndex);
+          if (source !== null) next.sourceLineIndex = source < 0 ? null : Math.round(source);
+        }
         // Medicines were stored month-only by some old rows; the editor stores
         // the month's last day, so heal to exactly that.
-        if (typeof next.expiry === 'string' && /^\d{4}-\d{2}$/.test(next.expiry)) {
-          const [year, month] = next.expiry.split('-').map(Number);
-          if (month >= 1 && month <= 12) {
-            next.expiry = new Date(Date.UTC(year, month, 0)).toISOString().slice(0, 10);
-          }
-        }
-        return next;
-      });
+        if ('expiry' in next) next.expiry = normalizeExpiry(next.expiry);
+        healed.push(next);
+      }
+      out.lines = healed.map((line, index) => (isPlainObject(line) ? { ...line, index } : line));
     }
   }
   if (store === 'payments') {

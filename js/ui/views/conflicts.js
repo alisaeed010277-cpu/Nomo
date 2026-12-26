@@ -254,6 +254,36 @@ async function renderRejected({ container, ctx, store, app }) {
   if (rows.length > 1) {
     container.appendChild(el('div', { class: 'row-actions' },
       button({
+        label: t('conflicts.retryAll'),
+        tone: 'primary',
+        onClick: async () => {
+          // One press re-queues everything (items before documents) and
+          // runs one sync; the toast reports how many are STILL rejected.
+          if (!app || !app.engine || !app.engine.retryAllRejectedAndSync) {
+            toast(t('conflicts.errorHint'), { tone: 'warning' });
+            return;
+          }
+          const {
+            retried, pullCount, remaining, rejectedRemaining, synced,
+          } = await app.engine.retryAllRejectedAndSync();
+          const total = retried + pullCount;
+          if (!total) {
+            toast(t('conflicts.syncBusy'), { tone: 'warning' });
+          } else if (remaining === 0 && synced) {
+            // «وصلت كلها» only on a successful sync with zero of the
+            // re-queued rows left unacknowledged.
+            toast(t('conflicts.retryAllDone', { count: total }), { tone: 'success' });
+          } else if (synced && rejectedRemaining > 0 && rejectedRemaining === remaining) {
+            toast(t('conflicts.retryAllRemaining', { count: total, remaining }), { tone: 'warning', duration: 8000 });
+          } else {
+            // Failed sync, no session, or rows still pending: they have
+            // NOT reached the server and the message must say so.
+            toast(t('conflicts.retryAllPending', { count: total, remaining }), { tone: 'warning', duration: 8000 });
+          }
+          ctx.rerender();
+        },
+      }),
+      button({
         label: t('conflicts.dismissAllRejected'),
         tone: 'danger',
         onClick: () => dismissAllRejected({ ctx, app, count: rows.length }),
