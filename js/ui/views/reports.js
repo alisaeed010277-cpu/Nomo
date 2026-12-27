@@ -5,6 +5,7 @@ import {
   supplierDuesReport, treasuryMovementReport, expensesByCategoryReport, stockValuationReport,
   slowMovingReport, nearExpiryReport, itemsWithoutCostReport, auditReport,
   chequesReport, incomeStatementReport as buildIncomeStatement, todaySummaryReport, itemHistoryReport,
+  supplierPurchasesSummaryReport, supplierPurchasesDefaultRange,
 } from '../../domain/reports.js';
 import { can, canAny } from '../../auth/permissions.js';
 import { t } from '../../i18n/ar.js';
@@ -27,6 +28,7 @@ const REPORT_LIST = [
   { id: 'todaySummary', titleKey: 'reports.titles.todaySummary', needsCost: false },
   { id: 'sales', titleKey: 'reports.titles.sales', needsCost: false },
   { id: 'purchases', titleKey: 'reports.titles.purchases', needsCost: false },
+  { id: 'supplierPurchases', titleKey: 'reports.titles.supplierPurchases', needsCost: false },
   { id: 'itemProfitability', titleKey: 'reports.titles.itemProfitability', needsCost: true },
   { id: 'itemHistory', titleKey: 'reports.titles.itemHistory', needsCost: false },
   { id: 'customerProfitability', titleKey: 'reports.titles.customerProfitability', needsCost: true },
@@ -54,7 +56,7 @@ export async function render(ctx) {
   const derived = await store.derived();
   const settings = await store.settings();
   const chequeOptions = { chequeBalanceAt: settings.private.chequeBalanceAt };
-  const state = { openId: null, period: 'month', from: '', to: '', itemHistoryItemId: '' };
+  const state = { openId: null, period: 'month', from: '', to: '', itemHistoryItemId: '', supplierPurchasesId: '', supplierFrom: '', supplierTo: '' };
   const bodyNode = el('div', { class: 'stack' });
 
   // In المجمّع the cost columns show when the user may see cost in any division,
@@ -72,6 +74,31 @@ export async function render(ctx) {
     return periodRange(state.period, state.from, state.to);
   }
 
+  function supplierPool() {
+    return dataset.parties
+      .filter((party) => party.isSupplier && !party.deletedAt)
+      .filter((party) => division === 'consolidated' || party.division === division
+        || dataset.documents.some((document) => document.partyId === party.id
+          && document.type === 'purchase' && document.division === division))
+      .slice()
+      .sort((a, b) => String(a.name).localeCompare(String(b.name)));
+  }
+
+  function currentSupplier() {
+    const pool = supplierPool();
+    return pool.find((party) => party.id === state.supplierPurchasesId) || pool[0] || null;
+  }
+
+  // Default period: from the first purchase from this supplier to today;
+  // the two date fields in the report body let him narrow it freely.
+  function supplierRange() {
+    const supplier = currentSupplier();
+    const fallback = supplierPurchasesDefaultRange({
+      documents: dataset.documents, supplierId: supplier ? supplier.id : '', division, today: today(),
+    });
+    return { from: state.supplierFrom || fallback.from, to: state.supplierTo || fallback.to };
+  }
+
   // The period a report actually covers, for its subtitle/filename/Excel title:
   // today summary is today, aging/dues/expiry are as-of, snapshots are now.
   function effectivePeriod(id) {
@@ -83,6 +110,10 @@ export async function render(ctx) {
     }
     if (id === 'itemHistory') {
       return { from: '', to: today(), label: t('reports.itemHistoryAll') };
+    }
+    if (id === 'supplierPurchases') {
+      const r2 = supplierRange();
+      return { from: r2.from, to: r2.to, label: t('reports.rangeSummary', { from: fmtDate(r2.from), to: fmtDate(r2.to) }) };
     }
     if (['stockValuation', 'itemsWithoutCost', 'cheques'].includes(id)) {
       return { from: r.from, to: r.to, label: t('reports.snapshotNow') };
@@ -101,6 +132,11 @@ export async function render(ctx) {
         return salesAndPurchasesReport({ documents: dataset.documents, range: r, division, type: 'sale', parties: dataset.parties, mixedDivisions: division === 'consolidated' });
       case 'purchases':
         return salesAndPurchasesReport({ documents: dataset.documents, range: r, division, type: 'purchase', parties: dataset.parties, mixedDivisions: division === 'consolidated' });
+      case 'supplierPurchases':
+        return supplierPurchasesSummaryReport({
+          supplier: currentSupplier(), items: dataset.items, documents: dataset.documents,
+          range: supplierRange(), division,
+        });
       case 'itemProfitability':
         return itemProfitabilityReport({ items: dataset.items, documents: dataset.documents, docCosts: derived.stock.docCosts, range: r, division });
       case 'itemHistory': {
@@ -211,6 +247,49 @@ export async function render(ctx) {
         }));
       }
     }
+    if (id === 'supplierPurchases') {
+      const pool = supplierPool();
+      const current = currentSupplier();
+      if (pool.length && current) {
+        wrapper.appendChild(field({
+          label: t('reports.supplierPurchasesPick'),
+          control: searchSelect({
+            items: pool.map((party) => ({
+              value: party.id,
+              label: party.name,
+              sub: division === 'consolidated' && party.division ? t(`divisions.${party.division}`) : '',
+            })),
+            value: current.id,
+            placeholder: t('reports.supplierPurchasesPick'),
+            title: t('reports.supplierPurchasesPick'),
+            searchPlaceholder: t('items.searchPlaceholder'),
+            onSelect: (value) => {
+              state.supplierPurchasesId = value;
+              state.supplierFrom = '';
+              state.supplierTo = '';
+              renderBody();
+            },
+          }).node,
+        }));
+        const r2 = supplierRange();
+        wrapper.appendChild(el('div', { class: 'period-bar__row period-bar__row--dates' },
+          field({
+            label: t('common.from'),
+            control: dateInput({
+              value: r2.from, allowClear: true,
+              onChange: (value) => { state.supplierFrom = value || ''; renderBody(); },
+            }),
+          }),
+          field({
+            label: t('common.to'),
+            control: dateInput({
+              value: r2.to, allowClear: true,
+              onChange: (value) => { state.supplierTo = value || ''; renderBody(); },
+            }),
+          })));
+      }
+      wrapper.appendChild(el('p', { class: 'muted' }, t('reports.supplierPurchasesNote')));
+    }
     if (report.meta && report.meta.basis) {
       wrapper.appendChild(el('p', { class: 'muted' }, t(`reports.basis.${report.meta.basis}`)));
     }
@@ -299,7 +378,7 @@ export async function render(ctx) {
         onClick: () => exportCsv(report, id === 'itemHistory'
           ? itemHistoryFileName(report.meta && report.meta.itemName, today(), 'csv')
           : `${id}-${effectivePeriod(id).from}-${effectivePeriod(id).to}.csv`,
-          report.meta && report.meta.itemName ? `${t(`reports.titles.${id}`)} — ${report.meta.itemName}` : ''),
+          report.meta && (report.meta.subjectName || report.meta.itemName) ? `${t(`reports.titles.${id}`)} — ${report.meta.subjectName || report.meta.itemName}` : ''),
       }),
       button({
         label: t('reports.document'),
@@ -374,7 +453,7 @@ export async function render(ctx) {
       title,
       subtitle: id === 'itemHistory'
         ? `${report.meta && report.meta.itemName ? `${report.meta.itemName} · ` : ''}${division === 'consolidated' ? t('common.allDivisions') : t(`divisions.${division}`)}`
-        : `${report.meta && report.meta.itemName ? `${report.meta.itemName} · ` : ''}${division === 'consolidated' ? t('common.allDivisions') : t(`divisions.${division}`)} · ${period.label}`,
+        : `${report.meta && (report.meta.subjectName || report.meta.itemName) ? `${report.meta.subjectName || report.meta.itemName} · ` : ''}${division === 'consolidated' ? t('common.allDivisions') : t(`divisions.${division}`)} · ${period.label}`,
       columns,
       rows,
       notes,
@@ -395,7 +474,7 @@ export async function render(ctx) {
           name: (title || t('reports.document')).slice(0, 31),
           titleBlock: {
             company: settings.public.businessName || t('app.printBrand'),
-            title: report.meta && report.meta.itemName ? `${title} — ${report.meta.itemName}` : title,
+            title: report.meta && (report.meta.subjectName || report.meta.itemName) ? `${title} — ${report.meta.subjectName || report.meta.itemName}` : title,
             period: period.label,
             generated: fmtDate(today()),
           },
@@ -505,7 +584,7 @@ export async function render(ctx) {
 
   const periodSelector = el('div', { class: 'period-bar' });
   let periodSummaryNode = null;
-  const SNAPSHOT_REPORTS = ['stockValuation', 'itemsWithoutCost', 'cheques', 'itemHistory'];
+  const SNAPSHOT_REPORTS = ['stockValuation', 'itemsWithoutCost', 'cheques', 'itemHistory', 'supplierPurchases'];
 
   function refreshPeriodSummary() {
     if (!periodSummaryNode) return;
@@ -529,7 +608,9 @@ export async function render(ctx) {
     // of now: a period selector above it would promise a filter it does not apply.
     if (SNAPSHOT_REPORTS.includes(state.openId)) {
       periodSelector.appendChild(el('p', { class: 'muted' },
-        state.openId === 'itemHistory' ? t('reports.itemHistoryAll') : t('reports.snapshotNow')));
+        state.openId === 'itemHistory' ? t('reports.itemHistoryAll')
+          : state.openId === 'supplierPurchases' ? effectivePeriod('supplierPurchases').label
+            : t('reports.snapshotNow')));
       return;
     }
     periodSelector.appendChild(el('div', { class: 'period-bar__row' },

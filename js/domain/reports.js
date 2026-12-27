@@ -6,7 +6,7 @@ import { computeDocumentTotals, computeAging, buildStatement, computePartyBalanc
 import { inRange, computeProfit, incomeStatement, netSalesByMonth } from './profit.js';
 import { divRoundHalfUp, mulDivRoundHalfUp } from './money.js';
 import { costPerBaseUnit, expiryReport as buildExpiryReport, replayStock, STOCK_EFFECT, sortDocuments } from './stock.js';
-import { toBaseQty3 } from './qty.js';
+import { toBaseQty3, fromBaseQty3, unitFactor } from './qty.js';
 import { todayFigures } from './treasury.js';
 import { chequeAlerts, isChequePayment, chequeStatusLabelKey } from './cheques.js';
 import { auditActionLabel, auditEntityLabel, auditSummaryLabel } from '../audit.js';
@@ -1327,10 +1327,131 @@ export function itemHistoryReport({ item, documents, parties, docCosts }) {
   };
 }
 
+/**
+ * «تقرير ملخص مشتريات المورد»: one row per item bought from ONE supplier in
+ * the period — net quantity (purchases minus purchase returns) and net money
+ * (after line/invoice discounts, returns and applied discount notices), with
+ * the grand money total at the bottom. The client reads it for the annual
+ * volume discount: how many tons/sacks/kilos exactly, and for how much.
+ * Feed quantities print in all three units from the same net base quantity;
+ * other divisions keep their base unit and the ton/kilo cells stay «—».
+ */
+export function supplierPurchasesSummaryReport({ supplier, items, documents, range, division }) {
+  const columns = [
+    { key: 'name', labelKey: 'reports.columns.item', type: 'text', printWidth: 2.5 },
+    { key: 'qty3', labelKey: 'reports.columns.netQty', type: 'qty', unitKey: 'unit', printWidth: 1.7 },
+    { key: 'tonQty3', labelKey: 'reports.columns.tonQty', type: 'qty', unitKey: 'tonUnit', printWidth: 1.4 },
+    { key: 'kiloQty3', labelKey: 'reports.columns.kiloQty', type: 'qty', unitKey: 'kiloUnit', printWidth: 1.5 },
+    // Wide enough for the full «إجمالي الفلوس الصافي» header on one printed
+    // line — at 1.9 it ran past the page edge in the PDF sample.
+    { key: 'money', labelKey: 'reports.columns.netMoney', type: 'money', total: true, printWidth: 2.45 },
+  ];
+  const empty = {
+    id: 'supplier-purchases', columns, rows: [], totals: { money: 0 },
+    meta: { supplierId: supplier ? supplier.id : '', supplierName: supplier ? supplier.name : '', subjectName: supplier ? supplier.name : '' },
+  };
+  if (!supplier) return empty;
+  const itemById = new Map((items || []).map((item) => [item.id, item]));
+  const byItem = new Map();
+  const rowFor = (item) => {
+    if (!byItem.has(item.id)) {
+      byItem.set(item.id, {
+        itemId: item.id, name: itemDisplayName(item), division: item.division,
+        unit: item.baseUnit, tonUnit: 'طن', kiloUnit: 'كيلو', qty3: 0, money: 0,
+      });
+    }
+    return byItem.get(item.id);
+  };
+  // Historical period, as in item/party profitability: a notice counts at
+  // what applied as of the period end, before a later return stranded it.
+  const creditApplied = purchaseCreditApplied({
+    documents, items, asOf: range && range.to ? range.to : undefined,
+  });
+  for (const document of documents || []) {
+    if (!document || document.deletedAt || document.status === 'draft') continue;
+    if (document.partyId !== supplier.id) continue;
+    if (division && division !== 'consolidated' && document.division !== division) continue;
+    if (!inRange(document.date, range)) continue;
+    const sign = document.type === 'purchase' ? 1
+      : document.type === 'purchaseReturn' ? -1
+        : document.type === 'purchaseCredit' ? 0 : null;
+    if (sign === null) continue;
+    for (const line of computeDocumentTotals(document).lines) {
+      const item = itemById.get(line.itemId);
+      if (!item) continue;
+      const row = rowFor(item);
+      if (document.type === 'purchaseCredit') {
+        // Applied discount notice: money off, no quantity moves.
+        const applied = ((creditApplied.get(document.id) || { lines: new Map() }).lines.get(line.index)) || 0;
+        row.money -= applied;
+        continue;
+      }
+      row.qty3 += sign * toBaseQty3(item, line.qty3 || 0, line.unit);
+      row.money += sign * line.netAfterInvoiceDiscount;
+    }
+  }
+  // The stranding correction, as in division profit: a return in this
+  // period trimming an earlier notice books the trim here (money back up
+  // by the trimmed discount), so January keeps its 800 and February reads
+  // -800 instead of both periods overshooting the whole book. A later
+  // purchase un-stranding one reverses symmetrically.
+  if (range && range.from) {
+    const deltas = purchaseCreditPeriodDelta({ documents, items, from: range.from, to: range.to });
+    for (const document of documents || []) {
+      if (!document || document.partyId !== supplier.id) continue;
+      if (division && division !== 'consolidated' && document.division !== division) continue;
+      const delta = deltas.get(document.id);
+      if (!delta) continue;
+      for (const line of computeDocumentTotals(document).lines) {
+        const change = delta.lines.get(line.index);
+        const item = itemById.get(line.itemId);
+        if (!change || !item) continue;
+        rowFor(item).money -= change.delta;
+      }
+    }
+  }
+  const rows = [...byItem.values()]
+    .filter((row) => row.qty3 !== 0 || row.money !== 0)
+    .map((row) => {
+      const item = itemById.get(row.itemId);
+      const feed = item && item.division === 'feed';
+      return {
+        ...row,
+        tonQty3: feed && unitFactor(item, 'طن') ? fromBaseQty3(item, row.qty3, 'طن') : null,
+        kiloQty3: feed && unitFactor(item, 'كيلو') ? fromBaseQty3(item, row.qty3, 'كيلو') : null,
+      };
+    })
+    .sort((a, b) => b.money - a.money || a.name.localeCompare(b.name));
+  return {
+    id: 'supplier-purchases',
+    columns,
+    rows,
+    totals: { money: rows.reduce((sum, row) => sum + row.money, 0) },
+    meta: { supplierId: supplier.id, supplierName: supplier.name, subjectName: supplier.name },
+  };
+}
+
+/**
+ * Default period for the supplier purchases summary: from the first purchase
+ * ever booked from this supplier (in scope) until today — the client reads
+ * the whole relationship for the annual discount, then narrows it himself.
+ */
+export function supplierPurchasesDefaultRange({ documents, supplierId, division, today }) {
+  let first = '';
+  for (const document of documents || []) {
+    if (!document || document.deletedAt || document.status === 'draft') continue;
+    if (document.type !== 'purchase' || document.partyId !== supplierId) continue;
+    if (division && division !== 'consolidated' && document.division !== division) continue;
+    if (document.date && (!first || document.date < first)) first = document.date;
+  }
+  return { from: first || today, to: today };
+}
+
 export const REPORT_TYPES = [
   'todaySummary',
   'sales',
   'purchases',
+  'supplierPurchases',
   'itemProfitability',
   'customerProfitability',
   'supplierProfitability',

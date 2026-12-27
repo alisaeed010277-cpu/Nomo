@@ -347,6 +347,24 @@
   min-width: 130px;
 }
 
+/* Phone: two date fields side by side must still show the full
+   DD/MM/YYYY value — trim the input padding, letter spacing and the
+   calendar button instead of shrinking the font (3.3.58 sample). */
+@media (max-width: 430px) {
+  .period-bar__row--dates .date-field {
+    gap: 6px;
+  }
+
+  .period-bar__row--dates .input--date {
+    padding-inline: 6px;
+    letter-spacing: 0;
+  }
+
+  .period-bar__row--dates .date-field__picker {
+    width: 40px;
+  }
+}
+
 .period-bar__label {
   font-size: var(--font-size-xs);
   color: var(--color-muted);

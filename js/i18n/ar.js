@@ -536,6 +536,8 @@ export const messages = {
     snapshotNow: 'لقطة حالية',
     itemHistoryAll: 'كل الحركات من أول ما دخل الصنف',
     itemHistoryPick: 'اختر الصنف',
+    supplierPurchasesPick: 'اختر المورد',
+    supplierPurchasesNote: 'الكمية والفلوس صافية بعد مرتجعات الشراء وخصم الفاتورة وإشعارات الخصم المطبقة. الفترة تبدأ من أول شراء من المورد ويمكن تغييرها.',
     itemHistory: {
       purchases: 'إجمالي المشتريات',
       sales: 'إجمالي المبيعات',
@@ -562,6 +564,7 @@ export const messages = {
     titles: {
       sales: 'المبيعات حسب الفترة',
       purchases: 'المشتريات حسب الفترة',
+      supplierPurchases: 'تقرير ملخص مشتريات المورد',
       itemProfitability: 'ربحية الأصناف',
       itemHistory: 'تاريخ الصنف',
       customerProfitability: 'ربحية العملاء',
@@ -594,6 +597,10 @@ export const messages = {
       item: 'الصنف',
       qtySold: 'الكمية المباعة',
       qty: 'الكمية',
+      netQty: 'الكمية الصافية',
+      tonQty: 'بالطن',
+      kiloQty: 'بالكيلو',
+      netMoney: 'إجمالي الفلوس الصافي',
       price: 'السعر',
       stockBalance: 'رصيد المخزون',
       revenue: 'الإيراد',
