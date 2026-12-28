@@ -2,7 +2,7 @@
 // table renderer can draw it, print it and export it as CSV.
 
 import { DIVISION_IDS, DOCUMENT_TYPE_ROLE, divisionSuffix, itemDisplayName } from '../config/divisions.js';
-import { computeDocumentTotals, computeAging, buildStatement, computePartyBalances, compareChronological, purchaseCreditApplied, purchaseCreditCogsShare, purchaseCreditPeriodDelta } from './ledger.js';
+import { computeDocumentTotals, computeAging, buildStatement, computePartyBalances, compareChronological, purchaseCreditApplied, purchaseCreditCogsShare, purchaseCreditPeriodDelta, localToday } from './ledger.js';
 import { inRange, computeProfit, incomeStatement, netSalesByMonth } from './profit.js';
 import { divRoundHalfUp, mulDivRoundHalfUp } from './money.js';
 import { costPerBaseUnit, expiryReport as buildExpiryReport, replayStock, STOCK_EFFECT, sortDocuments } from './stock.js';
@@ -1002,7 +1002,7 @@ export function chequesReport({ payments, parties, division, direction, status }
  */
 export function monthlyNetSales({ documents, division, months = 12, asOf }) {
   // The caller passes the device's local day; the fallback only keeps the function total.
-  const now = new Date(`${asOf || new Date().toISOString().slice(0, 10)}T00:00:00Z`);
+  const now = new Date(`${asOf || localToday()}T00:00:00Z`);
   const keys = [];
   for (let index = months - 1; index >= 0; index -= 1) {
     const date = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - index, 1));
@@ -1444,7 +1444,9 @@ export function supplierPurchasesDefaultRange({ documents, supplierId, division,
     if (division && division !== 'consolidated' && document.division !== division) continue;
     if (document.date && (!first || document.date < first)) first = document.date;
   }
-  return { from: first || today, to: today };
+  // A future-dated first purchase must not invert the range (from after to
+  // showed zero rows): the period then runs to that purchase itself.
+  return { from: first || today, to: first && first > today ? first : today };
 }
 
 export const REPORT_TYPES = [

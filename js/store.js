@@ -1014,6 +1014,39 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     return record;
   }
 
+  /**
+   * Atomic batch create: every record validates and lands in ONE
+   * transaction, or none does. Month posting of recurring expenses used to
+   * create one by one, so a failure mid-list left the first expenses saved
+   * and a second press duplicated them.
+   */
+  async function createMany(storeName, rows) {
+    await assertWritable();
+    const validator = STORE_VALIDATORS[storeName];
+    const records = (rows || []).map((data) => {
+      const cleaned = cleanRecordName(storeName, data);
+      if (validator) validator(cleaned);
+      return stampCreate(cleaned);
+    });
+    if (!records.length) return records;
+    await db.tx([storeName, 'outbox', 'auditLog'], 'readwrite', async (tx) => {
+      for (const record of records) {
+        await tx.put(storeName, record);
+        await tx.put('outbox', outboxRow(storeName, record, 'put'));
+        await auditInside(tx, {
+          action: 'create',
+          entity: storeName,
+          entityId: record.id,
+          division: record.division || record.scope || null,
+          summary: `${storeName}: ${record.name || record.number || record.id}`,
+        });
+      }
+    });
+    invalidate();
+    notifySaved();
+    return records;
+  }
+
   async function update(storeName, id, patch, options = {}) {
     await assertWritable();
     patch = cleanRecordName(storeName, patch);
@@ -1086,6 +1119,22 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
       }
     }
     const merged = stampUpdate(existing, patch);
+    if (storeName === 'payments' && !tombstoning
+      && existing.method === 'cheque' && existing.cheque
+      && ['bounced', 'cancelled', 'cleared'].includes(existing.cheque.status)) {
+      // A settled cheque is final paper: its method and amount can never be
+      // edited back into live cash (the editor offered exactly that, and a
+      // bounced cheque revived into the treasury). Note/date/paper details
+      // and the cheque screen's own status transitions still pass.
+      const statusTransition = merged.method === 'cheque' && merged.cheque
+        && merged.cheque.status !== existing.cheque.status;
+      if (merged.method !== 'cheque'
+        || Math.trunc(merged.amount || 0) !== Math.trunc(existing.amount || 0)
+        || Math.trunc(merged.discount || 0) !== Math.trunc(existing.discount || 0)
+        || (existing.cheque.status === 'bounced' && statusTransition)) {
+        throw new StoreError('validation.chequeLocked');
+      }
+    }
     if (storeName === 'items') {
       // Completing a missing conversion datum (empty -> value) stays allowed
       // even with movements; changing/clearing a recorded one — including a
@@ -1504,6 +1553,13 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
       await assertStockInsideTx(reader, restored, existing && !existing.deletedAt ? existing : null);
       await assertNoDuplicateItemLinesInsideTx(reader, restored);
       await assertPurchaseCreditInsideTx(reader, restored, existing && !existing.deletedAt ? existing : null);
+      // Same chronological guard as an ordinary edit: a restored purchase
+      // moved after the sale it covered must refuse, not starve it silently.
+      await assertTimelineInsideTx(reader, restored, existing && !existing.deletedAt ? existing : null, false);
+    }
+    if (storeName === 'payments') {
+      // A restored voucher may not point at a deleted/foreign invoice.
+      await assertAllocationsInsideTx(reader, restored);
     }
     if (storeName === 'parties' && existing && restored.division !== existing.division) {
       // Same division lock as an ordinary edit: a restored version from
@@ -1551,9 +1607,11 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     if (!body || typeof body !== 'object') throw new StoreError('validation.recordNotFound');
     const txStores = storeName === 'documents'
       ? [storeName, 'outbox', 'auditLog', 'items']
-      : storeName === 'items'
+      : storeName === 'payments'
         ? [storeName, 'outbox', 'auditLog', 'documents']
-        : storeName === 'parties'
+        : storeName === 'items'
+          ? [storeName, 'outbox', 'auditLog', 'documents']
+          : storeName === 'parties'
           ? [storeName, 'outbox', 'auditLog', 'documents', 'payments', 'openingBalances']
           : [storeName, 'outbox', 'auditLog'];
     const record = await db.tx(txStores, 'readwrite', async (tx) => {
@@ -2260,6 +2318,7 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     list,
     get,
     create,
+    createMany,
     update,
     remove,
     licenseLocked,

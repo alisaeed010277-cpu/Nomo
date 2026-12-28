@@ -570,6 +570,9 @@ async function runPendingDailyBackup() {
 
 async function maybeDailyBackup(store, backupDatabase) {
   if (state.mode !== 'real' || !backupDatabase) return;
+  // The daily file is a full data export: a member without exportData must
+  // not receive it just because the backup screen is hidden from him.
+  if (!can('exportData')) return;
   const lastBackupAt = await store.getMeta('lastBackupAt', null);
   if (shouldRunAutoBackup(lastBackupAt, today())) {
     await attemptAutoBackup(store, backupDatabase);
@@ -577,6 +580,7 @@ async function maybeDailyBackup(store, backupDatabase) {
 }
 
 export async function attemptAutoBackup(store, backupDatabase) {
+  if (!can('exportData')) return;
   try {
     const data = await store.db.readSnapshot(SYNCED_STORES);
     const file = buildBackupFile({ data, createdAt: new Date().toISOString(), schemaVersion: SCHEMA_VERSION });

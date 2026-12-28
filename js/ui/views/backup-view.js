@@ -74,6 +74,9 @@ export async function render(ctx) {
         const fileName = el('span', { class: 'file-picker__name' }, t('settings.noFileChosen'));
         input.addEventListener('change', () => {
           const file = input.files && input.files[0];
+          // Reset so picking the SAME file again (after a cancel or an
+          // error) fires change again instead of doing nothing.
+          input.value = '';
           if (!file) return;
           fileName.textContent = file.name;
           handleImportFile(ctx, file);
@@ -213,7 +216,13 @@ function reportImportResult(result, fallbackKey) {
 
 async function handleImportFile(ctx, file) {
   const { store } = ctx;
-  const text = await file.text();
+  let text;
+  try {
+    text = await file.text();
+  } catch {
+    toast(t('backup.importFailed'), { tone: 'danger' });
+    return;
+  }
   let parsed;
   try {
     parsed = JSON.parse(text);
@@ -254,11 +263,15 @@ async function handleImportFile(ctx, file) {
   } else if (!linkedWorkspaceId && validation.serverExport && validation.workspaceId) {
     body.appendChild(el('p', { class: 'muted' }, t('backup.foreignWorkspace')));
   }
+  // On a linked device the import MERGES — the button and the typed word
+  // say so, instead of threatening a replace that never happens.
+  const mergeOnly = Boolean(linkedWorkspaceId);
+  const confirmWord = t(mergeOnly ? 'backup.mergeWord' : 'backup.typeWord');
   let typed = '';
   body.appendChild(field({
     label: t('backup.typeToConfirm'),
     control: textInput({ onInput: (value) => { typed = value; } }),
-    hint: t('backup.typeWord'),
+    hint: confirmWord,
   }));
 
   const sheet = openSheet({
@@ -267,11 +280,11 @@ async function handleImportFile(ctx, file) {
     actions: [
       { label: t('common.cancel'), onClick: () => {} },
       {
-        label: t('backup.replaceAll'),
-        tone: 'danger',
+        label: t(mergeOnly ? 'backup.mergeAll' : 'backup.replaceAll'),
+        tone: mergeOnly ? 'primary' : 'danger',
         closeOnClick: false,
         onClick: async () => {
-          if (typed.trim() !== t('backup.typeWord')) {
+          if (typed.trim() !== confirmWord) {
             sheet.showError(t('backup.typeMismatch'));
             return;
           }
@@ -299,6 +312,8 @@ async function handleImportFile(ctx, file) {
             }
             reportImportResult(result, 'backup.imported');
             sheet.close();
+            if (ctx.app && ctx.app.reloadSettings) await ctx.app.reloadSettings();
+            if (ctx.app && ctx.app.engine) ctx.app.engine.noteChange();
             ctx.rerender();
           } catch (error) {
             // Never show the browser's raw English (e.g. an IndexedDB closing
@@ -352,6 +367,8 @@ async function restoreSnapshot(ctx, backupDb, snapshot) {
   }).catch(() => ({ ok: false, errors: ['backup.importFailed'] }));
   if (full.ok) {
     reportImportResult(full, 'backup.restored');
+    if (ctx.app && ctx.app.reloadSettings) await ctx.app.reloadSettings();
+    if (ctx.app && ctx.app.engine) ctx.app.engine.noteChange();
     ctx.rerender();
   } else {
     toast(t(full.errors[0] || 'backup.importFailed'), { tone: 'danger' });

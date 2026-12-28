@@ -103,7 +103,8 @@ export function guardClick(node, onClick) {
       // here; swallowing made a refused delete/action look like nothing
       // happened. Handlers that already toast must not rethrow.
       const key = error && error.code;
-      toast(key && t(key) !== key ? t(key) : t('common.saveFailed'),
+      const params = (error && error.details && error.details.params) || {};
+      toast(key && t(key, params) !== key ? t(key, params) : t('common.saveFailed'),
         { tone: 'danger', duration: 8000 });
     } finally {
       busy = false;
@@ -157,7 +158,7 @@ function digitsOnly(text, max) {
  * Numeric input: blank by default, decimal keypad, thousands separators while typing,
  * select all on focus. onChange receives an integer in the given scale (piasters or qty3).
  */
-export function numberInput({ value, onChange, scale = 2, placeholder, id, onEnter, autofocus }) {
+export function numberInput({ value, onChange, scale = 2, placeholder, id, onEnter, autofocus, disabled }) {
   const input = el('input', {
     class: 'input input--number',
     type: 'text',
@@ -167,6 +168,7 @@ export function numberInput({ value, onChange, scale = 2, placeholder, id, onEnt
     id,
     placeholder: placeholder || '',
     value: displayFromScaled(value, scale),
+    disabled,
   });
   const emit = (raw) => {
     const parsed = parseScaled(raw, scale);
@@ -540,9 +542,11 @@ export function segmented({ options, value, onChange }) {
     const node = el('button', {
       type: 'button',
       role: 'tab',
+      disabled: option.disabled || undefined,
       'aria-selected': option.value === value ? 'true' : 'false',
       class: `segmented__item${option.value === value ? ' segmented__item--active' : ''}`,
       onClick: () => {
+        if (option.disabled) return;
         const changed = option.value !== current;
         current = option.value;
         paint(option.value);
@@ -742,11 +746,14 @@ export function dateInput({ value, onChange, id, placeholder, onEnter, disabled,
     // Compare in one shape: iso is null while typing a partial date and
     // lastIso is '', so `iso !== lastIso` fired onChange(null) on EVERY
     // keystroke (F-18). A partial date now reports null once, when the
-    // previous complete value is actually lost.
+    // previous complete value is actually lost — flagged partial, so a
+    // caller that re-renders around the field can leave the typing alone
+    // instead of rebuilding (and unfocusing) the field on the first
+    // Backspace. An emptied field reports cleared instead.
     const nextIso = iso || '';
     if (nextIso !== lastIso) {
       lastIso = nextIso;
-      if (onChange) onChange(iso);
+      if (onChange) onChange(iso, { partial: !iso && clean.length > 0, cleared: !iso && clean.length === 0 });
     }
     picker.native.value = lastIso;
     return iso;

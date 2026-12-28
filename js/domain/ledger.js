@@ -12,6 +12,13 @@ import { chequeCountsForParty, chequeStatus, isChequePayment, isImmediateMethod,
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+/** The device's local calendar day (never the UTC day, which lags Cairo). */
+export function localToday() {
+  const now = new Date();
+  const local = new Date(now.getTime() - now.getTimezoneOffset() * 60000);
+  return local.toISOString().slice(0, 10);
+}
+
 /** Date, then creation instant, then insertion sequence: a stable chronology. */
 export function compareChronological(a, b) {
   if (a.date !== b.date) return a.date < b.date ? -1 : 1;
@@ -756,11 +763,11 @@ export function planBulkAllocationRepair({ parties, documents, payments, opening
 }
 
 export function computeAging({ partyId, role, documents, payments, openingBalances, asOf, items: itemRows, partyDivision }, options = {}) {
-  const asOfTime = new Date(`${asOf || new Date().toISOString().slice(0, 10)}T00:00:00Z`).getTime();
+  const asOfTime = new Date(`${asOf || localToday()}T00:00:00Z`).getTime();
   const mode = normaliseChequeMode(options.chequeBalanceAt);
   const type = role === 'supplier' ? 'purchase' : 'sale';
   const items = [];
-  const asOfDate = String(asOf || new Date().toISOString().slice(0, 10));
+  const asOfDate = String(asOf || localToday());
   // Whole-party reading, division attribution: allocations and credit
   // documents are read across every division of the party (a voucher or a
   // return booked in one division settles an invoice booked in another),

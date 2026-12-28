@@ -147,9 +147,12 @@
 }
 
 @media print {
+  /* The page image is a full A4 sheet; inside the @page margins it must
+     scale to the printable area (182x269mm), or every sheet overflows
+     into a clipped/blank extra page. */
   .print-document__page {
-    width: 210mm;
-    height: 297mm;
+    width: 182mm;
+    height: 269mm;
     margin: 0;
     border: 0;
     box-shadow: none;

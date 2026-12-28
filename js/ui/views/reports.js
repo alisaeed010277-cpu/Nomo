@@ -277,14 +277,20 @@ export async function render(ctx) {
             label: t('common.from'),
             control: dateInput({
               value: r2.from, allowClear: true,
-              onChange: (value) => { state.supplierFrom = value || ''; renderBody(); },
+              onChange: (value, meta) => {
+                if (meta && meta.partial) return; // still typing: never rebuild the field
+                state.supplierFrom = value || ''; renderBody();
+              },
             }),
           }),
           field({
             label: t('common.to'),
             control: dateInput({
               value: r2.to, allowClear: true,
-              onChange: (value) => { state.supplierTo = value || ''; renderBody(); },
+              onChange: (value, meta) => {
+                if (meta && meta.partial) return;
+                state.supplierTo = value || ''; renderBody();
+              },
             }),
           })));
       }

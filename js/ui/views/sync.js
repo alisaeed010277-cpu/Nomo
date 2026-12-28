@@ -265,7 +265,7 @@ export async function render(ctx) {
 
   const adminRows = el('div', { class: 'stack' });
   if (owner) adminRows.appendChild(listRow({ title: t('sync.devicesTitle'), subtitle: t('sync.devicesSubtitle'), onClick: () => navigate('consolidated', 'devices') }));
-  adminRows.appendChild(listRow({ title: t('nav.conflicts'), subtitle: t('sync.conflictsSubtitle'), onClick: () => navigate('consolidated', 'conflicts') }));
+  if (owner) adminRows.appendChild(listRow({ title: t('nav.conflicts'), subtitle: t('sync.conflictsSubtitle'), onClick: () => navigate('consolidated', 'conflicts') }));
   if (rejected > 0 || verifyPending > 0) {
     // Verification markers alone must not read «0 rejected»: the row exists
     // because something still needs the member's eye, so it says what.
@@ -310,13 +310,24 @@ export async function render(ctx) {
     button({
       label: t('sync.unlink'),
       tone: 'danger',
-      onClick: () => {
-        if (queueUnknown && !revoked) {
+      onClick: async () => {
+        // Re-read the queue at click time: the render-time counts go stale
+        // when another tab (or a late save) queues changes behind this screen.
+        let freshPending = pending;
+        let freshRejected = rejected;
+        let freshVerify = verifyPending;
+        try {
+          [freshPending, freshRejected] = await Promise.all([pendingCount(store.db), rejectedCount(store.db)]);
+          freshVerify = (await listDiscardVerify(store.db)).length;
+        } catch {
+          freshPending = null;
+        }
+        if ((queueUnknown || freshPending === null) && !revoked) {
           toast(t('sync.queueUnknown'), { tone: 'error' });
           return;
         }
-        if (!revoked && (pending > 0 || rejected > 0 || verifyPending > 0)) {
-          toast(t('sync.unlinkBlocked', { count: digits(pending + rejected + verifyPending) }), { tone: 'error' });
+        if (!revoked && (freshPending > 0 || freshRejected > 0 || freshVerify > 0)) {
+          toast(t('sync.unlinkBlocked', { count: digits(freshPending + freshRejected + freshVerify) }), { tone: 'error' });
           return;
         }
         confirmSheet({

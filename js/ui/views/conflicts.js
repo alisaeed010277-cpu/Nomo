@@ -62,6 +62,12 @@ export async function render(ctx) {
     response = await api.listConflicts(session.token);
   } catch (error) {
     holder.replaceChildren();
+    if (error instanceof api.SyncHttpError && error.status === 403) {
+      // Owner-only on the server: name it, never dress it as a network error
+      // with a retry that can never succeed.
+      holder.appendChild(emptyState({ title: t('conflicts.ownerOnlyTitle'), hint: t('conflicts.ownerOnlyHint') }));
+      return;
+    }
     if (error instanceof api.SyncHttpError && error.status === 401) {
       holder.appendChild(emptyState({
         title: t('sync.devicesLoginTitle'),

@@ -542,17 +542,17 @@ async function openPostMonthSheet(ctx, { templates, settings }) {
           if (!(await confirmNegativeTreasury(store, chosen.map((selection) => ({
             accountId: selection.template.accountId, amount: selection.amount,
           }))))) return;
-          for (const selection of chosen) {
-            await store.create('expenses', {
-              scope: selection.template.scope,
-              category: selection.template.category,
-              amount: selection.amount,
-              date: `${month}-${String(Math.min(28, selection.template.dayOfMonth || 1)).padStart(2, '0')}`,
-              accountId: selection.template.accountId,
-              note: t('expenses.fromTemplate'),
-              recurringTemplateId: selection.template.id,
-            });
-          }
+          // One atomic write: a failure mid-list must not leave half the
+          // month posted for a second press to duplicate.
+          await store.createMany('expenses', chosen.map((selection) => ({
+            scope: selection.template.scope,
+            category: selection.template.category,
+            amount: selection.amount,
+            date: `${month}-${String(Math.min(28, selection.template.dayOfMonth || 1)).padStart(2, '0')}`,
+            accountId: selection.template.accountId,
+            note: t('expenses.fromTemplate'),
+            recurringTemplateId: selection.template.id,
+          })));
           toast(t('expenses.posted', { count: digits(chosen.length) }), { tone: 'success' });
           sheet.close();
           ctx.rerender();

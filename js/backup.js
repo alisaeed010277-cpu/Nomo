@@ -780,6 +780,10 @@ export async function importBackup({ dbAccess, store, backupDatabase, parsed, us
     }
   });
   store.invalidate();
+  // Announce the write like every other business write: without pt:saved
+  // the sync engine never queued a push and the status badge kept saying
+  // «متزامن» over records that had not reached the server.
+  if (store && typeof store.notifySaved === 'function') store.notifySaved();
   // Derived stores are a cache rebuilt from the source stores; if that rebuild
   // hiccups the import itself has already committed and must not read as failed.
   try {

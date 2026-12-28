@@ -30,6 +30,13 @@ const KIND_LABEL = {
   customerOut: 'payments.kindCustomerOut',
   supplierIn: 'payments.kindSupplierIn',
 };
+// A bounced/cancelled cheque settles nothing: it stays listed for the
+// record but never counts in the summary line or the Excel totals.
+export function deadCheque(payment) {
+  return Boolean(payment && payment.method === 'cheque' && payment.cheque
+    && ['bounced', 'cancelled'].includes(payment.cheque.status));
+}
+
 export function paymentKindLabel(payment) {
   return t(KIND_LABEL[paymentKind(payment)] || 'payments.in');
 }
@@ -125,9 +132,10 @@ export async function render(ctx) {
       },
     }));
     if (rows.length) {
-      const inTotal = rows.filter((row) => row.direction === 'in')
+      const counted = rows.filter((row) => !deadCheque(row));
+      const inTotal = counted.filter((row) => row.direction === 'in')
         .reduce((sum, row) => sum + Math.trunc(row.amount || 0), 0);
-      const outTotal = rows.filter((row) => row.direction === 'out')
+      const outTotal = counted.filter((row) => row.direction === 'out')
         .reduce((sum, row) => sum + Math.trunc(row.amount || 0), 0);
       listNode.appendChild(el('p', { class: 'muted' }, t('payments.summaryLine', {
         count: digits(rows.length), inTotal: money(inTotal), outTotal: money(outTotal),
@@ -176,8 +184,10 @@ export async function render(ctx) {
             }),
             totals: [
               t('common.total'), '', '', '', '',
-              rows.reduce((sum, row) => sum + (row.direction === 'in' ? 1 : -1) * Math.trunc(row.amount || 0), 0),
-              rows.reduce((sum, row) => sum + Math.trunc(row.discount || 0), 0),
+              rows.filter((row) => !deadCheque(row))
+                .reduce((sum, row) => sum + (row.direction === 'in' ? 1 : -1) * Math.trunc(row.amount || 0), 0),
+              rows.filter((row) => !deadCheque(row))
+                .reduce((sum, row) => sum + Math.trunc(row.discount || 0), 0),
               '',
             ],
           });
@@ -300,6 +310,10 @@ export async function openPaymentSheet(ctx, { division, partyId, direction, role
       cheque: { number: '', bankName: '', dueDate: '' },
     };
   const settles = () => paymentSettles(draft);
+  // A settled cheque (bounced/cancelled/cleared) is final paper: method and
+  // amount are locked in the editor exactly as the store refuses them.
+  const chequeLocked = Boolean(isEdit && payment.method === 'cheque' && payment.cheque
+    && ['bounced', 'cancelled', 'cleared'].includes(payment.cheque.status));
   const body = el('div', { class: 'stack' });
   const allocationsNode = el('div', { class: 'stack' });
   let allocationSummary = null;
@@ -469,9 +483,13 @@ export async function openPaymentSheet(ctx, { division, partyId, direction, role
   const renderMethod = () => {
     clear(methodNode);
     methodNode.appendChild(segmented({
-      options: PAYMENT_METHODS.map((method) => ({ value: method, label: t(`payments.methods.${method}`) })),
+      options: PAYMENT_METHODS.map((method) => ({
+        value: method, label: t(`payments.methods.${method}`),
+        disabled: chequeLocked && method !== draft.method,
+      })),
       value: draft.method,
       onChange: (value) => {
+        if (chequeLocked) return;
         draft.method = value;
         draft.accountId = null;
         renderMethod();
@@ -537,8 +555,25 @@ export async function openPaymentSheet(ctx, { division, partyId, direction, role
     // at what the invoice itself can absorb.
     const open = aging.items.filter((item) => item.kind === 'document')
       .map((item) => ({ ...item, remaining: item.grossRemaining ?? item.remaining }));
+    // Invoices this voucher already allocates to stay visible even when the
+    // aging reading no longer lists them (a return covered the invoice, or
+    // it is future-dated): opening the editor used to wipe those allocations
+    // silently on save. Their cap is at least the allocated amount, so
+    // keeping them is always allowed; raising beyond it is not invented.
+    const allocatedInvoices = [];
+    for (const row of draft.allocations) {
+      if (!row || !row.documentId || open.some((item) => item.documentId === row.documentId)) continue;
+      const document = dataset.documents.find((entry) => entry.id === row.documentId);
+      if (!document || document.deletedAt) continue;
+      allocatedInvoices.push({
+        documentId: document.id,
+        number: document.number,
+        dueDate: document.dueDate || document.date,
+        remaining: Math.max(0, Math.trunc(row.amount || 0)),
+      });
+    }
+    open.push(...allocatedInvoices);
     if (open.length === 0) {
-      draft.allocations = [];
       allocationsNode.appendChild(el('p', { class: 'muted' }, t('payments.noOpenInvoices')));
       return;
     }
@@ -590,6 +625,7 @@ export async function openPaymentSheet(ctx, { division, partyId, direction, role
       control: numberInput({
         value: draft.amount,
         scale: 2,
+        disabled: chequeLocked,
         onChange: (value) => {
           draft.amount = value || 0;
           // The cap just moved; an old clipping warning no longer describes it.
@@ -607,7 +643,7 @@ export async function openPaymentSheet(ctx, { division, partyId, direction, role
       amountField,
       field({
         label: t('payments.discount'),
-        control: numberInput({ value: draft.discount, scale: 2, onChange: (value) => { draft.discount = value || 0; allocationCapWarning = ''; if (!allocationTouched) renderAllocations(); else renderAllocationSummary(); } }),
+        control: numberInput({ value: draft.discount, scale: 2, disabled: chequeLocked, onChange: (value) => { draft.discount = value || 0; allocationCapWarning = ''; if (!allocationTouched) renderAllocations(); else renderAllocationSummary(); } }),
         hint: t('payments.discountHint'),
       })));
   };

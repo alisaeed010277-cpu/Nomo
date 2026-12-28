@@ -97,7 +97,11 @@ export async function listPending(db) {
     if (String(row.at || '') < existing.firstAt) existing.firstAt = row.at || '';
   }
   return [...groups.values()]
-    .sort((left, right) => (left.firstAt < right.firstAt ? -1 : left.firstAt > right.firstAt ? 1 : 0))
+    .sort((left, right) => {
+      const rank = pendingRank(left.latest) - pendingRank(right.latest);
+      if (rank) return rank;
+      return left.firstAt < right.firstAt ? -1 : left.firstAt > right.firstAt ? 1 : 0;
+    })
     .map((group) => {
       // A queue written before the one-row-per-record rule can hold older
       // duplicate rows under other keys. Name them on the row that gets
@@ -229,6 +233,25 @@ export async function discardAllRejected(db) {
     discarded = removed.length;
   });
   return discarded;
+}
+
+/**
+ * Dependency rank for the push queue itself, so a batch boundary can never
+ * split children from parents the wrong way: reference puts first (settings,
+ * accounts, parties, items, opening balances), then child deletes
+ * (payments/documents/expenses/transfers — a rollback tombstoning more than
+ * one batch used to send party/item deletes first and bounce them
+ * delete-has-movements while their documents waited in batch two), then
+ * child puts, then reference deletes last.
+ */
+function pendingRank(row) {
+  const store = row && row.store;
+  const isDelete = Boolean(row && (row.op === 'delete' || (row.body && row.body.deletedAt)));
+  const reference = ['settings', 'accounts', 'parties', 'items'].includes(store);
+  if (!isDelete && reference) return RETRY_RANK[store] ?? 0;
+  if (isDelete && !reference) return 10 + (20 - (RETRY_RANK[store] ?? 10));
+  if (!isDelete) return 40 + (RETRY_RANK[store] ?? 10);
+  return 80 + (20 - (RETRY_RANK[store] ?? 10));
 }
 
 /**

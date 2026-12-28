@@ -38,10 +38,6 @@ function typeLabel(type) {
   return t(TYPE_LABEL[type] || type);
 }
 
-function documentSignForBalance(document) {
-  return ['sale', 'purchase'].includes(document.type) ? 1 : -1;
-}
-
 /** The button names what it creates: a sales list makes a sales invoice, not a «مستند». */
 const NEW_DOCUMENT_KEY = {
   sale: 'documents.newSale',
@@ -175,7 +171,11 @@ export async function renderList(ctx, { types, listKey = 'sales' }) {
         if (column.key === 'remaining') {
           const totals = computeDocumentTotals(document);
           const remaining = totals.total - Math.trunc(document.paidNow || 0) - (allocatedByDoc.get(document.id) || 0);
-          return remaining > 0 ? chip(money(remaining), 'negative') : chip(t('documents.paid'), 'positive');
+          if (remaining <= 0) return chip(t('documents.paid'), 'positive');
+          // A return/compensation remainder is credit owed TO the party,
+          // not a debt: never the red debt badge.
+          const creditSide = !['sale', 'purchase'].includes(document.type);
+          return chip(money(remaining), creditSide ? 'neutral' : 'negative');
         }
         return document[column.key];
       },
@@ -191,10 +191,11 @@ export async function renderList(ctx, { types, listKey = 'sales' }) {
         },
       }));
     }
+    // The list summary reads like the Excel total under it: a returns list
+    // totals its returns positively, never a negative «إجمالي المرتجعات».
     const totals = rows.reduce((acc, document) => {
       const docTotals = computeDocumentTotals(document);
-      const sign = documentSignForBalance(document);
-      acc.total += docTotals.total * sign;
+      acc.total += docTotals.total;
       acc.count += 1;
       return acc;
     }, { total: 0, count: 0 });
@@ -532,12 +533,20 @@ async function openEditorInner(ctx, { type, existing, division, reuseHistoryEntr
         placeholder: t('documents.chooseItem'),
         title: t('documents.item'),
         onSelect: (value, meta) => {
+          const previousItemId = line.itemId;
           line.itemId = value;
           const chosen = items.find((row) => row.id === value);
           if (chosen) {
             line.unit = chosen.baseUnit;
             const price = isPurchaseSide ? (lastPurchasePrice(chosen) || chosen.defaultCost) : chosen.defaultSalePrice;
-            if (price && (!line.unitPrice || autoPriced.get(line) === line.unitPrice)) {
+            if (previousItemId && previousItemId !== value) {
+              // A different item never inherits the old item's price — not
+              // even a price typed by hand for the old item, and not on a
+              // line loaded from a saved invoice (never in autoPriced).
+              line.unitPrice = price || null;
+              if (price) autoPriced.set(line, price);
+              else autoPriced.delete(line);
+            } else if (price && (!line.unitPrice || autoPriced.get(line) === line.unitPrice)) {
               line.unitPrice = price;
               autoPriced.set(line, price);
             }
@@ -637,7 +646,7 @@ async function openEditorInner(ctx, { type, existing, division, reuseHistoryEntr
           // field that would silently be ignored. Undated stock is real stock
           // and must never read as «no stock» (3.3.11 live defect).
           const hint = saleExpiryHint(hintStock.expiry, item.id);
-          const expired = hint.nearest && hint.nearest < new Date().toISOString().slice(0, 10);
+          const expired = hint.nearest && hint.nearest < today();
           const text = hint.kind === 'dated'
             ? t(expired ? 'documents.expiredOnHand' : 'documents.nearestExpiry', { expiry: monthText(hint.nearest) })
               + (hint.undatedQty3 > 0 ? ` · ${t('documents.alsoUndatedStock')}` : '')
@@ -710,7 +719,7 @@ async function openEditorInner(ctx, { type, existing, division, reuseHistoryEntr
           },
         }),
       })),
-    isPurchaseSide || docType === 'sale'
+    ['sale', 'purchase', 'saleReturn', 'purchaseReturn'].includes(docType)
       ? el('div', { class: 'grid-2' },
         field({
           label: t('documents.dueDate'),
@@ -1129,9 +1138,7 @@ export async function renderDetail(ctx) {
           }
           toast(t('documents.deleted', { noun: noun(document.type) }), { tone: 'success' });
           // back to the list the document came from, not always to sales
-          navigate(document.type === 'purchase' ? 'purchases'
-            : (document.type === 'saleReturn' || document.type === 'purchaseReturn') ? 'returns'
-              : 'sales');
+          navigate(listViewFor(document.type));
         },
       }),
     ),
