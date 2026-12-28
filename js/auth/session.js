@@ -79,6 +79,75 @@ export function getSession() {
   return session;
 }
 
+/* ---------------------------------------------------------- login input */
+
+/**
+ * The server's username rule, mirrored on the screen: English letters,
+ * digits and . _ @ - only, 3 to 40 characters. Checking here means an
+ * Arabic or spaced username is refused with a clear message BEFORE it
+ * reaches the server, where it would count as a failed login attempt and
+ * feed the lockout throttle (the 28 Dec client lockout: 6 of 7 failures
+ * were username format, never the PIN).
+ */
+export function isValidUsername(value) {
+  const text = String(value || '').trim();
+  return text.length >= 3 && text.length <= 40 && /^[A-Za-z0-9._@-]+$/.test(text);
+}
+
+/** Arabic-Indic and Eastern Arabic digits typed in a PIN become Western. */
+export function normalizePinDigits(value) {
+  return String(value || '')
+    .replace(/[٠-٩]/g, (digit) => String(digit.charCodeAt(0) - 0x0660))
+    .replace(/[۰-۹]/g, (digit) => String(digit.charCodeAt(0) - 0x06f0));
+}
+
+/**
+ * The username this device already knows from its stored (possibly
+ * expired) session, so the re-login screen opens filled instead of asking
+ * the owner to recall an English username created days earlier on another
+ * device. The display name is never a substitute: it is Arabic free text
+ * and the server refuses it as a username.
+ */
+export function savedLoginUsername(stored) {
+  const username = stored && typeof stored.username === 'string' ? stored.username.trim() : '';
+  return isValidUsername(username) ? username : '';
+}
+
+/**
+ * Every refusal the login/setup/change-PIN screens can receive, named in
+ * Arabic with its reason. login-failed deliberately does not say which of
+ * username or PIN was wrong (the server does not either), but it says
+ * exactly that instead of the old generic «رفض الخادم الطلب (login-failed)».
+ * Returns null for codes with no login meaning; the caller falls back.
+ */
+export function loginErrorMessage(error) {
+  if (!error || !error.code) return null;
+  switch (error.code) {
+    case 'login-failed': return { key: 'sync.errorLoginFailed' };
+    case 'invalid-username': return { key: 'sync.errorUsername' };
+    case 'too-many-attempts': {
+      const seconds = error.payload && Number(error.payload.retryAfterSeconds);
+      return Number.isFinite(seconds) && seconds > 0
+        ? { key: 'sync.loginWait', params: { seconds: String(Math.ceil(seconds)) } }
+        : { key: 'sync.errorTooMany' };
+    }
+    case 'too-many-devices': return { key: 'sync.errorTooManyDevices' };
+    case 'device-revoked': return { key: 'sync.errorRevoked' };
+    case 'wrong-pin': return { key: 'sync.wrongPinCurrent' };
+    case 'pin-too-short': return { key: 'sync.pinTooShort' };
+    case 'pin-unchanged': return { key: 'sync.pinUnchanged' };
+    case 'bad-setup-key': return { key: 'sync.errorSetupKey' };
+    case 'already-set-up': return { key: 'sync.errorAlreadySetUp' };
+    case 'username-taken': return { key: 'sync.errorUsernameTaken' };
+    case 'client-too-old': return { key: 'sync.errorClientTooOld' };
+    case 'timeout': return { key: 'sync.errorTimeout' };
+    case 'network':
+    case 'no-server':
+    case 'unhealthy': return { key: 'sync.errorNetwork' };
+    default: return null;
+  }
+}
+
 export function isLinked() {
   return Boolean(session && session.workspaceId);
 }

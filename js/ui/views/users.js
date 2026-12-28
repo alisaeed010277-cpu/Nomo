@@ -5,7 +5,7 @@
 import { el, card, pageHeader, emptyState, button, inlineError, field, textInput, listRow } from '../components.js';
 import { t } from '../../i18n/ar.js';
 import * as api from '../../sync/api.js';
-import { getSession } from '../../auth/session.js';
+import { getSession, isValidUsername, normalizePinDigits } from '../../auth/session.js';
 import { openSheet, confirmSheet } from '../sheet.js';
 import { toast } from '../toast.js';
 import { dateTime, digits } from '../format.js';
@@ -129,11 +129,11 @@ function pinFields() {
 }
 
 function validatePin({ values, errorNode }) {
-  if (!values.pin || values.pin.length < 6) {
+  if (!values.pin || normalizePinDigits(values.pin).length < 6) {
     errorNode.replaceChildren(inlineError(t('users.pinTooShort')));
     return false;
   }
-  if (values.pin !== values.confirm) {
+  if (normalizePinDigits(values.pin) !== normalizePinDigits(values.confirm)) {
     errorNode.replaceChildren(inlineError(t('users.pinMismatch')));
     return false;
   }
@@ -168,13 +168,17 @@ function openAddUser({ ctx, limit }) {
             sheet.showError(t('users.nameRequired'));
             return;
           }
+          if (!isValidUsername(display.username)) {
+            sheet.showError(t('users.usernameInvalid'));
+            return;
+          }
           if (!validatePin(pin)) { sheet.showError(pin.errorNode.textContent); return; }
           try {
             const session = getSession();
             await api.createUser({
               displayName: display.name.trim(),
               username: display.username.trim(),
-              pin: pin.values.pin,
+              pin: normalizePinDigits(pin.values.pin),
             }, session.token);
             toast(t('users.created'), { tone: 'success' });
             sheet.close();
@@ -204,7 +208,7 @@ function openResetPin({ ctx, user, token }) {
         onClick: async () => {
           if (!validatePin(pin)) { sheet.showError(pin.errorNode.textContent); return; }
           try {
-            await api.updateUser(user.id, { pin: pin.values.pin }, token);
+            await api.updateUser(user.id, { pin: normalizePinDigits(pin.values.pin) }, token);
             toast(t('users.pinReset'), { tone: 'success' });
             sheet.close();
             ctx.rerender();

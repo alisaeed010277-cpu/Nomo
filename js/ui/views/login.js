@@ -14,6 +14,7 @@ import {
   nextQuickUnlockLock,
   pendingSessionFromLogin, loginLanding, commitPendingLogin, commitSetupSession,
   rememberPendingLoginDevice, pendingLoginDeviceId, SESSION_KEY,
+  isValidUsername, normalizePinDigits, savedLoginUsername, loginErrorMessage,
 } from '../../auth/session.js';
 import { toast } from '../toast.js';
 import { openBackupDatabase, saveSnapshot, buildBackupFile, downloadText, backupFileName, validateBackupFile, checksumOf } from '../../backup.js';
@@ -239,8 +240,9 @@ export function openSetupFlow({ db, store, engine, session, onDone, onCancel }) 
       const fail = (message) => errorNode.appendChild(inlineError(message));
       if (!state.setupKey.trim()) return fail(t('sync.setupKeyRequired'));
       if (!state.username.trim()) return fail(t('sync.usernameRequired'));
-      if (state.pin.length < 6) return fail(t('sync.pinTooShort'));
-      if (state.pin !== state.pin2) return fail(t('sync.pinMismatch'));
+      if (!isValidUsername(state.username)) return fail(t('sync.errorUsername'));
+      if (normalizePinDigits(state.pin).length < 6) return fail(t('sync.pinTooShort'));
+      if (normalizePinDigits(state.pin) !== normalizePinDigits(state.pin2)) return fail(t('sync.pinMismatch'));
       const persisted = await persistBase(db, state.base);
       if (!persisted.ok) return fail(t('sync.serverInvalid'));
       start.disabled = true;
@@ -257,7 +259,7 @@ export function openSetupFlow({ db, store, engine, session, onDone, onCancel }) 
           setupKey: state.setupKey.trim(),
           username: state.username.trim(),
           displayName: state.displayName.trim() || state.username.trim(),
-          pin: state.pin,
+          pin: normalizePinDigits(state.pin),
           deviceId: (await store.getMeta('deviceId', null)) || session.deviceId,
           deviceLabel: state.label.trim() || t('sync.deviceLabelDefault'),
         });
@@ -341,15 +343,8 @@ async function snapshotBeforeSetup(db) {
 function describeError(error) {
   if (!error) return t('sync.errorUnknown');
   if (error instanceof api.SyncHttpError) {
-    if (error.code === 'bad-setup-key') return t('sync.errorSetupKey');
-    if (error.code === 'already-set-up') return t('sync.errorAlreadySetUp');
-    if (error.code === 'invalid-username') return t('sync.errorUsername');
-    if (error.code === 'pin-too-short') return t('sync.pinTooShort');
-    if (error.code === 'too-many-attempts') return t('sync.errorTooMany');
-    if (error.code === 'device-revoked') return t('sync.errorRevoked');
-    if (error.code === 'wrong-pin') return t('sync.wrongPin');
-    if (error.code === 'pin-unchanged') return t('sync.pinUnchanged');
-    if (error.code === 'timeout') return t('sync.errorTimeout');
+    const named = loginErrorMessage(error);
+    if (named) return t(named.key, named.params);
     if (error.isNetwork) return t('sync.errorNetwork');
     return t('sync.errorServer', { code: error.code });
   }
@@ -509,12 +504,21 @@ export function openDeviceLogin({ db, store, engine, onDone, onCancel, reason })
     title: t('sync.loginTitle'),
     subtitle: reason === 'expired' ? t('sync.loginExpiredHint') : t('sync.loginSubtitle'),
   });
-  const state = { username: '', pin: '', label: '' };
+  // Re-login after an expiry: this device already knows its username (and
+  // device label) from the stored session, so the screen opens filled and
+  // only the PIN is asked for. A fresh additional device has no saved
+  // session and starts empty, with the format hint visible either way.
+  const saved = getSession();
+  const state = {
+    username: savedLoginUsername(saved),
+    pin: '',
+    label: (saved && saved.deviceLabel) || '',
+  };
   const errorNode = el('div', {});
-  const usernameInput = textInput({ value: '', dir: 'ltr', onInput: (value) => { state.username = value; } });
+  const usernameInput = textInput({ value: state.username, dir: 'ltr', onInput: (value) => { state.username = value; } });
   const pinInput = passwordInput({ value: '', onInput: (value) => { state.pin = value; } });
-  const labelInput = textInput({ value: '', onInput: (value) => { state.label = value; } });
-  overlay.body.appendChild(field({ label: t('sync.username'), control: usernameInput }));
+  const labelInput = textInput({ value: state.label, onInput: (value) => { state.label = value; } });
+  overlay.body.appendChild(field({ label: t('sync.username'), control: usernameInput, hint: t('sync.usernameFormatHint') }));
   overlay.body.appendChild(field({ label: t('sync.pin'), control: pinInput }));
   overlay.body.appendChild(field({ label: t('sync.deviceLabel'), control: labelInput, hint: t('sync.deviceLabelHint') }));
   overlay.body.appendChild(errorNode);
@@ -528,6 +532,12 @@ export function openDeviceLogin({ db, store, engine, onDone, onCancel, reason })
       clear(errorNode);
       if (!state.username.trim() || !state.pin) {
         errorNode.appendChild(inlineError(t('sync.loginMissing')));
+        return;
+      }
+      // Format is refused here, on the screen: sent to the server it would
+      // count as a failed attempt and feed the lockout throttle.
+      if (!isValidUsername(state.username)) {
+        errorNode.appendChild(inlineError(t('sync.errorUsername')));
         return;
       }
       submit.disabled = true;
@@ -544,7 +554,7 @@ export function openDeviceLogin({ db, store, engine, onDone, onCancel, reason })
         const response = await api.login({
           protocolVersion: PROTOCOL_VERSION,
           username: state.username.trim(),
-          pin: state.pin,
+          pin: normalizePinDigits(state.pin),
           deviceId: presentedDeviceId || undefined,
           deviceLabel: state.label.trim() || t('sync.deviceLabelDefault'),
         });
@@ -574,7 +584,7 @@ export function openDeviceLogin({ db, store, engine, onDone, onCancel, reason })
             db,
             store,
             token: response.token,
-            currentPin: state.pin,
+            currentPin: normalizePinDigits(state.pin),
             onChanged: async (changed) => {
               // The fresh token belongs to the pending login, never written
               // over the previous session still stored on this device.
@@ -685,13 +695,13 @@ export function openChangePin({ db, store, token, currentPin, onChanged }) {
         errorNode.appendChild(inlineError(t('sync.pinMissing')));
         return;
       }
-      if (state.next !== state.confirm) {
+      if (normalizePinDigits(state.next) !== normalizePinDigits(state.confirm)) {
         errorNode.appendChild(inlineError(t('sync.pinMismatch')));
         return;
       }
       submit.disabled = true;
       try {
-        const changed = await api.changePin({ currentPin: currentPin || '', newPin: state.next }, token);
+        const changed = await api.changePin({ currentPin: normalizePinDigits(currentPin || ''), newPin: normalizePinDigits(state.next) }, token);
         // The server returns a fresh access token for the new PIN. It goes to
         // the caller (the pending login), not into the stored session: this
         // device may still be holding a previous link and a book that has
