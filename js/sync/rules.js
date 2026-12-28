@@ -99,6 +99,7 @@ export const STORE_RULES = {
       partyId: 'id',
       role: 'role',
       amount: 'money',
+      date: 'date|null',
     },
     required: ['partyId', 'role'],
   },

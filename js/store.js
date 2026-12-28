@@ -11,7 +11,7 @@ import { DOCUMENT_TYPE_CODE, DIVISION_IDS, DIVISIONS, SHARED } from './config/di
 import { makeAuditRow } from './audit.js';
 import { unitsForItem, conversionChangeLocked } from './domain/qty.js';
 import { CHEQUE_STATUSES, PAYMENT_METHODS } from './domain/cheques.js';
-import { normalizeLegacyBody, storeRule } from './sync/rules.js';
+import { normalizeLegacyBody, storeRule, validateBody } from './sync/rules.js';
 import { SESSION_KEY } from './auth/session.js';
 
 // Fixed password guarding every delete and every edit of an existing record
@@ -977,6 +977,79 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     }
   }
 
+
+  // Root guard against the whole divergence class (live 28 Dec 2026: the app
+  // accepted completing a conversion datum, the Worker refused it, and the
+  // client met rejected rows): every record the app saves must already pass
+  // the Worker's own shape + cross-field rules, judged here before the write
+  // with a clear Arabic refusal — never saved locally then rejected on sync.
+  // Tombstones stay exempt: deleting a legacy row is the cleanup.
+  function assertServerShape(storeName, record) {
+    if (!record || record.deletedAt || !storeRule(storeName)) return;
+    const body = normalizeLegacyBody(storeName, record);
+    const validation = validateBody(storeName, body);
+    let reason = validation.ok ? null : validation.reason;
+    // A legacy row missing its base timestamps is healed by stampUpdate on
+    // the next edit; trapping every edit on it helps nobody.
+    if (reason === 'invalid-field:createdAt' || reason === 'invalid-field:updatedAt') reason = null;
+    if (!reason && storeName === 'documents') {
+      if (body.status === undefined) reason = 'missing-field:status';
+      else if (body.status !== 'posted') reason = 'invalid-field:status';
+      else if (!body.partyId) reason = 'missing-field:partyId';
+      else if ((body.type === 'compensation' || body.type === 'purchaseCredit')
+        && Number(body.paidNow) > 0) reason = 'paid-now-not-allowed';
+      else if (Number(body.paidNow) > 0 && body.paidMethod
+        && !['cash', 'transfer', 'postal'].includes(body.paidMethod)) reason = 'invalid-field:paidMethod';
+      else if (Number(body.paidNow) > 0 && !body.paidAccountId) reason = 'missing-field:paidAccountId';
+    }
+    if (!reason && storeName === 'transfers' && body.fromAccountId
+      && body.fromAccountId === body.toAccountId) reason = 'same-account-transfer';
+    if (!reason && storeName === 'payments') {
+      if (body.method !== 'cheque' && !body.accountId) reason = 'missing-field:accountId';
+      else if (body.method === 'cheque' && !(body.cheque && typeof body.cheque === 'object')) reason = 'missing-field:cheque';
+    }
+    if (reason) {
+      throw new StoreError('validation.serverShapeInvalid', { params: { reason }, reason });
+    }
+  }
+
+  // References the Worker refuses when the target is a known tombstone
+  // (reference-deleted:<field>): judged here on save so an edit pointing at
+  // a deleted account/source/party refuses on screen, not after sync. A
+  // ghost target the device never held still passes, exactly as the Worker.
+  async function assertReferencesAlive(storeName, record, reader = db) {
+    if (!record || record.deletedAt) return;
+    const refs = [];
+    if (storeName === 'documents') {
+      if (record.paidAccountId) refs.push(['accounts', record.paidAccountId]);
+      if (record.sourceDocumentId) refs.push(['documents', record.sourceDocumentId]);
+    }
+    if (storeName === 'payments') {
+      if (record.partyId) refs.push(['parties', record.partyId]);
+      if (record.accountId) refs.push(['accounts', record.accountId]);
+      if (record.cheque && record.cheque.clearedAccountId) refs.push(['accounts', record.cheque.clearedAccountId]);
+    }
+    if (storeName === 'expenses' || storeName === 'recurringExpenseTemplates') {
+      if (record.accountId) refs.push(['accounts', record.accountId]);
+    }
+    if (storeName === 'transfers') {
+      if (record.fromAccountId) refs.push(['accounts', record.fromAccountId]);
+      if (record.toAccountId) refs.push(['accounts', record.toAccountId]);
+    }
+    for (const [targetStore, targetId] of refs) {
+      const target = await reader.get(targetStore, targetId);
+      if (target && target.deletedAt) throw new StoreError('validation.referenceDeleted');
+    }
+    // A voucher/opening in a division the party has left is refused by the
+    // Worker (party-division-moved); the document editor already checks it.
+    if ((storeName === 'payments' || storeName === 'openingBalances') && record.partyId && record.division) {
+      const party = await reader.get('parties', record.partyId);
+      if (party && !party.deletedAt && party.division !== record.division) {
+        throw new StoreError('validation.partyWrongDivision');
+      }
+    }
+  }
+
   async function create(storeName, data) {
     await assertWritable();
     data = cleanRecordName(storeName, data);
@@ -985,7 +1058,15 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     }
     const validator = STORE_VALIDATORS[storeName];
     if (validator) validator(data);
+    if (storeName === 'documents') {
+      const validation = validateDocument(data, {
+        items: await list('items'), parties: await list('parties'), documents: await list('documents'),
+      });
+      if (!validation.ok) throw new StoreError('validation.documentInvalid', validation);
+    }
     const record = stampCreate(data);
+    assertServerShape(storeName, record);
+    await assertReferencesAlive(storeName, record);
     const txStores = storeName === 'documents'
       ? [storeName, 'outbox', 'auditLog', 'items']
       : storeName === 'payments'
@@ -1028,6 +1109,7 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
       if (validator) validator(cleaned);
       return stampCreate(cleaned);
     });
+    for (const record of records) { assertServerShape(storeName, record); await assertReferencesAlive(storeName, record); }
     if (!records.length) return records;
     await db.tx([storeName, 'outbox', 'auditLog'], 'readwrite', async (tx) => {
       for (const record of records) {
@@ -1151,6 +1233,7 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     // remove() never re-validates the row it tombstones, and neither
     // does a tombstone arriving through update.
     if (validator && !tombstoning) validator(merged, { existing, patch });
+    if (!tombstoning) { assertServerShape(storeName, merged); await assertReferencesAlive(storeName, merged); }
     const allocationTouched = storeName === 'payments'
       && ['allocations', 'amount', 'discount', 'direction', 'role', 'partyId']
         .some((key) => key in patch);
@@ -1448,6 +1531,7 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
         },
       });
     if (!validation.ok) throw new StoreError('validation.documentInvalid', validation);
+    if (!tombstoning) { assertServerShape('documents', merged); await assertReferencesAlive('documents', merged); }
     const record = await db.tx(deleteTxStores('documents', ['items']), 'readwrite', async (tx) => {
       const current = await tx.get('documents', id);
       if (!current || Number(current.rev || 0) !== Number(existing.rev || 0)) {
@@ -1549,6 +1633,8 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
    * and the commit re-checks so a race between the two still refuses.
    */
   async function assertConflictRestoreChecks(reader, storeName, recordId, existing, restored) {
+    assertServerShape(storeName, restored);
+    await assertReferencesAlive(storeName, restored, reader);
     if (storeName === 'documents') {
       await assertStockInsideTx(reader, restored, existing && !existing.deletedAt ? existing : null);
       await assertNoDuplicateItemLinesInsideTx(reader, restored);
@@ -1605,15 +1691,8 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
   async function restoreConflictVersion(storeName, recordId, body) {
     await assertWritable();
     if (!body || typeof body !== 'object') throw new StoreError('validation.recordNotFound');
-    const txStores = storeName === 'documents'
-      ? [storeName, 'outbox', 'auditLog', 'items']
-      : storeName === 'payments'
-        ? [storeName, 'outbox', 'auditLog', 'documents']
-        : storeName === 'items'
-          ? [storeName, 'outbox', 'auditLog', 'documents']
-          : storeName === 'parties'
-          ? [storeName, 'outbox', 'auditLog', 'documents', 'payments', 'openingBalances']
-          : [storeName, 'outbox', 'auditLog'];
+    const txStores = [...new Set([storeName, 'outbox', 'auditLog', 'items', 'documents',
+      'payments', 'openingBalances', 'accounts', 'parties'])];
     const record = await db.tx(txStores, 'readwrite', async (tx) => {
       const existing = await tx.get(storeName, recordId);
       const restored = restoredConflictBody(existing, recordId, body, now());

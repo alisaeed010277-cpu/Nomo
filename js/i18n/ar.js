@@ -1249,6 +1249,8 @@ export const messages = {
     accountKindRequired: 'نوع الخزينة مطلوب',
     amountRequired: 'المبلغ مطلوب',
     dateRequired: 'التاريخ مطلوب',
+    serverShapeInvalid: 'البيانات دي مش هتتقبل في المزامنة ({reason}) — راجع الحقول والقيم قبل الحفظ، لم يُحفظ شيء.',
+    referenceDeleted: 'فيه مرجع محذوف في السجل ده (خزينة أو فاتورة مصدر أو طرف اتحذف) — اختر بديلًا حيًا قبل الحفظ، لم يُحفظ شيء.',
     dateInvalid: 'التاريخ غير صحيح',
     categoryRequired: 'اختر التصنيف',
     dayOfMonthInvalid: 'يوم الشهر يجب أن يكون من 1 إلى 28',
