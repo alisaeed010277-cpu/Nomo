@@ -780,6 +780,9 @@ export function planAllocationRepair({ partyId, role, documents, payments, openi
   const money = [];
   for (const payment of payments || []) {
     if (!isLiveRecord(payment) || payment.partyId !== partyId || payment.role !== role) continue;
+    // CRIT-07: a settled cheque's allocations are frozen paper (C6); the
+    // repair tool must never plan a write the server will refuse.
+    if (isChequePayment(payment) && ['cleared', 'bounced', 'cancelled'].includes(chequeStatus(payment))) continue;
     // only money that actually came in against this role's side of the account can be spread
     const reduces = role === 'customer' ? payment.direction === 'in' : payment.direction === 'out';
     if (!reduces) continue;
@@ -1902,7 +1905,11 @@ export function movementHistoricalBalance({ partyId, role, refId, documents, pay
   const own = rows.filter((row) => row.refId === refId);
   if (!own.length) return null;
   const firstAt = rows.indexOf(own[0]);
-  const lastAt = rows.indexOf(own[own.length - 1]);
+  // CRIT-08: a bounced cheque has a second, later reversal row with the
+  // same refId. The receipt balance is after the receipt movement only;
+  // extending to the reversal swallowed every movement in between.
+  let lastAt = firstAt;
+  while (lastAt + 1 < rows.length && rows[lastAt + 1].refId === refId) lastAt += 1;
   // The statement values a discount notice at its FINAL applied amount, so
   // its running balance is today's reading, not the day's. «الرصيد السابق»
   // must be the balance as it stood then: a notice stranded by a later

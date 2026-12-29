@@ -9,6 +9,7 @@ import { toast } from '../toast.js';
 import { planBulkAllocationRepair, canonicalAllocations } from '../../domain/ledger.js';
 import { planFingerprint, applyBulkAllocations, bulkCardState } from '../../domain/bulk-apply.js';
 import { can } from '../../auth/permissions.js';
+import { chequeStatus, isChequePayment } from '../../domain/cheques.js';
 
 // Every store the plan reads plus every store it writes, so the reads are locked with the writes.
 const PLAN_STORES = ['parties', 'documents', 'payments', 'openingBalances', 'items', 'settings', 'outbox', 'auditLog'];
@@ -174,6 +175,11 @@ export async function commitAllocations(ctx, previewPlan) {
     for (const row of live.rows) {
       const existing = byId.get(row.paymentId);
       if (!existing) throw new Error(t('backup.bulkMissing', { id: row.paymentId }));
+      // CRIT-07 defence in depth: settled cheque allocations are frozen.
+      if (isChequePayment(existing)
+        && ['cleared', 'bounced', 'cancelled'].includes(chequeStatus(existing))) {
+        throw new Error(t('validation.chequeLocked'));
+      }
       // H4: one row per invoice — existing split rows merge with the spread.
       const allocations = canonicalAllocations([...(row.existing || []),
         ...row.allocations.map((allocation) => ({

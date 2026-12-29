@@ -6,7 +6,7 @@ import { DIVISION_IDS, DIVISIONS } from '../../config/divisions.js';
 import { computeProfit } from '../../domain/profit.js';
 import { computeOverdueList, computeSupplierDues, computePartyBalancesByDivision } from '../../domain/ledger.js';
 import { monthlyNetSales } from '../../domain/reports.js';
-import { expiryReport, costPerBaseUnit } from '../../domain/stock.js';
+import { expiryReport, costPerBaseUnit, itemWithoutCost } from '../../domain/stock.js';
 import { chequeAlerts } from '../../domain/cheques.js';
 import { accountTotals, todayFigures } from '../../domain/treasury.js';
 import { t } from '../../i18n/ar.js';
@@ -253,6 +253,9 @@ function consolidatedCards(profit, previousProfit, figures, dataset, derived, ov
   }
   let stockValue = 0;
   for (const item of dataset.items) {
+    // Consolidated = sum of the divisions that show stock value; chicks
+    // hides it on its own dashboard, so it stays out here too.
+    if (!DIVISIONS[item.division] || !DIVISIONS[item.division].features.stockValue) continue;
     const itemState = derived.stock.itemState.get(item.id);
     if (itemState) stockValue += itemState.valuePiasters;
   }
@@ -336,8 +339,7 @@ function alertsCard(division, dataset, derived, settings, chequeOptions, asOf, o
     const qty3 = itemState ? itemState.qty3 : 0;
     if (item.active !== false && item.tracksStock !== false && item.minStock && qty3 <= item.minStock) lowStock.push({ item, qty3 });
     if (item.division === 'chicks' && qty3 > 0) chicksLeft.push({ item, qty3 });
-    if (!item.tracksStock && Math.trunc(item.defaultCost || 0) === 0) noCost.push(item);
-    if (item.tracksStock && itemState && qty3 > 0 && costPerBaseUnit(itemState) === 0) noCost.push(item);
+    if (itemWithoutCost(item, itemState)) noCost.push(item);
   }
 
   const rows = [];

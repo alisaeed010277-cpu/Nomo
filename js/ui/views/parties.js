@@ -720,7 +720,7 @@ export function statementMovements({ party, role, documents, payments, dataset, 
         label: labelFor(movement.kind), reference: payment.number || '',
         debit: isCreditRow ? (moved < 0 ? -moved : 0) : (moved > 0 ? moved : 0),
         credit: isCreditRow ? (moved > 0 ? moved : 0) : (moved < 0 ? -moved : 0),
-        kind: 'payment', chequeAmount: 0,
+        kind: movement.kind === 'reversal' ? 'chequeReversal' : 'payment', chequeAmount: 0,
       });
     }
   }

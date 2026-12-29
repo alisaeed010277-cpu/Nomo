@@ -253,7 +253,7 @@
   margin-inline: var(--space-1);
   border-radius: var(--radius-pill);
   background: var(--division-color);
-  color: #ffffff;
+  color: var(--color-on-primary);
   box-shadow: var(--shadow-2);
 }
 

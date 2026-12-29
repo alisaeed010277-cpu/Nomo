@@ -297,11 +297,17 @@ export function buildStatementPlan({
     .filter((movement) => kinds.includes(kindOf(movement)))
     .reduce((sum, movement) => sum + Math.max(movement.debit || 0, movement.credit || 0), 0);
   const totalInvoices = sumKind(['sale', 'purchase']);
-  const cashMovements = movements.filter((movement) => ['paidNow', 'payment'].includes(kindOf(movement)));
+  const cashMovements = movements.filter((movement) => ['paidNow', 'payment', 'chequeReversal'].includes(kindOf(movement)));
   const settlingSide = partyRole === 'supplier' ? 'debit' : 'credit';
   const refundSide = partyRole === 'supplier' ? 'credit' : 'debit';
-  const totalPaid = cashMovements.reduce((sum, movement) => sum + (movement[settlingSide] || 0), 0);
-  const totalRefunded = cashMovements.reduce((sum, movement) => sum + (movement[refundSide] || 0), 0);
+  // A bounced cheque is neither paid nor refunded: its reversal cancels
+  // the settling side instead of inflating both cards.
+  const totalPaid = cashMovements.reduce((sum, movement) => sum
+    + (kindOf(movement) === 'chequeReversal'
+      ? -(movement[refundSide] || 0) : (movement[settlingSide] || 0)), 0);
+  const totalRefunded = cashMovements
+    .filter((movement) => kindOf(movement) !== 'chequeReversal')
+    .reduce((sum, movement) => sum + (movement[refundSide] || 0), 0);
   const totalReturnsOnly = sumKind(['saleReturn', 'purchaseReturn']);
   const totalDiscountNotices = sumKind(['purchaseCredit']);
   const totalCompensations = sumKind(['compensation']);

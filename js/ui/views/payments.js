@@ -192,10 +192,9 @@ export async function render(ctx) {
             }),
             totals: [
               t('common.total'), '', '', '', '',
-              rows.filter((row) => !deadCheque(row))
-                .reduce((sum, row) => sum + (row.direction === 'in' ? 1 : -1) * Math.trunc(row.amount || 0), 0),
-              rows.filter((row) => !deadCheque(row))
-                .reduce((sum, row) => sum + Math.trunc(row.discount || 0), 0),
+              // Totals are the sums of the columns exactly as displayed.
+              rows.reduce((sum, row) => sum + Math.trunc(row.amount || 0), 0),
+              rows.reduce((sum, row) => sum + Math.trunc(row.discount || 0), 0),
               '',
             ],
           });

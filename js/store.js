@@ -1108,7 +1108,11 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
       tx.getAll('payments'), tx.getAll('documents'),
     ]);
     const allocated = (payments || [])
-      .filter((row) => row && !row.deletedAt)
+      // CRIT-08: bounced/cancelled cheque allocations settle nothing and
+      // must not lock the invoice forever.
+      .filter((row) => row && !row.deletedAt
+        && !(row.method === 'cheque' && row.cheque
+          && ['bounced', 'cancelled'].includes(chequeStatus(row))))
       .reduce((sum, row) => sum + (row.allocations || [])
         .filter((entry) => entry && entry.documentId === existing.id)
         .reduce((inner, entry) => inner + Math.max(0, Math.trunc(entry.amount || 0)), 0), 0);
@@ -1123,9 +1127,11 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     if (newTotal < oldTotal) {
       const returnCredit = linkedReturns
         .reduce((sum, row) => sum + Math.max(0, computeDocumentTotals(row).total), 0);
-      if (newTotal < allocated + returnCredit) {
+      // HIGH-06: paid-now cash already moved counts toward the floor.
+      const paidNow = Math.max(0, Math.trunc(merged.paidNow || 0));
+      if (newTotal < allocated + returnCredit + paidNow) {
         throw new StoreError('validation.documentTotalBelowAllocations', {
-          params: { allocated, returnCredit, total: newTotal },
+          params: { allocated: allocated + paidNow, returnCredit, total: newTotal },
         });
       }
     }
@@ -1159,7 +1165,7 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     ]);
     const itemById = new Map((items || []).filter((row) => row && !row.deletedAt)
       .map((row) => [row.id, row]));
-    const live = (documents || []).filter((row) => row && !row.deletedAt
+    const live = (documents || []).filter((row) => row && !row.deletedAt && row.status !== 'draft'
       && row.id !== candidate.id && !(original && row.id === original.id));
     const requested = baseQtyByItem(candidate, itemById);
     const refuse = (itemId, availableQty3, requestedQty3) => {
@@ -1195,18 +1201,21 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
       return;
     }
     const net = new Map();
-    let hasHistory = false;
+    const historyItems = new Set();
     for (const row of live) {
       if (row.partyId !== candidate.partyId || row.division !== candidate.division) continue;
       const sign = row.type === sourceType ? 1 : row.type === candidate.type ? -1 : 0;
       if (!sign) continue;
-      hasHistory = true;
       for (const [itemId, qty3] of baseQtyByItem(row, itemById)) {
+        historyItems.add(itemId);
         net.set(itemId, (net.get(itemId) || 0) + sign * qty3);
       }
     }
-    if (!hasHistory) return;
+    // HIGH-05: history is per item. An item this party never traded may
+    // predate the program (editor warning is the guard); a traded item is
+    // capped at its net quantity.
     for (const [itemId, qty3] of requested) {
+      if (!historyItems.has(itemId)) continue;
       const available = Math.max(0, net.get(itemId) || 0);
       if (qty3 > available) refuse(itemId, available, qty3);
     }
@@ -1585,8 +1594,9 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
         || read.documents.some((row) => row.paidAccountId === id)
         || read.recurringExpenseTemplates.some((row) => row.accountId === id);
     } else if (storeName === 'documents') {
-      used = read.payments.some((row) => (row.allocations || [])
-          .some((allocation) => allocation.documentId === id))
+      used = read.payments.some((row) => !(row.method === 'cheque' && row.cheque
+          && ['bounced', 'cancelled'].includes(chequeStatus(row)))
+        && (row.allocations || []).some((allocation) => allocation.documentId === id))
         || read.documents.some((row) => row.id !== id && row.sourceDocumentId === id);
     }
     return used;
@@ -1606,6 +1616,8 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
       }
     }
     for (const row of read.payments || []) {
+      if (row.method === 'cheque' && row.cheque
+        && ['bounced', 'cancelled'].includes(chequeStatus(row))) continue;
       if ((row.allocations || []).some((allocation) => allocation.documentId === id)) {
         if (row.number) numbers.push(row.number);
         labels.push(row.number
@@ -2662,6 +2674,7 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
       for (const row of live.rows) {
         const existing = byId.get(row.paymentId);
         if (!existing || existing.deletedAt) throw new StoreError('parties.distributeStale');
+        if (isSettledCheque(existing)) throw new StoreError('validation.chequeLocked');
         // H4: existing split rows and the new spread merge into one row
         // per invoice; duplicates used to break the voucher editor.
         const allocations = canonicalAllocations([...(row.existing || []),

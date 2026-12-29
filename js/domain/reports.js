@@ -5,7 +5,7 @@ import { DIVISION_IDS, DOCUMENT_TYPE_ROLE, divisionSuffix, itemDisplayName } fro
 import { computeDocumentTotals, computeAging, buildStatement, computePartyBalances, compareChronological, purchaseCreditApplied, purchaseCreditCogsShare, purchaseCreditPeriodDelta, localToday, isLiveDocument, isLiveRecord, openingCountsAt, cairoDayOf } from './ledger.js';
 import { inRange, computeProfit, incomeStatement, netSalesByMonth } from './profit.js';
 import { divRoundHalfUp, mulDivRoundHalfUp } from './money.js';
-import { costPerBaseUnit, expiryReport as buildExpiryReport, replayStock, STOCK_EFFECT, sortDocuments } from './stock.js';
+import { costPerBaseUnit, expiryReport as buildExpiryReport, replayStock, STOCK_EFFECT, sortDocuments, itemWithoutCost } from './stock.js';
 import { toBaseQty3, fromBaseQty3, unitFactor } from './qty.js';
 import { todayFigures } from './treasury.js';
 import { chequeAlerts, isChequePayment, chequeStatusLabelKey } from './cheques.js';
@@ -1173,7 +1173,7 @@ export function todaySummaryReport({ documents, payments, accounts, accountBalan
   return { id: 'today-summary', columns, rows, totals: {}, meta: { basis: 'cash', date: asOf } };
 }
 
-export function itemsWithoutCostReport({ items, division }) {
+export function itemsWithoutCostReport({ items, division, itemState }) {
   const columns = [
     { key: 'name', labelKey: 'reports.columns.item', type: 'text' },
     { key: 'baseUnit', labelKey: 'reports.columns.unit', type: 'text' },
@@ -1184,7 +1184,7 @@ export function itemsWithoutCostReport({ items, division }) {
   for (const item of items || []) {
     if (!isLiveRecord(item)) continue;
     if (division && division !== 'consolidated' && item.division !== division) continue;
-    if (Math.trunc(item.defaultCost || 0) > 0) continue;
+    if (!itemWithoutCost(item, itemState ? itemState.get(item.id) : null)) continue;
     rows.push({ itemId: item.id, name: itemDisplayName(item), division: item.division, baseUnit: item.baseUnit, tracksStock: item.tracksStock !== false, defaultCost: Math.trunc(item.defaultCost || 0) });
   }
   return { id: 'items-without-cost', columns, rows, totals: {} };

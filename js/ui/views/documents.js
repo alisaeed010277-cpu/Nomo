@@ -5,7 +5,7 @@ import { computeDocumentTotals, allocationsByDocument, documentRemaining, docume
 import { exportExcel } from '../../docs/exports.js';
 import { reportFileName } from '../../docs/files.js';
 import { saleExpiryHint, replayStock, negativeStockAfter, saleReturnExcess } from '../../domain/stock.js';
-import { unitsForItem, toBaseQty3 } from '../../domain/qty.js';
+import { unitsForItem, toBaseQty3, unitFactor } from '../../domain/qty.js';
 import { creditDaysFor, dueDateFor } from '../../domain/credit.js';
 import { can } from '../../auth/permissions.js';
 import { t } from '../../i18n/ar.js';
@@ -361,7 +361,7 @@ async function openEditorInner(ctx, { type, existing, division, reuseHistoryEntr
     division: targetDivision,
     partyId: existing ? existing.partyId : null,
     date: existing ? existing.date : today(),
-    dueDate: existing ? existing.dueDate : '',
+    dueDate: isReturn ? '' : (existing ? existing.dueDate : ''),
     lines: existing ? existing.lines.map((line) => ({ ...line })) : [],
     invoiceDiscount: existing ? { ...(existing.invoiceDiscount || { type: 'amount', value: 0 }) } : { type: 'amount', value: null },
     paidNow: existing ? existing.paidNow || 0 : null,
@@ -520,7 +520,7 @@ async function openEditorInner(ctx, { type, existing, division, reuseHistoryEntr
   function fillFromSource(sourceId) {
     const source = dataset.documents.find((row) => row.id === sourceId);
     if (!source) return;
-    const itemById = new Map(items.map((row) => [row.id, row]));
+    const itemById = new Map(dataset.items.map((row) => [row.id, row]));
     const returned = new Map();
     for (const row of dataset.documents) {
       if (row.type !== docType || row.sourceDocumentId !== sourceId) continue;
@@ -556,9 +556,11 @@ async function openEditorInner(ctx, { type, existing, division, reuseHistoryEntr
     for (const line of draft.lines) {
       const match = sourceLines.find((row) => row.item.id === line.itemId);
       if (match && (!line.unitPrice || autoPriced.get(line) === line.unitPrice)) {
-        line.unitPrice = match.netPrice;
-        line._baseUnitPrice = null;
-        autoPriced.set(line, match.netPrice);
+        // CRIT-06: netPrice is per base unit; a ton line keeps ton price.
+        const factor = unitFactor(match.item, line.unit || match.item.baseUnit) || 1;
+        line.unitPrice = Math.round(match.netPrice * factor);
+        line._baseUnitPrice = match.netPrice;
+        autoPriced.set(line, line.unitPrice);
       }
     }
   }
@@ -812,7 +814,7 @@ async function openEditorInner(ctx, { type, existing, division, reuseHistoryEntr
   let dueDateInput = null;
   // The due date follows the invoice's own date plus the party's credit days until he types
   // one himself. A backdated invoice must not inherit a due date measured from today.
-  let dueDateTouched = false;
+  let dueDateTouched = Boolean(existing && existing.dueDate);
   const applyDueDate = () => {
     if (dueDateTouched) return;
     const party = parties.find((row) => row.id === draft.partyId);
@@ -834,7 +836,7 @@ async function openEditorInner(ctx, { type, existing, division, reuseHistoryEntr
           },
         }),
       })),
-    ['sale', 'purchase', 'saleReturn', 'purchaseReturn'].includes(docType)
+    ['sale', 'purchase'].includes(docType)
       ? el('div', { class: 'grid-2' },
         field({
           label: t('documents.dueDate'),
@@ -862,6 +864,21 @@ async function openEditorInner(ctx, { type, existing, division, reuseHistoryEntr
         }))
       : null);
 
+  if (!existing && ctx.route.division === 'consolidated' && !division) {
+    body.appendChild(field({
+      label: t('parties.division'),
+      control: segmented({
+        options: DIVISION_IDS.map((id) => ({ value: id, label: t(`divisions.${id}`) })),
+        value: draft.division,
+        onChange: async (value) => {
+          if (value === draft.division) return;
+          setUnsaved(false, 'documents-editor');
+          sheet.closeSilently();
+          await openEditor(ctx, { type: docType, division: value, reuseHistoryEntry: sheetDepth() === 0 });
+        },
+      }),
+    }));
+  }
   body.appendChild(headerRow);
   body.appendChild(sourceNode);
   renderSource();
@@ -1009,6 +1026,30 @@ async function openEditorInner(ctx, { type, existing, division, reuseHistoryEntr
       // drains the new account in full), but shrinking, clearing or moving
       // an incoming sale / purchase-return paidNow drains the account it
       // landed in just the same. Warn (never block) before the password.
+      if (docType === 'sale') {
+        const party = freshParties.find((row) => row.id === payload.partyId);
+        if (party && party.creditLimit) {
+          const totals = computeDocumentTotals(payload);
+          const balanceEntry = derived.partyBalances.get(payload.partyId);
+          let balance = balanceEntry ? balanceEntry.customer : 0;
+          if (isEdit && currentExisting) {
+            balance -= computeDocumentTotals(currentExisting).total
+              - Math.trunc(currentExisting.paidNow || 0);
+          }
+          const projected = balance + totals.total - Math.trunc(payload.paidNow || 0);
+          if (projected > party.creditLimit) {
+            const confirmed = await confirmSheet({
+              title: t('documents.creditLimitTitle'),
+              message: t('documents.creditLimitWarning', {
+                limit: money(party.creditLimit), projected: money(projected),
+              }),
+              confirmLabel: t('documents.negativeStockConfirm'),
+              tone: 'danger',
+            });
+            if (!confirmed) return;
+          }
+        }
+      }
       if (!(await confirmNegativeTreasury(store, treasuryChangeOutflows(
         documentTreasuryEffects(isEdit ? existing : null), documentTreasuryEffects(payload))))) return;
       // Editing an existing document needs the fixed password (3.3.11);

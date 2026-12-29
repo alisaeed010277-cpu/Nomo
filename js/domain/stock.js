@@ -1143,6 +1143,12 @@ export function expiryReport({ items, expiry, asOf, thresholds = [30, 60, 90] })
 }
 
 /** Average cost of one base unit in piasters (rounded for display). */
+/** One no-cost definition everywhere (dashboard/report/integrity). */
+export function itemWithoutCost(item, state) {
+  return Boolean(item && item.active !== false && item.tracksStock !== false && !Math.trunc(item.defaultCost || 0)
+    && !(state && state.costMilli > 0));
+}
+
 export function costPerBaseUnit(state) {
   return divRoundHalfUp(state.costMilli || 0, 1000);
 }

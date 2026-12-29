@@ -3,7 +3,7 @@
 // owner sees, and it recomputes the derived numbers instead of trusting the cache.
 
 import { DIVISION_IDS } from '../config/divisions.js';
-import { replayStock } from './stock.js';
+import { replayStock, itemWithoutCost } from './stock.js';
 import { computePartyBalances, computeAccountBalances, computeDocumentTotals, allocationsByDocument, allocationAnomalies } from './ledger.js';
 
 const SEVERITY = {
@@ -207,11 +207,7 @@ export function checkIntegrity(dataset, options = {}) {
   push(findings, 'negativeStock', negative);
 
   const noCost = items
-    .filter((item) => {
-      if (item.active === false || item.tracksStock === false) return false;
-      const state = stock.itemState ? stock.itemState.get(item.id) : null;
-      return !item.defaultCost && !(state && state.costMilli > 0);
-    })
+    .filter((item) => itemWithoutCost(item, stock.itemState ? stock.itemState.get(item.id) : null))
     .map((item) => item.name);
   push(findings, 'itemWithoutCost', noCost);
 

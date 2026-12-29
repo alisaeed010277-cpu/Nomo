@@ -284,7 +284,7 @@ export async function render(ctx) {
           division,
         });
       case 'itemsWithoutCost':
-        return itemsWithoutCostReport({ items: dataset.items, division });
+        return itemsWithoutCostReport({ items: dataset.items, division, itemState: derived.stock.itemState });
       case 'incomeStatement':
         return buildIncomeStatement({ documents: dataset.documents, docCosts: derived.stock.docCosts, expenses: dataset.expenses, items: dataset.items, range: r, division });
       case 'audit':

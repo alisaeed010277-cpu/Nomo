@@ -1320,7 +1320,7 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
           if (!quarantined && session && session.workspaceId
             && !(await stillLinkedTo(session))) return unlinkedOutcome();
         }
-        await markRejected(db, row, result.reason || 'rejected', { baseSeqs, workspaceId: session && session.workspaceId });
+        await markRejected(db, row, result.reason || 'rejected', { baseSeqs, rejectedBaseSeq: result.currentSeq, workspaceId: session && session.workspaceId });
         continue;
       }
       if (result.status === 'conflict-lost') {

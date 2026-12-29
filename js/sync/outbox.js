@@ -191,9 +191,11 @@ export async function markRejected(db, rows, reason, options = {}) {
       // replaced this row with a newer rev. Flagging it rejected would trap
       // the newer edit out of the queue; leave it pending to be pushed.
       if ((Number(existing.rev) || 0) > (Number(row.rev) || 0)) continue;
-      const baseSeq = options.baseSeqs instanceof Map
-        ? options.baseSeqs.get(`${existing.store}\u0000${existing.recordId}`)
-        : options.rejectedBaseSeq;
+      const baseSeq = options.rejectedBaseSeq !== undefined && options.rejectedBaseSeq !== null
+        ? options.rejectedBaseSeq
+        : options.baseSeqs instanceof Map
+          ? options.baseSeqs.get(`${existing.store}\u0000${existing.recordId}`)
+          : undefined;
       const next = {
         ...existing, rejected: true, reason: reason || 'rejected',
         rejectedAt: new Date().toISOString(),
