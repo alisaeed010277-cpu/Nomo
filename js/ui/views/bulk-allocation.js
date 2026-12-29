@@ -6,7 +6,7 @@ import { money, digits, today } from '../format.js';
 import { el, frag, card, button, dataTable } from '../components.js';
 import { openSheet } from '../sheet.js';
 import { toast } from '../toast.js';
-import { planBulkAllocationRepair } from '../../domain/ledger.js';
+import { planBulkAllocationRepair, canonicalAllocations } from '../../domain/ledger.js';
 import { planFingerprint, applyBulkAllocations, bulkCardState } from '../../domain/bulk-apply.js';
 import { can } from '../../auth/permissions.js';
 
@@ -174,9 +174,11 @@ export async function commitAllocations(ctx, previewPlan) {
     for (const row of live.rows) {
       const existing = byId.get(row.paymentId);
       if (!existing) throw new Error(t('backup.bulkMissing', { id: row.paymentId }));
-      const allocations = [...(row.existing || []), ...row.allocations.map((allocation) => ({
-        documentId: allocation.documentId, amount: allocation.amount,
-      }))];
+      // H4: one row per invoice — existing split rows merge with the spread.
+      const allocations = canonicalAllocations([...(row.existing || []),
+        ...row.allocations.map((allocation) => ({
+          documentId: allocation.documentId, amount: allocation.amount,
+        }))]);
       const pointed = allocations.reduce((sum, entry) => sum + Math.max(0, Math.trunc(entry.amount || 0)), 0);
       // Pointed may reach amount + settlement discount: the discount
       // settles debt like the cash (see planAllocationRepair).
@@ -184,7 +186,14 @@ export async function commitAllocations(ctx, previewPlan) {
       const merged = store.stampUpdate(existing, { allocations });
       byId.set(merged.id, merged);
       await tx.put('payments', merged);
-      await tx.put('outbox', store.outboxRow('payments', merged, 'put'));
+      // H9: replacing the queued row must not drop a restore/override
+      // instruction an earlier write put on it.
+      const queued = await tx.get('outbox', `payments\u0000${merged.id}`);
+      await tx.put('outbox', {
+        ...store.outboxRow('payments', merged, 'put'),
+        ...(queued && queued.restore === true ? { restore: true } : {}),
+        ...(queued && queued.stockTimelineOverride === true ? { stockTimelineOverride: true } : {}),
+      });
       await store.auditInside(tx, {
         action: 'update',
         entity: 'payments',

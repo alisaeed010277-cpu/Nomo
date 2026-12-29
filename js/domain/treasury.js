@@ -12,9 +12,11 @@
 // Cheques never count as cash on the day they are handed over; they count at clearing.
 
 import { isChequePayment, isImmediateMethod } from './cheques.js';
+import { isLiveDocument, isLiveRecord } from './ledger.js';
 
 /** Money that entered or left the accounts through an invoice's 'مدفوع الآن'. */
 export function documentPaidNowFlows(document) {
+  if (!isLiveDocument(document)) return 0;
   const amount = Math.trunc(document.paidNow || 0);
   if (!amount) return 0;
   const method = document.paidMethod || 'cash';
@@ -40,6 +42,7 @@ export function todayFigures({ documents, payments, asOf }) {
   let chequesClearedOut = 0;
 
   for (const payment of payments || []) {
+    if (!isLiveRecord(payment)) continue;
     const amount = Math.trunc(payment.amount || 0);
     if (isChequePayment(payment)) {
       const cheque = payment.cheque;
@@ -81,7 +84,7 @@ export function todayFigures({ documents, payments, asOf }) {
   }
 
   for (const document of documents || []) {
-    if (document.date !== asOf) continue;
+    if (!isLiveDocument(document) || document.date !== asOf) continue;
     const flow = documentPaidNowFlows(document);
     if (flow > 0) collected += flow;
     else if (flow < 0) paid += -flow;

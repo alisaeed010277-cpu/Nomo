@@ -8,7 +8,7 @@
 // reads payments accepts `options.chequeBalanceAt` ('receipt' | 'clearing').
 
 import { applyBasisPoints, distributeProportionally, lineTotal, mulDivRoundHalfUp } from './money.js';
-import { chequeCountsForParty, chequeStatus, isChequePayment, isImmediateMethod, paymentAccountEffect, normaliseChequeMode } from './cheques.js';
+import { chequeStatus, isChequePayment, isImmediateMethod, paymentAccountEffect, normaliseChequeMode } from './cheques.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -17,6 +17,111 @@ export function localToday() {
   const now = new Date();
   const local = new Date(now.getTime() - now.getTimezoneOffset() * 60000);
   return local.toISOString().slice(0, 10);
+}
+
+const cairoDayFormat = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit', day: '2-digit',
+});
+
+/** The Cairo calendar day (YYYY-MM-DD) an instant falls on; a plain date stands. */
+export function cairoDayOf(at) {
+  const text = String(at || '');
+  if (/^\d{4}-\d{2}-\d{2}$/.test(text)) return text;
+  const time = Date.parse(text);
+  if (!Number.isFinite(time)) return text.slice(0, 10);
+  const parts = {};
+  for (const part of cairoDayFormat.formatToParts(new Date(time))) parts[part.type] = part.value;
+  return `${parts.year}-${parts.month}-${parts.day}`;
+}
+
+/**
+ * A document that enters the books: not deleted and not a legacy draft.
+ * A draft never moved stock (stock.js always skipped it), so it must not
+ * move a balance, profit, treasury or any report either (H5).
+ */
+export function isLiveDocument(document) {
+  return Boolean(document) && !document.deletedAt && document.status !== 'draft';
+}
+
+export function isLiveRecord(record) {
+  return Boolean(record) && !record.deletedAt;
+}
+
+/**
+ * An opening balance's own day for display/aging age: its recorded date
+ * when it has one, else the CAIRO day it was entered (createdAt is a UTC
+ * instant — slicing it put a 00:30 Cairo entry on yesterday, already
+ * overdue). '' when neither is recorded.
+ */
+export function openingBalanceDate(row) {
+  if (!row) return '';
+  const explicit = String(row.date || '').slice(0, 10);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(explicit)) return explicit;
+  return row.createdAt ? cairoDayOf(row.createdAt) : '';
+}
+
+/**
+ * Whether an opening balance counts in a reading at `cutoff`. A row with
+ * an explicit date counts from that date. A row with none is brought
+ * forward from before every movement — whenever it happened to be typed
+ * in — so it counts at every cutoff, in aging, summary and statement
+ * alike; its entry day only ages it, never postpones it.
+ */
+export function openingCountsAt(row, cutoff) {
+  const explicit = String((row && row.date) || '').slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(explicit)) return true;
+  return !cutoff || explicit <= String(cutoff);
+}
+
+/**
+ * The party-balance movements of one payment under the cheque setting, as
+ * dated settlement (+1) / reversal (-1) rows — the single chronology
+ * aging, summary and statement all read (C5):
+ * - receipt: a cheque settles on its payment date; a bounce reverses it
+ *   on statusDate, so January keeps the collection and February takes
+ *   the debt back instead of January being rewritten.
+ * - clearing: a cheque settles only on clearedDate (statusDate for
+ *   legacy rows); a cheque that cleared and then bounced settles on the
+ *   clearing day and reverses on the bounce day; one that never cleared
+ *   (pending, bounced, cancelled) never settles.
+ * - cancelled never settles in either mode (void paper, shown for record).
+ * A non-cheque payment settles once, on its date.
+ */
+export function paymentPartyMovements(payment, mode) {
+  if (!payment || payment.deletedAt) return [];
+  if (!isChequePayment(payment)) return [{ date: String(payment.date || ''), sign: 1, kind: 'settlement' }];
+  const cheque = payment.cheque || {};
+  const status = chequeStatus(payment);
+  const clearing = normaliseChequeMode(mode) === 'clearing';
+  if (status === 'cancelled') return [];
+  if (status === 'bounced') {
+    if (clearing && !cheque.wasCleared) return [];
+    const settledOn = clearing
+      ? String(cheque.clearedDate || cheque.statusDate || payment.date || '')
+      : String(payment.date || '');
+    return [
+      { date: settledOn, sign: 1, kind: 'settlement' },
+      { date: String(cheque.statusDate || payment.date || ''), sign: -1, kind: 'reversal' },
+    ];
+  }
+  if (clearing) {
+    if (status !== 'cleared') return [];
+    return [{ date: String(cheque.clearedDate || cheque.statusDate || payment.date || ''), sign: 1, kind: 'settlement' }];
+  }
+  return [{ date: String(payment.date || ''), sign: 1, kind: 'settlement' }];
+}
+
+/**
+ * Net settlement sign of a payment at a cutoff (no cutoff = whole book):
+ * 1 while its settlement stands, 0 before it or after its reversal.
+ */
+export function paymentPartyNetSign(payment, mode, asOf) {
+  let sign = 0;
+  for (const movement of paymentPartyMovements(payment, mode)) {
+    if (asOf && movement.date > String(asOf)) continue;
+    sign += movement.sign;
+  }
+  return sign;
 }
 
 /** Date, then creation instant, then insertion sequence: a stable chronology. */
@@ -323,12 +428,14 @@ export function computePartyBalances({ parties, openingBalances, documents, paym
   };
   for (const party of parties || []) ensure(party.id);
   for (const opening of openingBalances || []) {
+    if (!isLiveRecord(opening)) continue;
     const entry = ensure(opening.partyId);
     if (opening.role === 'supplier') entry.supplier += Math.trunc(opening.amount || 0);
     else entry.customer += Math.trunc(opening.amount || 0);
   }
   const creditApplied = purchaseCreditApplied({ documents, items });
   for (const document of documents || []) {
+    if (!isLiveDocument(document)) continue;
     const entry = ensure(document.partyId);
     const effect = balanceEffect(document,
       document.type === 'purchaseCredit' ? (creditApplied.get(document.id) || { total: 0 }).total : undefined);
@@ -338,17 +445,25 @@ export function computePartyBalances({ parties, openingBalances, documents, paym
     if (!entry.lastActivity || document.date > entry.lastActivity) entry.lastActivity = document.date;
   }
   for (const payment of payments || []) {
+    if (!isLiveRecord(payment)) continue;
     const entry = ensure(payment.partyId);
     const amount = Math.trunc(payment.amount || 0);
     const discount = Math.trunc(payment.discount || 0);
-    const counts = chequeCountsForParty(payment, mode);
+    // Whole-book net of the dated movements: a bounced cheque settles and
+    // reverses (net 0), a cleared one counts in clearing mode whenever it
+    // cleared — the same final figure as before, on the C5 chronology.
+    const counts = paymentPartyNetSign(payment, mode) > 0;
     if (payment.role === 'customer') {
       if (counts) entry.customer += payment.direction === 'out' ? amount : -(amount + discount);
     } else if (payment.role === 'supplier') {
       if (counts) entry.supplier += payment.direction === 'in' ? amount : -(amount + discount);
     }
     entry.paymentCount += 1;
-    if (counts && (!entry.lastActivity || payment.date > entry.lastActivity)) entry.lastActivity = payment.date;
+    for (const movement of paymentPartyMovements(payment, mode)) {
+      if (movement.date && (!entry.lastActivity || movement.date > entry.lastActivity)) {
+        entry.lastActivity = movement.date;
+      }
+    }
   }
   return result;
 }
@@ -432,12 +547,26 @@ export function effectiveAllocations(payment) {
 
 export function allocationsByDocument(payments, options = {}) {
   const mode = normaliseChequeMode(options.chequeBalanceAt);
+  // When the caller passes the book (`options.documents`), an allocation
+  // only settles an invoice of the SAME party (H3): editing an invoice's
+  // party used to leave the old party's voucher settling it, reading
+  // «مسددة» while aging showed it open. A target outside the passed book
+  // cannot be party-checked and keeps its entry, as before.
+  const documentById = Array.isArray(options.documents)
+    ? new Map(options.documents.filter(isLiveDocument).map((document) => [document.id, document]))
+    : null;
   const map = new Map();
   for (const payment of payments || []) {
-    // the same rule that decides whether a voucher counts for the party balance decides
-    // whether its allocation settles an invoice: a pending cheque in «عند التحصيل» does neither
-    if (!chequeCountsForParty(payment, mode)) continue;
+    if (!isLiveRecord(payment)) continue;
+    // the same dated rule that decides whether a voucher counts for the
+    // party balance decides whether its allocation settles an invoice at
+    // the cutoff: a pending cheque in «عند التحصيل» does neither, a
+    // cleared one settles from clearedDate, a bounced one stops settling
+    // on its bounce day (options.asOf; no cutoff = whole book).
+    if (paymentPartyNetSign(payment, mode, options.asOf) <= 0) continue;
     for (const allocation of effectiveAllocations(payment)) {
+      const target = documentById ? documentById.get(allocation.documentId) : null;
+      if (target && target.partyId !== payment.partyId) continue;
       map.set(allocation.documentId, (map.get(allocation.documentId) || 0) + allocation.amount);
     }
   }
@@ -571,7 +700,8 @@ export function documentRemaining(document, payments, options = {}) {
   const totals = computeDocumentTotals(document);
   // Callers in a loop may pass a ready allocationsByDocument(payments, options)
   // map instead of rescanning every payment per invoice.
-  const allocatedMap = options.allocatedMap || allocationsByDocument(payments, options);
+  const allocatedMap = options.allocatedMap
+    || allocationsByDocument(payments, { ...options, documents: options.documents || [document] });
   const allocated = allocatedMap.get(document.id) || 0;
   const paidNow = Math.trunc(document.paidNow || 0);
   return { total: totals.total, paidNow, allocated, remaining: totals.total - paidNow - allocated };
@@ -592,11 +722,12 @@ export function documentReturnCredit(document, documents, payments, options = {}
   const returnType = document.type === 'sale' ? 'saleReturn'
     : document.type === 'purchase' ? 'purchaseReturn' : null;
   if (!returnType) return { linked: 0, unallocated: 0 };
-  const allocated = options.allocatedMap || allocationsByDocument(payments, options);
+  const allocated = options.allocatedMap
+    || allocationsByDocument(payments, { ...options, documents: options.documents || documents });
   let linked = 0;
   let unallocated = 0;
   for (const row of documents || []) {
-    if (!row || row.deletedAt || row.type !== returnType) continue;
+    if (!isLiveDocument(row) || row.type !== returnType) continue;
     if (row.partyId !== document.partyId || row.division !== document.division) continue;
     const totals = computeDocumentTotals(row);
     const credit = Math.max(0, totals.total - Math.trunc(row.paidNow || 0) - (allocated.get(row.id) || 0));
@@ -648,11 +779,15 @@ export function planAllocationRepair({ partyId, role, documents, payments, openi
   const openBefore = open.reduce((sum, item) => sum + item.remaining, 0);
   const money = [];
   for (const payment of payments || []) {
-    if (payment.partyId !== partyId || payment.role !== role) continue;
+    if (!isLiveRecord(payment) || payment.partyId !== partyId || payment.role !== role) continue;
     // only money that actually came in against this role's side of the account can be spread
     const reduces = role === 'customer' ? payment.direction === 'in' : payment.direction === 'out';
     if (!reduces) continue;
-    if (!chequeCountsForParty(payment, mode)) continue;
+    // Settled at the reading date on the C5 chronology: a cheque cleared
+    // after asOf (clearing mode) or bounced by asOf spreads nothing here.
+    if (paymentPartyNetSign(payment, mode, asOf) <= 0) continue;
+    const settledOn = (paymentPartyMovements(payment, mode).find((row) => row.sign > 0) || {}).date
+      || payment.date || '';
     const existing = canonicalAllocations(payment.allocations);
     const pointed = existing.reduce((sum, row) => sum + row.amount, 0);
     // The settlement discount settles debt exactly like the cash on a
@@ -667,7 +802,7 @@ export function planAllocationRepair({ partyId, role, documents, payments, openi
       // the revision the plan was built from: a preview is only good for the rows it read
       rev: Math.trunc(payment.rev || 0),
       number: payment.number || '',
-      date: payment.date || '',
+      date: settledOn,
       createdAt: String(payment.createdAt || ''),
       free,
       existing,
@@ -796,10 +931,12 @@ export function computeAging({ partyId, role, documents, payments, openingBalanc
   const allocatedOfPayment = new Map();
   const allocationSources = [];
   for (const payment of payments || []) {
-    if (payment.partyId !== partyId || payment.role !== role) continue;
-    if (String(payment.date || '') > asOfDate) continue;
+    if (!isLiveRecord(payment) || payment.partyId !== partyId || payment.role !== role) continue;
     let pointed = 0;
-    const counted = chequeCountsForParty(payment, mode);
+    // Dated settlement (C5): in clearing mode the allocation settles from
+    // clearedDate, not the day the paper arrived; in receipt mode a
+    // bounced cheque's allocation stands until its bounce day.
+    const counted = paymentPartyNetSign(payment, mode, asOfDate) > 0;
     // Effective allocations only: a legacy voucher pointed beyond its own
     // value, or a refund voucher carrying allocations, must not invent
     // settlement — total - creditRemaining = balance has to hold even on
@@ -814,18 +951,18 @@ export function computeAging({ partyId, role, documents, payments, openingBalanc
     allocatedOfPayment.set(payment.id, pointed);
   }
   // Every opening row counts: a merge/restore can leave two rows for the same
-  // party and role, and the balance sums them all — aging must too. Except in a
-  // historical reading: an opening struck AFTER asOf did not exist yet then,
-  // exactly like the documents and payments filtered by asOfDate above.
-  const openingDateOf = (row) => String(row.date || row.createdAt || '').slice(0, 10) || asOfDate;
-  const openings = (openingBalances || []).filter((row) => row.partyId === partyId && row.role === role
-    && openingDateOf(row) <= asOfDate);
+  // party and role, and the balance sums them all — aging must too. A row
+  // with an explicit date counts from that date (a future-dated opening
+  // stays out of a historical reading); a row with none is brought forward
+  // from before every movement whenever it was typed in (H6), so it counts
+  // at every cutoff exactly as in summary and statement.
+  const openings = (openingBalances || []).filter((row) => isLiveRecord(row)
+    && row.partyId === partyId && row.role === role && openingCountsAt(row, asOfDate));
   for (const opening of openings) {
     if (Math.trunc(opening.amount || 0) <= 0) continue;
-    // An opening balance is due from the day it was struck: the day he wrote it down, or the
-    // date on the row when one was recorded. Never 1970, which made a month of debt read as
-    // twenty thousand days overdue.
-    const openingDate = openingDateOf(opening);
+    // An opening balance ages from its recorded date, else the CAIRO day it
+    // was entered — never 1970, and never yesterday for a 00:30 entry.
+    const openingDate = openingBalanceDate(opening) || asOfDate;
     items.push({
       kind: 'opening',
       division: divisionOf(opening),
@@ -839,7 +976,7 @@ export function computeAging({ partyId, role, documents, payments, openingBalanc
     });
   }
   for (const document of documents || []) {
-    if (document.partyId !== partyId || document.type !== type) continue;
+    if (!isLiveDocument(document) || document.partyId !== partyId || document.type !== type) continue;
     if (String(document.date || '') > asOfDate) continue;
     const totals = computeDocumentTotals(document);
     // An allocation can outlive the invoice it pointed at (the invoice was later
@@ -863,7 +1000,11 @@ export function computeAging({ partyId, role, documents, payments, openingBalanc
       remaining: totals.total - paid,
     });
   }
-  items.sort(compareOpenItems);
+  // The opening balance is the oldest open item (brought forward), ahead
+  // of every invoice however old — document credit nets against it first.
+  items.sort((a, b) => (a.kind === 'opening') === (b.kind === 'opening')
+    ? compareOpenItems(a, b)
+    : (a.kind === 'opening' ? -1 : 1));
   // Allocations pointing at a document that is not in the book (deleted or
   // never arrived) still settled money against the party balance; their whole
   // amount is excess credit here, or aging overstates the debt by that much.
@@ -880,9 +1021,11 @@ export function computeAging({ partyId, role, documents, payments, openingBalanc
     if (item.remaining < 0) addCredit(item.division, -item.remaining);
   }
   for (const payment of payments || []) {
-    if (payment.partyId !== partyId || payment.role !== role) continue;
-    if (String(payment.date || '') > asOfDate) continue;
-    if (!chequeCountsForParty(payment, mode)) continue;
+    if (!isLiveRecord(payment) || payment.partyId !== partyId || payment.role !== role) continue;
+    // Dated settlement (C5), as in the allocation pass above.
+    if (paymentPartyNetSign(payment, mode, asOfDate) <= 0) continue;
+    const settledOn = (paymentPartyMovements(payment, mode).find((row) => row.sign > 0) || {}).date
+      || payment.date || '';
     const isCredit = role === 'customer' ? payment.direction === 'in' : payment.direction === 'out';
     // The settlement discount only settles debt on the credit side (a customer
     // collection / a supplier payment) — computePartyBalances ignores it on a
@@ -900,7 +1043,7 @@ export function computeAging({ partyId, role, documents, payments, openingBalanc
       }
     }
     addCredit(paymentDivision, isCredit ? amount : -amount, isCredit ? {} : {
-      date: String(payment.date || '').slice(0, 10) || asOfDate,
+      date: String(settledOn || '').slice(0, 10) || asOfDate,
       number: payment.number || null,
       sourceKind: 'refundVoucher',
       paymentId: payment.id,
@@ -928,7 +1071,7 @@ export function computeAging({ partyId, role, documents, payments, openingBalanc
   let documentCredit = 0;
   const creditContributions = [];
   for (const document of documents || []) {
-    if (document.partyId !== partyId || !creditTypes.includes(document.type)) continue;
+    if (!isLiveDocument(document) || document.partyId !== partyId || !creditTypes.includes(document.type)) continue;
     if (String(document.date || '') > asOfDate) continue;
     const totals = computeDocumentTotals(document);
     const refunded = document.type === 'saleReturn' || document.type === 'purchaseReturn'
@@ -1174,19 +1317,19 @@ export function computeAging({ partyId, role, documents, payments, openingBalanc
 // that party's own rows instead of rescanning the book per party. The
 // purchase-credit pool is per party+item, so the slice reads the same.
 function groupRecordsByParty(documents, payments, openingBalances) {
-  const group = (rows) => {
+  const group = (rows, live) => {
     const map = new Map();
     for (const row of rows || []) {
-      if (!row || !row.partyId) continue;
+      if (!row || !row.partyId || !live(row)) continue;
       if (!map.has(row.partyId)) map.set(row.partyId, []);
       map.get(row.partyId).push(row);
     }
     return map;
   };
   return {
-    documents: group(documents),
-    payments: group(payments),
-    openingBalances: group(openingBalances),
+    documents: group(documents, isLiveDocument),
+    payments: group(payments, isLiveRecord),
+    openingBalances: group(openingBalances, isLiveRecord),
   };
 }
 
@@ -1362,9 +1505,9 @@ export function partyDivisionListRows({
   const rows = [];
   for (const party of parties || []) {
     const hasRole = role === 'supplier' ? party.isSupplier : party.isCustomer;
-    const sideMovements = (documents || []).some((doc) => doc.partyId === party.id && roleTypes.includes(doc.type))
-      || (payments || []).some((pay) => pay.partyId === party.id && pay.role === role)
-      || (openingBalances || []).some((row) => row.partyId === party.id && row.role === role);
+    const sideMovements = (documents || []).some((doc) => isLiveDocument(doc) && doc.partyId === party.id && roleTypes.includes(doc.type))
+      || (payments || []).some((pay) => isLiveRecord(pay) && pay.partyId === party.id && pay.role === role)
+      || (openingBalances || []).some((row) => isLiveRecord(row) && row.partyId === party.id && row.role === role);
     // Legacy data where a role was removed under movements: the balance
     // must stay visible in its list, never hidden by the missing flag.
     if (!hasRole && !sideMovements) continue;
@@ -1375,11 +1518,11 @@ export function partyDivisionListRows({
       : ((slices.get(division) || {})[role] || 0);
     const overdue = overdueByParty.get(party.id) || 0;
     if (!consolidated && (party.division !== division || !hasRole)) {
-      const bookedHere = (documents || []).some((doc) => doc.partyId === party.id
+      const bookedHere = (documents || []).some((doc) => isLiveDocument(doc) && doc.partyId === party.id
         && roleTypes.includes(doc.type) && (doc.division || party.division) === division)
-        || (openingBalances || []).some((row) => row.partyId === party.id && row.role === role
+        || (openingBalances || []).some((row) => isLiveRecord(row) && row.partyId === party.id && row.role === role
           && (row.division || party.division) === division)
-        || (payments || []).some((pay) => pay.partyId === party.id && pay.role === role
+        || (payments || []).some((pay) => isLiveRecord(pay) && pay.partyId === party.id && pay.role === role
           && ((pay.division || party.division) === division
             || (pay.allocations || []).some((allocation) => {
               const target = allocation && documentById.get(allocation.documentId);
@@ -1482,6 +1625,7 @@ export function computeAccountBalances({ accounts, documents, payments, transfer
     return movements.get(accountId);
   };
   for (const payment of payments || []) {
+    if (!isLiveRecord(payment)) continue;
     const isCheque = isChequePayment(payment);
     const cheque = isCheque ? payment.cheque : null;
     if (cheque && cheque.status === 'bounced' && cheque.wasCleared && cheque.clearedAccountId) {
@@ -1523,6 +1667,7 @@ export function computeAccountBalances({ accounts, documents, payments, transfer
     });
   }
   for (const document of documents || []) {
+    if (!isLiveDocument(document)) continue;
     const paidNow = Math.trunc(document.paidNow || 0);
     if (!paidNow || !document.paidAccountId) continue;
     // Same rule as treasury's documentPaidNowFlows: a legacy invoice whose
@@ -1549,7 +1694,7 @@ export function computeAccountBalances({ accounts, documents, payments, transfer
     });
   }
   for (const expense of expenses || []) {
-    if (!expense.accountId) continue;
+    if (!isLiveRecord(expense) || !expense.accountId) continue;
     ensure(expense.accountId).push({
       date: expense.date,
       createdAt: String(expense.createdAt || ''),
@@ -1561,6 +1706,7 @@ export function computeAccountBalances({ accounts, documents, payments, transfer
     });
   }
   for (const transfer of transfers || []) {
+    if (!isLiveRecord(transfer)) continue;
     const amount = Math.trunc(transfer.amount || 0);
     ensure(transfer.fromAccountId).push({ date: transfer.date, createdAt: String(transfer.createdAt || ''), seq: seq++, kind: 'transferOut', refId: transfer.id, amount: -amount });
     ensure(transfer.toAccountId).push({ date: transfer.date, createdAt: String(transfer.createdAt || ''), seq: seq++, kind: 'transferIn', refId: transfer.id, amount });
@@ -1626,16 +1772,25 @@ export function buildStatement({ partyId, role, documents, payments, openingBala
   const rows = [];
   let seq = 0;
   const push = (row, source) => rows.push({ ...row, createdAt: String((source && source.createdAt) || ''), seq: seq++ });
-  for (const opening of (openingBalances || []).filter((row) => row.partyId === partyId && row.role === role)) {
-    if (Math.trunc(opening.amount || 0) === 0) continue;
+  for (const opening of (openingBalances || []).filter((row) => isLiveRecord(row)
+    && row.partyId === partyId && row.role === role)) {
+    const amount = Math.trunc(opening.amount || 0);
+    if (amount === 0) continue;
+    // Signed opening (H6): a negative customer opening is money held for
+    // him — a CREDIT row, never a negative debit; a negative supplier
+    // opening flips to debit the same way. The date is the recorded date
+    // or the Cairo entry day, and the row sorts before every movement
+    // (brought forward) however late it was typed in.
+    const owedSide = role === 'supplier' ? 'credit' : 'debit';
+    const otherSide = owedSide === 'credit' ? 'debit' : 'credit';
     push({
-      date: String(opening.date || opening.createdAt || '').slice(0, 10),
+      date: openingBalanceDate(opening),
       kind: 'opening',
       refId: opening.id,
       label: 'openingBalance',
-      // A supplier opening balance is money owed to him: a credit, like his purchases.
-      debit: role === 'supplier' ? 0 : Math.trunc(opening.amount),
-      credit: role === 'supplier' ? Math.trunc(opening.amount) : 0,
+      debit: 0,
+      credit: 0,
+      [amount >= 0 ? owedSide : otherSide]: Math.abs(amount),
     }, opening);
   }
   const wanted = role === 'supplier'
@@ -1645,7 +1800,7 @@ export function buildStatement({ partyId, role, documents, payments, openingBala
     ? purchaseCreditApplied({ documents, items })
     : null;
   for (const document of documents || []) {
-    if (document.partyId !== partyId || !wanted.includes(document.type)) continue;
+    if (!isLiveDocument(document) || document.partyId !== partyId || !wanted.includes(document.type)) continue;
     const totals = computeDocumentTotals(document);
     const details = statementLineDetails(document, totals, itemById);
     const paidNow = Math.trunc(document.paidNow || 0);
@@ -1678,8 +1833,7 @@ export function buildStatement({ partyId, role, documents, payments, openingBala
     }
   }
   for (const payment of payments || []) {
-    if (payment.partyId !== partyId || payment.role !== role) continue;
-    const counts = chequeCountsForParty(payment, mode);
+    if (!isLiveRecord(payment) || payment.partyId !== partyId || payment.role !== role) continue;
     const amount = Math.trunc(payment.amount || 0);
     const discount = Math.trunc(payment.discount || 0);
     // Money in is a credit row and money out a debit row on either side's
@@ -1691,21 +1845,43 @@ export function buildStatement({ partyId, role, documents, payments, openingBala
     const reduces = role === 'customer' ? isCredit : !isCredit;
     const moved = reduces ? amount + discount : amount;
     const cheque = isChequePayment(payment) ? payment.cheque : null;
-    const label = cheque
-      ? (counts ? (payment.direction === 'in' ? 'chequeReceived' : 'chequeIssued') : `cheque.${chequeStatus(payment)}`)
-      : (payment.direction === 'in' ? 'collection' : 'payment');
-    if (!counts) {
-      // A bounced or cancelled cheque is shown for the record but moves nothing.
-      push({ date: payment.date, kind: 'chequeVoid', refId: payment.id, label, debit: 0, credit: 0, chequeAmount: amount, chequeNumber: cheque ? cheque.number : '', chequeStatus: cheque ? chequeStatus(payment) : '' }, payment);
+    const movements = paymentPartyMovements(payment, mode);
+    if (!movements.length) {
+      // A cheque that never settles under this mode (cancelled, pending in
+      // clearing mode, bounced before clearing) is shown for the record
+      // but moves nothing.
+      push({
+        date: payment.date, kind: 'chequeVoid', refId: payment.id,
+        label: `cheque.${chequeStatus(payment)}`, debit: 0, credit: 0,
+        chequeAmount: amount, chequeNumber: cheque ? cheque.number : '',
+        chequeStatus: cheque ? chequeStatus(payment) : '',
+      }, payment);
       continue;
     }
-    if (isCredit) {
-      push({ date: payment.date, kind: 'payment', refId: payment.id, label, debit: 0, credit: moved, chequeNumber: cheque ? cheque.number : '', chequeStatus: cheque ? cheque.status : '' }, payment);
-    } else {
-      push({ date: payment.date, kind: 'payment', refId: payment.id, label, debit: moved, credit: 0, chequeNumber: cheque ? cheque.number : '', chequeStatus: cheque ? cheque.status : '' }, payment);
+    // Dated movements (C5): settlement on its effective day (clearedDate
+    // in clearing mode), and a bounce as its own reversal row on
+    // statusDate — history is never rewritten backwards.
+    for (const movement of movements) {
+      const reversal = movement.sign < 0;
+      const creditSide = reversal ? !isCredit : isCredit;
+      push({
+        date: movement.date,
+        kind: reversal ? 'chequeReversal' : 'payment',
+        refId: payment.id,
+        label: cheque
+          ? (reversal ? 'chequeBounced' : (payment.direction === 'in' ? 'chequeReceived' : 'chequeIssued'))
+          : (payment.direction === 'in' ? 'collection' : 'payment'),
+        debit: creditSide ? 0 : moved,
+        credit: creditSide ? moved : 0,
+        chequeNumber: cheque ? cheque.number : '',
+        chequeStatus: cheque ? cheque.status : '',
+      }, payment);
     }
   }
-  rows.sort(compareChronological);
+  // Opening rows first (brought forward), then chronology.
+  rows.sort((a, b) => (a.kind === 'opening') === (b.kind === 'opening')
+    ? compareChronological(a, b)
+    : (a.kind === 'opening' ? -1 : 1));
   let balance = 0;
   return rows.map((row) => {
     // Customer balance is debit-led (he owes), supplier balance is credit-led

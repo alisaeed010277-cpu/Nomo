@@ -224,6 +224,12 @@ export async function generateDemoData(store) {
   const stock = new Map(); // itemId -> base units on hand
   const soldToday = new Map(); // itemId -> base units sold, for the stock cover
   const pendingCheques = [];
+  // Cheques due to clear are only QUEUED here and actually cleared after the
+  // allocation pass at the end: a settled cheque's allocations are frozen
+  // (C6 chequeLocked), so clearing first made the allocation pass reject
+  // and demo setup died. Allocate while pending, then clear.
+  const chequesToClear = [];
+  const queuedClearIds = new Set();
   const owedToSupplier = { chicks: 0, feed: 0, meds: 0 };
   const owedByCustomer = { chicks: 0, feed: 0, meds: 0 };
   for (const division of DIVISION_IDS) for (const item of items[division]) stock.set(item.id, 0);
@@ -401,9 +407,11 @@ export async function generateDemoData(store) {
       }
       if (pendingCheques.length && dayOffset % 11 === 0) {
         const cheque = pendingCheques.shift();
-        const stored = (await store.list('payments')).find((payment) => payment.method === 'cheque' && payment.division === cheque.division && payment.cheque && payment.cheque.status === 'pending');
+        const stored = (await store.list('payments')).find((payment) => payment.method === 'cheque' && payment.division === cheque.division && payment.cheque && payment.cheque.status === 'pending' && !queuedClearIds.has(payment.id));
         if (stored) {
-          await store.update('payments', stored.id, {
+          queuedClearIds.add(stored.id);
+          chequesToClear.push({
+            paymentId: stored.id,
             cheque: { ...stored.cheque, status: 'cleared', statusDate: date, clearedAccountId: account().id },
           });
         }
@@ -491,6 +499,13 @@ export async function generateDemoData(store) {
     const payment = allPayments.find((row) => row.id === update.paymentId);
     if (!payment) continue;
     await store.update('payments', payment.id, { allocations: [...(payment.allocations || []), ...update.allocations] });
+  }
+
+  // Now that every voucher carries its allocations, clear the cheques that
+  // came due during seeding. The clearing patch touches only the cheque
+  // paper, so the C6 freeze on allocations is honoured, not bypassed.
+  for (const clear of chequesToClear) {
+    await store.update('payments', clear.paymentId, { cheque: clear.cheque });
   }
 
   await store.refreshDerivedStores();

@@ -16,9 +16,11 @@ import {
   listPending, markSent, markRejected, pendingCount, rejectedCount, batchIdFor,
   listDiscardVerify, DISCARD_VERIFY_META_KEY,
   discardRejected, discardAllRejected, retryRejected, retryAllRejected, contentFingerprint,
+  settleNotOnServer, settleConversionLockedPull, listPullDecisions,
+  NOT_ON_SERVER_ACCEPTED_META_KEY,
 } from './outbox.js';
 import { storeRule, normalizeLegacyBody, validateBody } from './rules.js';
-import { setServerTime, syncedNow } from './clock.js';
+import { setServerTime, syncedNow, serverNow } from './clock.js';
 import { PROTOCOL_VERSION } from '../config/backend.js';
 import { shrinkLogoDataUrl, logoFitsSync } from '../docs/logo.js';
 import { conversionChangeLocked } from '../domain/qty.js';
@@ -221,7 +223,7 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
       else if (state.blocked && state.blocked.kind === 'revoked') statusState = 'locked';
       else if (state.blocked) statusState = 'error';
       else if (state.lastError === 'login-required' || !session.token
-        || (session.expiresAt && Date.parse(session.expiresAt) <= Date.now())) statusState = 'locked';
+        || (session.expiresAt && Date.parse(session.expiresAt) <= serverNow())) statusState = 'locked';
       // A rejected change is never silent and never "synced": it outranks
       // offline/syncing/pending until the member retries or discards it.
       else if (queueUnreadable) statusState = 'error';
@@ -843,6 +845,12 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
       if (localItem && !localItem.deletedAt && conversionChangeLocked(localItem, body)) {
         const localDocs = await db.getAll('documents');
         if (conversionLockedOver(localItem, body, localDocs)) {
+          // An explicit keep-local settlement for this seq stands: the
+          // winner does not land, and no blocked row / cursor rewind
+          // resurrects a decision the owner already made.
+          const decisions = await listPullDecisions(db);
+          if (decisions.some((entry) => entry.store === storeName
+            && entry.id === body.id && Number(entry.seq) >= Number(seq))) return true;
           const flagged = await flagBlockedServerChange(storeName, body, seq, 'conversion-locked-pull', session);
           return flagged ? true : 'unlinked';
         }
@@ -1604,6 +1612,10 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
       }
       const outbox = await tx.getAll('outbox');
       const pendingKeys = new Set(outbox.filter((row) => !row.rejected).map((row) => recordKey(row.store, row.recordId)));
+      const decisionsRow = await tx.get('meta', 'pullChangeDecisions');
+      const pullDecisions = (decisionsRow && Array.isArray(decisionsRow.value)
+        ? decisionsRow.value : [])
+        .filter((entry) => entry && entry.decision === 'keep-local');
       let applied = 0;
       let keptLocal = 0;
       let settingsChanged = false;
@@ -1693,6 +1705,22 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
           if (localItem && !localItem.deletedAt && conversionChangeLocked(localItem, body)) {
             if (localDocs === null) localDocs = await tx.getAll('documents');
             if (conversionLockedOver(localItem, body, localDocs)) {
+              // Settled by explicit keep-local decision for this seq (or an
+              // earlier superseded one): skip without blocking, so the
+              // cursor passes and the decision survives every re-pull. A
+              // newer change for the same item blocks again, visibly.
+              const decision = pullDecisions.find((entry) => entry.store === change.store
+                && entry.id === change.id && Number(entry.seq) >= seq);
+              if (decision) {
+                const priorBlock = blocked.get(key);
+                if (priorBlock && Number(decision.seq) >= priorBlock.seq) blocked.delete(key);
+                const settledRow = await tx.get('outbox', `pull\u0000${change.store}\u0000${change.id}`);
+                if (settledRow && settledRow.direction === 'pull'
+                  && Number(decision.seq) >= (Number(settledRow.pullSeq) || 0)) {
+                  await tx.remove('outbox', settledRow.id);
+                }
+                continue;
+              }
               keptLocal += 1;
               keptKeys.add(key);
               // Hold the cursor before the earliest unapplied change for
@@ -1862,6 +1890,14 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
         if (landed.has(key) || kept.has(key) || queuedKeys.has(key)) continue;
         const local = await tx.get(marker.store, marker.id);
         if (!local || local.deletedAt || isDefaultRecord(local)) continue;
+        // A keep-local settlement accepted exactly this rev: the absence
+        // is decided, not a divergence to re-flag forever.
+        const acceptedRow = await tx.get('meta', NOT_ON_SERVER_ACCEPTED_META_KEY);
+        const accepted = acceptedRow && Array.isArray(acceptedRow.value)
+          ? acceptedRow.value : [];
+        if (accepted.some((entry) => entry && entry.store === marker.store
+          && entry.id === marker.id
+          && Number(entry.rev) === (Number(local.rev) || 0))) continue;
         const priorSync = await tx.get('recordSync', `${marker.store}:${marker.id}`);
         await tx.put('outbox', {
           id: key,
@@ -2162,7 +2198,7 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
         state.lastError = null;
         return { skipped: 'unlinked' };
       }
-      if (!session?.token || (session.expiresAt && Date.parse(session.expiresAt) <= Date.now())) {
+      if (!session?.token || (session.expiresAt && Date.parse(session.expiresAt) <= serverNow())) {
         state.lastError = 'login-required';
         if (onNeedsLogin) onNeedsLogin();
         return { skipped: 'login' };
@@ -2262,7 +2298,7 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
           cursor: Number(await store.getMeta('syncCursor', 0)) || 0,
         });
       }
-      if (!session.token || (session.expiresAt && Date.parse(session.expiresAt) <= Date.now())) {
+      if (!session.token || (session.expiresAt && Date.parse(session.expiresAt) <= serverNow())) {
         throw new api.SyncHttpError(401, 'login-required');
       }
       await quarantineSettingsBeforeFirstPull(session);
@@ -2317,7 +2353,7 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
           cursor: Number(await store.getMeta('syncCursor', 0)) || 0,
         });
       }
-      if (!session.token || (session.expiresAt && Date.parse(session.expiresAt) <= Date.now())) throw new api.SyncHttpError(401, 'login-required');
+      if (!session.token || (session.expiresAt && Date.parse(session.expiresAt) <= serverNow())) throw new api.SyncHttpError(401, 'login-required');
       const pulled = await pullAllLocked(session, { reset: true });
       if (pulled.unlinked) {
         state.lastError = null;
@@ -2449,6 +2485,47 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
    * inside that same sync. Returns the counts and how many are STILL
    * rejected after the sync, so the screen reports the truth, not hope.
    */
+  /**
+   * Explicit settlement for the two states discard cannot end (C13):
+   * not-on-server ('delete-local' | 'keep-local') and conversion-locked-pull
+   * ('keep-local' | 'accept-server'). Conversion decisions and deleting a
+   * local-only record are the owner's; keeping a local-only record (the
+   * non-owner settings case) is open to whoever holds the device. A settled
+   * conversion decision pulls incrementally at once so the freed cursor is
+   * proven, not promised. Returns { settled, reason?, outcome }.
+   */
+  function settleRejected(rowId, decision) {
+    return withSyncLock(async () => {
+      const row = await db.get('outbox', rowId);
+      if (!row || !row.rejected) return { settled: false, reason: 'not-rejected', outcome: null };
+      const session = getSession ? getSession() : null;
+      const isOwner = !session || !session.role || session.role === 'owner';
+      if (row.direction === 'pull' && row.reason === 'conversion-locked-pull') {
+        if (!isOwner) return { settled: false, reason: 'owner-only', outcome: null };
+        const result = await settleConversionLockedPull(db, rowId, decision);
+        if (!result.settled) return { ...result, outcome: null };
+        store.invalidate();
+        let outcome = null;
+        if (session && session.workspaceId) {
+          try {
+            outcome = await pullAllLocked(session, { reset: false });
+          } catch {
+            outcome = { complete: false, blockedSeq: null };
+          }
+        }
+        return { ...result, outcome };
+      }
+      if (row.direction !== 'pull' && row.reason === 'not-on-server') {
+        if (decision === 'delete-local' && !isOwner) {
+          return { settled: false, reason: 'owner-only', outcome: null };
+        }
+        const result = await settleNotOnServer(db, rowId, decision);
+        if (result.settled) store.invalidate();
+        return { ...result, outcome: null };
+      }
+      return { settled: false, reason: 'not-settleable', outcome: null };
+    });
+  }
   function retryAllRejectedAndSync() {
     return withSyncLock(async () => {
       const rows = await db.getAll('outbox');
@@ -2540,6 +2617,7 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
     discardAllRejectedAndRepull,
     retryRejectedAndRepull,
     retryAllRejectedAndSync,
+    settleRejected,
     withSyncLock,
     publish,
     applyPage,

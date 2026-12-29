@@ -341,6 +341,37 @@ async function renderRejected({ container, ctx, store, app }) {
           ctx.rerender();
         },
       }));
+    // C13 settlement paths: rows that plain ignore would recreate forever
+    // get an explicit owner decision instead of an endless rejected loop.
+    const settle = async (decision, confirmText) => {
+      if (confirmText && !(await confirmSheet({
+        title: t('round61.settleTitle'), message: confirmText, confirmLabel: t('round61.confirm'), tone: 'danger',
+      }))) return;
+      if (!app || !app.engine || !app.engine.settleRejected) {
+        toast(t('conflicts.errorHint'), { tone: 'warning' }); return;
+      }
+      try {
+        await app.engine.settleRejected(row.id, decision);
+        toast(t('round61.settled'), { tone: 'success' });
+      } catch (error) {
+        toast(error && error.code === 'owner-only' ? t('round61.settleOwnerOnly') : t('conflicts.errorHint'), { tone: 'warning' });
+      }
+      ctx.rerender();
+    };
+    if (row.reason === 'not-on-server' && row.direction !== 'pull') {
+      actions.appendChild(button({ label: t('round61.keepLocal'), tone: 'ghost', onClick: () => settle('keep-local') }));
+      actions.appendChild(button({
+        label: t('round61.deleteLocal'), tone: 'danger',
+        onClick: () => settle('delete-local', t('round61.deleteLocalConfirm')),
+      }));
+    }
+    if (row.reason === 'conversion-locked-pull' && row.direction === 'pull') {
+      actions.appendChild(button({ label: t('round61.keepConversion'), tone: 'ghost', onClick: () => settle('keep-local') }));
+      actions.appendChild(button({
+        label: t('round61.acceptServer'), tone: 'danger',
+        onClick: () => settle('accept-server', t('round61.acceptServerConfirm')),
+      }));
+    }
     container.appendChild(card({
       title: `${storeLabel(row.store)} · ${label}`,
       subtitle: t('conflicts.rejectedReason', { reason: rejectedReasonText(row) }),

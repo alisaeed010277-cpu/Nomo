@@ -78,7 +78,7 @@ export async function renderList(ctx, { types, listKey = 'sales' }) {
   const partyById = new Map(dataset.parties.map((party) => [party.id, party]));
   const derived = await store.derived();
   const chequeOptions = { chequeBalanceAt: settings.private.chequeBalanceAt };
-  const allocatedByDoc = allocationsByDocument(dataset.payments, chequeOptions);
+  const allocatedByDoc = allocationsByDocument(dataset.payments, { ...chequeOptions, documents: dataset.documents });
 
   const state = {
     search: '',
@@ -388,21 +388,30 @@ async function openEditorInner(ctx, { type, existing, division, reuseHistoryEntr
   // per supplier so changing the supplier is a Map lookup, not a rebuild.
   const lastPurchaseIndex = (() => {
     const index = new Map();
-    if (docType !== 'purchaseReturn') return index;
+    if (!isReturn) return index;
+    const sourceType = docType === 'saleReturn' ? 'sale' : 'purchase';
     const itemById = new Map(dataset.items.map((row) => [row.id, row]));
     const purchases = dataset.documents
-      .filter((document) => document.type === 'purchase' && document.division === draft.division)
+      .filter((document) => document.type === sourceType && document.division === draft.division)
       .sort((a, b) => (a.date !== b.date ? (a.date < b.date ? 1 : -1)
         : String(a.createdAt || '') < String(b.createdAt || '') ? 1 : -1));
     for (const document of purchases) {
       const seenInDocument = new Set();
-      for (const line of document.lines || []) {
-        if (!line || seenInDocument.has(line.itemId) || !(line.unitPrice > 0)) continue;
+      // H7: the return price is what was actually paid/received NET of
+      // line and invoice discounts — the gross unit price invented
+      // profit on every return of a discounted invoice.
+      const totals = computeDocumentTotals(document);
+      (document.lines || []).forEach((line, lineIndex) => {
+        if (!line || seenInDocument.has(line.itemId) || !(line.unitPrice > 0)) return;
         seenInDocument.add(line.itemId);
         const item = itemById.get(line.itemId);
-        if (!item) continue;
-        let price = line.unitPrice;
-        if (line.unit && line.unit !== item.baseUnit) {
+        if (!item) return;
+        const priced = totals.lines[lineIndex];
+        const baseQty3 = toBaseQty3(item, Math.trunc(line.qty3 || 0), line.unit || item.baseUnit);
+        let price = priced && baseQty3 > 0
+          ? Math.round((priced.netAfterInvoiceDiscount * 1000) / baseQty3)
+          : line.unitPrice;
+        if (!(priced && baseQty3 > 0) && line.unit && line.unit !== item.baseUnit) {
           const alt = unitsForItem(item).find((unit) => unit.name === line.unit);
           if (alt && alt.factor > 0) price = Math.round(line.unitPrice / alt.factor);
         }
@@ -412,12 +421,12 @@ async function openEditorInner(ctx, { type, existing, division, reuseHistoryEntr
           index.set(line.itemId, entry);
         }
         if (!entry.byParty.has(document.partyId)) entry.byParty.set(document.partyId, price);
-      }
+      });
     }
     return index;
   })();
   const lastPurchasePrice = (item) => {
-    if (docType !== 'purchaseReturn' || !item) return null;
+    if (!isReturn || !item) return null;
     const entry = lastPurchaseIndex.get(item.id);
     if (!entry) return null;
     // has(), not ||: a converted price can legitimately round to 0, and the
@@ -450,6 +459,12 @@ async function openEditorInner(ctx, { type, existing, division, reuseHistoryEntr
     emptyHint: t(isPurchaseSide ? 'parties.pickSupplierEmptyHint' : 'parties.pickCustomerEmptyHint'),
     onSelect: (value) => {
       draft.partyId = value;
+      // A source invoice belongs to its party: switching party unlinks it.
+      if (draft.sourceDocumentId) {
+        const source = dataset.documents.find((row) => row.id === draft.sourceDocumentId);
+        if (!source || source.partyId !== value) draft.sourceDocumentId = null;
+      }
+      renderSource();
       // due date = invoice date + the party's credit days (defaults 35 customers / 30 suppliers)
       applyDueDate();
       updateTotals();
@@ -466,6 +481,87 @@ async function openEditorInner(ctx, { type, existing, division, reuseHistoryEntr
       draft.paidAccountId = value;
     },
   });
+
+  // H7: a return can name its original invoice. Picking one links
+  // sourceDocumentId (the store caps the quantity at what is left of it)
+  // and, on an empty editor, fills the lines with the remaining
+  // quantities at the NET price actually paid/received. With lines
+  // already typed it only links and re-prices matching items.
+  const sourceNode = el('div');
+  function renderSource() {
+    clear(sourceNode);
+    if (!isReturn) return;
+    const sourceType = docType === 'saleReturn' ? 'sale' : 'purchase';
+    const candidates = dataset.documents
+      .filter((document) => document.type === sourceType
+        && document.division === draft.division
+        && document.partyId === draft.partyId)
+      .sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
+    const picker = searchSelect({
+      items: candidates.map((document) => ({
+        value: document.id,
+        label: document.number || document.id,
+        sub: `${fmtDate(document.date)} · ${money(computeDocumentTotals(document).total)}`,
+      })),
+      value: draft.sourceDocumentId,
+      placeholder: draft.partyId ? t('round61.pickSource') : t('round61.pickPartyFirst'),
+      title: t('round61.sourceDocument'),
+      allowClear: true,
+      onSelect: (value) => {
+        draft.sourceDocumentId = value || null;
+        if (value) fillFromSource(value);
+        renderSource();
+        renderLines();
+        updateTotals();
+      },
+    });
+    sourceNode.appendChild(field({ label: t('round61.sourceDocument'), control: picker.node }));
+  }
+  function fillFromSource(sourceId) {
+    const source = dataset.documents.find((row) => row.id === sourceId);
+    if (!source) return;
+    const itemById = new Map(items.map((row) => [row.id, row]));
+    const returned = new Map();
+    for (const row of dataset.documents) {
+      if (row.type !== docType || row.sourceDocumentId !== sourceId) continue;
+      if (existing && row.id === existing.id) continue;
+      for (const line of row.lines || []) {
+        const item = itemById.get(line.itemId);
+        if (!item) continue;
+        returned.set(line.itemId, (returned.get(line.itemId) || 0)
+          + toBaseQty3(item, Math.trunc(line.qty3 || 0), line.unit || item.baseUnit));
+      }
+    }
+    const totals = computeDocumentTotals(source);
+    const sourceLines = (source.lines || []).map((line, lineIndex) => {
+      const item = itemById.get(line.itemId);
+      if (!item) return null;
+      const baseQty3 = toBaseQty3(item, Math.trunc(line.qty3 || 0), line.unit || item.baseUnit);
+      const remaining = baseQty3 - (returned.get(line.itemId) || 0);
+      const priced = totals.lines[lineIndex];
+      const netPrice = priced && baseQty3 > 0
+        ? Math.round((priced.netAfterInvoiceDiscount * 1000) / baseQty3) : line.unitPrice;
+      return { item, remaining, netPrice, expiry: line.expiry || '' };
+    }).filter(Boolean);
+    if (!draft.lines.some((line) => line.itemId)) {
+      draft.lines = sourceLines
+        .filter((row) => row.remaining > 0)
+        .map((row) => ({
+          itemId: row.item.id, qty3: row.remaining, unit: row.item.baseUnit,
+          unitPrice: row.netPrice, expiry: row.expiry,
+        }));
+      for (const line of draft.lines) autoPriced.set(line, line.unitPrice);
+      return;
+    }
+    for (const line of draft.lines) {
+      const match = sourceLines.find((row) => row.item.id === line.itemId);
+      if (match && (!line.unitPrice || autoPriced.get(line) === line.unitPrice)) {
+        line.unitPrice = match.netPrice;
+        line._baseUnitPrice = null;
+        autoPriced.set(line, match.netPrice);
+      }
+    }
+  }
 
   function updateTotals() {
     const preview = { ...draft, lines: draft.lines };
@@ -527,7 +623,7 @@ async function openEditorInner(ctx, { type, existing, division, reuseHistoryEntr
           value: row.id,
           label: itemDisplayName(row),
           sub: `${row.baseUnit}${row.tracksStock === false ? ` · ${t('items.noStock')}` : ''}${row.active === false ? ` · ${t('common.disabled')}` : ''}`,
-          meta: money((isPurchaseSide ? (lastPurchasePrice(row) || row.defaultCost) : row.defaultSalePrice) || 0),
+          meta: money((isPurchaseSide ? (lastPurchasePrice(row) || row.defaultCost) : (lastPurchasePrice(row) || row.defaultSalePrice)) || 0),
         })),
         value: line.itemId,
         placeholder: t('documents.chooseItem'),
@@ -538,7 +634,8 @@ async function openEditorInner(ctx, { type, existing, division, reuseHistoryEntr
           const chosen = items.find((row) => row.id === value);
           if (chosen) {
             line.unit = chosen.baseUnit;
-            const price = isPurchaseSide ? (lastPurchasePrice(chosen) || chosen.defaultCost) : chosen.defaultSalePrice;
+            line._baseUnitPrice = null;
+            const price = isPurchaseSide ? (lastPurchasePrice(chosen) || chosen.defaultCost) : (lastPurchasePrice(chosen) || chosen.defaultSalePrice);
             if (previousItemId && previousItemId !== value) {
               // A different item never inherits the old item's price — not
               // even a price typed by hand for the old item, and not on a
@@ -578,12 +675,27 @@ async function openEditorInner(ctx, { type, existing, division, reuseHistoryEntr
         placeholder: t('documents.unit'),
         title: t('documents.unit'),
         onSelect: (value) => {
-          // The price is per chosen unit: switching sack -> ton scales it by the
-          // factor ratio, or a ton would sell at one sack's price.
+          // H16: a unit whose per-item datum is missing has factor null;
+          // switching through it used to strand the price (sack price on
+          // a ton). Refuse the switch and say which datum to fill in.
           const from = units.find((unit) => unit.name === line.unit);
           const to = units.find((unit) => unit.name === value);
-          if (from && to && from.factor > 0 && to.factor > 0 && line.unitPrice) {
-            line.unitPrice = Math.round(line.unitPrice * to.factor / from.factor);
+          if (!to || to.missing || !(to.factor > 0)) {
+            toast(t(to && to.missing === 'bagsPerTon'
+              ? 'documents.bagsPerTonMissing' : 'documents.packWeightMissing'),
+            { tone: 'warning', duration: 5000 });
+            renderLines();
+            return;
+          }
+          // The price is per chosen unit: switching sack -> ton scales it
+          // by the factor ratio, or a ton would sell at one sack's price.
+          // The base-unit price is the anchor, so a round trip through
+          // any configured units returns to the same price.
+          if (line.unitPrice && from && from.factor > 0) {
+            line._baseUnitPrice = line.unitPrice / from.factor;
+          }
+          if (line._baseUnitPrice) {
+            line.unitPrice = Math.round(line._baseUnitPrice * to.factor);
             if (autoPriced.has(line)) autoPriced.set(line, line.unitPrice);
           }
           line.unit = value;
@@ -625,6 +737,9 @@ async function openEditorInner(ctx, { type, existing, division, reuseHistoryEntr
             scale: 2,
             onChange: (value) => {
               line.unitPrice = value || 0;
+              const chosen = item ? unitsForItem(item).find((unit) => unit.name === line.unit) : null;
+              line._baseUnitPrice = chosen && chosen.factor > 0
+                ? line.unitPrice / chosen.factor : null;
               updateTotals();
             },
           }),
@@ -748,6 +863,8 @@ async function openEditorInner(ctx, { type, existing, division, reuseHistoryEntr
       : null);
 
   body.appendChild(headerRow);
+  body.appendChild(sourceNode);
+  renderSource();
   body.appendChild(sectionTitle(t('documents.lines')));
   body.appendChild(linesNode);
   body.appendChild(sectionTitle(t('documents.payment')));
@@ -813,7 +930,7 @@ async function openEditorInner(ctx, { type, existing, division, reuseHistoryEntr
         // Strip editor-only fields (_hintNode is a DOM node): IndexedDB
         // cannot clone it and the save died silently in 3.3.18.
         lines: draft.lines.filter((line) => line.itemId).map((line) => {
-          const { _hintNode, ...clean } = line;
+          const { _hintNode, _baseUnitPrice, ...clean } = line;
           return clean;
         }),
       };
@@ -1041,9 +1158,12 @@ export function listViewFor(type) {
 }
 
 /** One validation entry as a sentence naming its field and line. */
+const STORE_CODE_TEXT = {}; // texts live in i18n validation.*
+
 export function validationEntryText(entry) {
   const line = Number.isInteger(entry && entry.index) ? digits(String(entry.index + 1)) : null;
-  const text = t(entry.code, { ...(entry.params || {}), line });
+  const text = STORE_CODE_TEXT[entry.code]
+    || t(entry.code, { ...(entry.params || {}), line });
   const prefix = line ? t('validation.linePrefix', { line }) : '';
   return line && !text.startsWith(prefix) ? `${prefix}: ${text}` : text;
 }
@@ -1054,6 +1174,7 @@ export function documentErrorMessages(error) {
   if (errors.length) return errors.map((entry) => validationEntryText(entry));
   // Params carry the specifics the message names — e.g. the linked
   // document numbers blocking an invoice delete.
+  if (error && error.code && STORE_CODE_TEXT[error.code]) return [STORE_CODE_TEXT[error.code]];
   if (error && error.code && t(error.code) !== error.code) {
     return [t(error.code, (error.details && error.details.params) || undefined)];
   }
@@ -1190,7 +1311,7 @@ export async function renderDetail(ctx) {
       if (column.key === 'qty') return qty(line.qty3, line.unit);
       if (column.key === 'price') return money(line.unitPrice);
       if (column.key === 'discount') return line.discountAmount ? money(line.discountAmount) : '—';
-      if (column.key === 'net') return money(line.netAfterInvoiceDiscount);
+      if (column.key === 'net') return money(line.net);
       return '';
     },
   });
@@ -1236,7 +1357,7 @@ function documentPrintNode(document, party, itemById) {
       el('td', {}, item ? item.name : ''),
       el('td', {}, qty(line.qty3, line.unit)),
       el('td', {}, money(line.unitPrice)),
-      el('td', {}, money(line.netAfterInvoiceDiscount))));
+      el('td', {}, money(line.net))));
   }
   table.appendChild(tbody);
   wrapper.appendChild(table);

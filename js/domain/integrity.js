@@ -151,7 +151,7 @@ export function checkIntegrity(dataset, options = {}) {
   // raise a false over-allocation alarm, and a real excess hidden by a
   // discount must still be caught.
   const chequeBalanceAt = dataset.settingsPrivate ? dataset.settingsPrivate.chequeBalanceAt : 'receipt';
-  const allocatedByInvoice = allocationsByDocument(payments, { chequeBalanceAt });
+  const allocatedByInvoice = allocationsByDocument(payments, { chequeBalanceAt, documents });
   for (const payment of payments) {
     for (const allocation of payment.allocations || []) {
       if (allocation && allocation.documentId && !documentById.has(allocation.documentId)) {

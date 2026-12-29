@@ -6,6 +6,7 @@
 // reason, until the owner retries or ignores them).
 
 import { SESSION_KEY } from '../auth/session.js';
+import { validateBody, normalizeLegacyBody } from './rules.js';
 
 export const OUTBOX_STORE = 'outbox';
 
@@ -100,7 +101,13 @@ export async function listPending(db) {
     .sort((left, right) => {
       const rank = pendingRank(left.latest) - pendingRank(right.latest);
       if (rank) return rank;
-      return left.firstAt < right.firstAt ? -1 : left.firstAt > right.firstAt ? 1 : 0;
+      // Documents inside their rank follow the stock timeline, not touch
+      // time: a batch boundary (>200 queued) must never send a sale in
+      // batch one and the purchase covering it in batch two.
+      const documents = compareDocumentRows(left.latest, right.latest);
+      if (documents) return documents;
+      if (left.firstAt !== right.firstAt) return left.firstAt < right.firstAt ? -1 : 1;
+      return String(left.latest.recordId) < String(right.latest.recordId) ? -1 : 1;
     })
     .map((group) => {
       // A queue written before the one-row-per-record rule can hold older
@@ -244,6 +251,36 @@ export async function discardAllRejected(db) {
  * delete-has-movements while their documents waited in batch two), then
  * child puts, then reference deletes last.
  */
+/**
+ * Document order inside the queue. Puts follow the replay timeline —
+ * (date, stock-in before stock-out on the same day: purchase/saleReturn
+ * before sale/purchaseReturn/compensation, createdAt) — so any prefix of
+ * the queue is a book the server can accept. Deletes run the exact reverse
+ * (newest first, stock-out children before the purchases they drew on), so
+ * a tombstone batch never orphans a return whose purchase already went.
+ * Returns 0 for non-documents and for a put against a delete (pendingRank
+ * already separated those).
+ */
+const DOCUMENT_TYPE_PRIORITY = {
+  purchase: 0, saleReturn: 0, sale: 1, purchaseReturn: 1, compensation: 1, purchaseCredit: 1,
+};
+function isDeleteRow(row) {
+  return Boolean(row && (row.op === 'delete' || (row.body && row.body.deletedAt)));
+}
+export function compareDocumentRows(left, right) {
+  if (!left || !right || left.store !== 'documents' || right.store !== 'documents') return 0;
+  if (isDeleteRow(left) !== isDeleteRow(right)) return 0;
+  const a = left.body || {};
+  const b = right.body || {};
+  const byDate = String(a.date || '') < String(b.date || '') ? -1
+    : String(a.date || '') > String(b.date || '') ? 1 : 0;
+  const byType = (DOCUMENT_TYPE_PRIORITY[a.type] ?? 1) - (DOCUMENT_TYPE_PRIORITY[b.type] ?? 1);
+  const byCreated = String(a.createdAt || '') < String(b.createdAt || '') ? -1
+    : String(a.createdAt || '') > String(b.createdAt || '') ? 1 : 0;
+  const order = byDate || byType || byCreated;
+  return isDeleteRow(left) ? -order : order;
+}
+
 function pendingRank(row) {
   const store = row && row.store;
   const isDelete = Boolean(row && (row.op === 'delete' || (row.body && row.body.deletedAt)));
@@ -272,6 +309,8 @@ export function retryOrder(rows) {
   return [...(rows || [])].sort((left, right) => {
     const rank = (RETRY_RANK[left.store] ?? 99) - (RETRY_RANK[right.store] ?? 99);
     if (rank) return rank;
+    const documents = compareDocumentRows(left, right);
+    if (documents) return documents;
     return String(left.at || '') < String(right.at || '') ? -1
       : String(left.at || '') > String(right.at || '') ? 1 : 0;
   });
@@ -412,4 +451,164 @@ export function batchIdFor(rows) {
     body: row.body ?? null,
   })));
   return `batch2-${contentFingerprint(text)}-${list.length}`;
+}
+
+/* ---------------------------------------------------- C13: settlement */
+
+/**
+ * Explicit settlement decisions for the two rejection states that used to
+ * loop forever. Discarding is NOT settlement (its confirm promises no
+ * record is deleted, and a discarded not-on-server / conversion-locked row
+ * rightly returns); these are the deliberate exits, called only from an
+ * explicit owner decision in the UI:
+ *
+ *  - not-on-server + 'delete-local': the local-only record is tombstoned
+ *    (never queued — the server never held it), its body kept in a capped
+ *    local safety list, the row and any verify marker removed.
+ *  - not-on-server + 'keep-local': the record stays local by decision;
+ *    the accepted rev is remembered so the verify scan does not re-flag
+ *    it. A later edit is a new push with its own verdict.
+ *  - conversion-locked-pull + 'keep-local': the decision (store, id, seq)
+ *    is remembered; that server change (and any earlier superseded one)
+ *    is skipped on every later pull and the cursor passes it. A NEWER
+ *    change for the same record is judged fresh.
+ *  - conversion-locked-pull + 'accept-server': the server body lands by
+ *    decision, conversion rewrite included, and the cursor advances past
+ *    its seq (never past another still-blocked change).
+ */
+export const PULL_DECISIONS_META_KEY = 'pullChangeDecisions';
+export const NOT_ON_SERVER_ACCEPTED_META_KEY = 'notOnServerAccepted';
+export const DISCARDED_LOCAL_ONLY_META_KEY = 'discardedLocalOnlyRecords';
+
+export async function listPullDecisions(db) {
+  const row = await db.get('meta', PULL_DECISIONS_META_KEY);
+  const list = row && Array.isArray(row.value) ? row.value : [];
+  return list.filter((entry) => entry && entry.store && entry.id
+    && entry.decision === 'keep-local' && Number.isFinite(Number(entry.seq)));
+}
+
+async function dropDiscardMarkerInTx(tx, store, id) {
+  const row = await tx.get('meta', DISCARD_VERIFY_META_KEY);
+  const current = row && Array.isArray(row.value) ? row.value : [];
+  const remaining = current.filter((entry) => !(entry && entry.store === store && entry.id === id));
+  if (remaining.length !== current.length) {
+    await tx.put('meta', { key: DISCARD_VERIFY_META_KEY, value: remaining });
+  }
+}
+
+export async function settleNotOnServer(db, rowId, decision) {
+  if (!['delete-local', 'keep-local'].includes(decision)) {
+    return { settled: false, reason: 'unknown-decision' };
+  }
+  const row = await db.get(OUTBOX_STORE, rowId);
+  if (!row || !row.rejected || row.direction === 'pull' || row.reason !== 'not-on-server') {
+    return { settled: false, reason: 'not-settleable' };
+  }
+  if (decision === 'delete-local' && row.store === 'settings') {
+    // Settings are never tombstoned: the book's own settings row has no
+    // server copy to fall back to. keep-local is its settlement.
+    return { settled: false, reason: 'settings-keep-local-only' };
+  }
+  let outcome = { settled: false, reason: 'not-settleable' };
+  await db.tx([row.store, OUTBOX_STORE, 'meta'], 'readwrite', async (tx) => {
+    const current = await tx.get(OUTBOX_STORE, rowId);
+    if (!current || !current.rejected || current.reason !== 'not-on-server') return;
+    const local = await tx.get(row.store, row.recordId);
+    const now = new Date().toISOString();
+    if (decision === 'keep-local') {
+      const acceptedRow = await tx.get('meta', NOT_ON_SERVER_ACCEPTED_META_KEY);
+      const accepted = (acceptedRow && Array.isArray(acceptedRow.value) ? acceptedRow.value : [])
+        .filter((entry) => !(entry && entry.store === row.store && entry.id === row.recordId));
+      accepted.push({
+        store: row.store, id: row.recordId,
+        rev: Number(local && local.rev) || Number(current.rev) || 0, at: now,
+      });
+      await tx.put('meta', {
+        key: NOT_ON_SERVER_ACCEPTED_META_KEY, value: accepted.slice(-100),
+      });
+    } else if (local && !local.deletedAt) {
+      const safetyRow = await tx.get('meta', DISCARDED_LOCAL_ONLY_META_KEY);
+      const safety = safetyRow && Array.isArray(safetyRow.value) ? safetyRow.value : [];
+      safety.push({ store: row.store, id: row.recordId, body: local, discardedAt: now });
+      await tx.put('meta', {
+        key: DISCARDED_LOCAL_ONLY_META_KEY, value: safety.slice(-20),
+      });
+      await tx.put(row.store, {
+        ...local, deletedAt: now, updatedAt: now, rev: (Number(local.rev) || 0) + 1,
+      });
+    }
+    await tx.remove(OUTBOX_STORE, current.id);
+    await dropDiscardMarkerInTx(tx, row.store, row.recordId);
+    outcome = { settled: true, decision, store: row.store, id: row.recordId };
+  });
+  return outcome;
+}
+
+export async function settleConversionLockedPull(db, rowId, decision) {
+  if (!['keep-local', 'accept-server'].includes(decision)) {
+    return { settled: false, reason: 'unknown-decision' };
+  }
+  const row = await db.get(OUTBOX_STORE, rowId);
+  if (!row || !row.rejected || row.direction !== 'pull'
+    || row.reason !== 'conversion-locked-pull') {
+    return { settled: false, reason: 'not-settleable' };
+  }
+  const seq = Number(row.pullSeq) || 0;
+  let outcome = { settled: false, reason: 'not-settleable' };
+  await db.tx([row.store, OUTBOX_STORE, 'meta', 'recordSync'], 'readwrite', async (tx) => {
+    const current = await tx.get(OUTBOX_STORE, rowId);
+    if (!current || !current.rejected || current.direction !== 'pull'
+      || current.reason !== 'conversion-locked-pull') return;
+    const now = new Date().toISOString();
+    if (decision === 'keep-local') {
+      const decisionsRow = await tx.get('meta', PULL_DECISIONS_META_KEY);
+      const decisions = (decisionsRow && Array.isArray(decisionsRow.value)
+        ? decisionsRow.value : [])
+        .filter((entry) => !(entry && entry.store === row.store && entry.id === row.recordId));
+      decisions.push({
+        store: row.store, id: row.recordId, seq, decision: 'keep-local', at: now,
+      });
+      await tx.put('meta', { key: PULL_DECISIONS_META_KEY, value: decisions.slice(-100) });
+      await tx.remove(OUTBOX_STORE, current.id);
+      outcome = { settled: true, decision, store: row.store, id: row.recordId, seq };
+      return;
+    }
+    // accept-server: never stomp a pending local edit of the same record —
+    // that edit gets its own push verdict first.
+    const pending = await tx.get(OUTBOX_STORE, `${row.store}\u0000${row.recordId}`);
+    if (pending && !pending.rejected && pending.direction !== 'pull') {
+      outcome = { settled: false, reason: 'pending-local-edit' };
+      return;
+    }
+    const body = normalizeLegacyBody(row.store, { ...(current.body || {}) });
+    if (!body.id || body.id !== row.recordId || !validateBody(row.store, body).ok) {
+      outcome = { settled: false, reason: 'invalid-server-change' };
+      return;
+    }
+    await tx.put(row.store, body);
+    await tx.put('recordSync', {
+      id: `${row.store}:${row.recordId}`, store: row.store, recordId: row.recordId, seq,
+    });
+    await tx.remove(OUTBOX_STORE, current.id);
+    // Any earlier keep-local decision for this record is superseded.
+    const decisionsRow = await tx.get('meta', PULL_DECISIONS_META_KEY);
+    const decisions = (decisionsRow && Array.isArray(decisionsRow.value)
+      ? decisionsRow.value : [])
+      .filter((entry) => !(entry && entry.store === row.store && entry.id === row.recordId));
+    await tx.put('meta', { key: PULL_DECISIONS_META_KEY, value: decisions });
+    // Free the cursor past this seq, but never past another blocked change.
+    const remaining = (await tx.getAll(OUTBOX_STORE))
+      .filter((entry) => entry.rejected && entry.direction === 'pull'
+        && Number(entry.pullSeq) > 0)
+      .map((entry) => Number(entry.pullSeq));
+    const cursorRow = await tx.get('meta', 'syncCursor');
+    const cursor = Number(cursorRow && cursorRow.value) || 0;
+    const earliest = remaining.length ? Math.min(...remaining) : null;
+    const next = earliest !== null && earliest <= seq
+      ? Math.min(cursor, Math.max(0, earliest - 1))
+      : Math.max(cursor, seq);
+    if (next !== cursor) await tx.put('meta', { key: 'syncCursor', value: next });
+    outcome = { settled: true, decision, store: row.store, id: row.recordId, seq, cursor: next };
+  });
+  return outcome;
 }

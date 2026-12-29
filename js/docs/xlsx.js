@@ -198,14 +198,24 @@ function stylesXml() {
 function cellXml(reference, cell) {
   const style = cell.style ? ` s="${cell.style}"` : '';
   const empty = cell.value === '' || cell.value === null || cell.value === undefined;
-  if (cell.type === 'number') {
-    return empty ? `<c r="${reference}"${style}/>` : `<c r="${reference}"${style}><v>${Number(cell.value) || 0}</v></c>`;
-  }
-  if (cell.type === 'date' || cell.type === 'datetime') {
-    return empty ? `<c r="${reference}"${style}/>` : `<c r="${reference}"${style}><v>${cell.value}</v></c>`;
-  }
   if (empty) return `<c r="${reference}"${style}/>`;
-  return `<c r="${reference}"${style} t="inlineStr"><is><t xml:space="preserve">${escapeXml(cell.value)}</t></is></c>`;
+  // H17: a string is text whatever type the column (or the caller) claims.
+  // The totals label «الإجمالي» sits in a date column in the sales/purchases/
+  // treasury/cheques reports; writing it as <v>الإجمالي</v> — a text value in
+  // a numeric cell — made Excel refuse/repair the whole file. Only a real
+  // finite number may enter <v>.
+  if (typeof cell.value === 'string'
+    || (cell.type !== 'number' && cell.type !== 'date' && cell.type !== 'datetime')
+    || !Number.isFinite(Number(cell.value))) {
+    return `<c r="${reference}"${style} t="inlineStr"><is><t xml:space="preserve">${escapeXml(cell.value)}</t></is></c>`;
+  }
+  return `<c r="${reference}"${style}><v>${Number(cell.value)}</v></c>`;
+}
+
+/** A string cell is text even in a date/number column (H17, see cellXml). */
+function cellTypeOf(value, column) {
+  if (typeof value.value === 'string' && value.value !== '') return 'text';
+  return value.type || (column && column.type) || 'text';
 }
 
 /**
@@ -245,7 +255,7 @@ export function buildWorkbook({ sheets, title = 'تقرير', rightToLeft = true
       const zebra = rowIndex % 2 === 1;
       const cells = row.map((cell, index) => {
         const value = cell && typeof cell === 'object' && 'value' in cell ? cell : { value: cell };
-        const type = value.type || (columns[index] && columns[index].type) || 'text';
+        const type = cellTypeOf(value, columns[index]);
         const base = type === 'number' ? STYLE.money : type === 'date' ? STYLE.date
           : type === 'datetime' ? STYLE.datetime : STYLE.text;
         // a date cell must keep the date style on every row: the zebra text style is
@@ -261,7 +271,7 @@ export function buildWorkbook({ sheets, title = 'تقرير', rightToLeft = true
     const totalRow = sheet.totals && sheet.totals.length
       ? `<row r="${totalsRowNumber}" ht="22" customHeight="1">${sheet.totals.map((cell, index) => {
         const value = cell && typeof cell === 'object' && 'value' in cell ? cell : { value: cell };
-        const type = value.type || (columns[index] && columns[index].type) || 'text';
+        const type = cellTypeOf(value, columns[index]);
         return cellXml(`${columnName(index)}${totalsRowNumber}`, { ...value, type, style: STYLE.total });
       }).join('')}</row>`
       : '';

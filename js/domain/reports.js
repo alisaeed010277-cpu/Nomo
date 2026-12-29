@@ -2,7 +2,7 @@
 // table renderer can draw it, print it and export it as CSV.
 
 import { DIVISION_IDS, DOCUMENT_TYPE_ROLE, divisionSuffix, itemDisplayName } from '../config/divisions.js';
-import { computeDocumentTotals, computeAging, buildStatement, computePartyBalances, compareChronological, purchaseCreditApplied, purchaseCreditCogsShare, purchaseCreditPeriodDelta, localToday } from './ledger.js';
+import { computeDocumentTotals, computeAging, buildStatement, computePartyBalances, compareChronological, purchaseCreditApplied, purchaseCreditCogsShare, purchaseCreditPeriodDelta, localToday, isLiveDocument, isLiveRecord, openingCountsAt, cairoDayOf } from './ledger.js';
 import { inRange, computeProfit, incomeStatement, netSalesByMonth } from './profit.js';
 import { divRoundHalfUp, mulDivRoundHalfUp } from './money.js';
 import { costPerBaseUnit, expiryReport as buildExpiryReport, replayStock, STOCK_EFFECT, sortDocuments } from './stock.js';
@@ -54,19 +54,19 @@ function recordDivision(record, party) {
 // runs on that party's own rows instead of rescanning the book per party.
 // The purchase-credit pool is per party+item, so the slice reads the same.
 function groupRecordsByParty(documents, payments, openingBalances) {
-  const group = (rows) => {
+  const group = (rows, live) => {
     const map = new Map();
     for (const row of rows || []) {
-      if (!row || !row.partyId) continue;
+      if (!row || !row.partyId || !live(row)) continue;
       if (!map.has(row.partyId)) map.set(row.partyId, []);
       map.get(row.partyId).push(row);
     }
     return map;
   };
   return {
-    documents: group(documents),
-    payments: group(payments),
-    openingBalances: group(openingBalances),
+    documents: group(documents, isLiveDocument),
+    payments: group(payments, isLiveRecord),
+    openingBalances: group(openingBalances, isLiveRecord),
   };
 }
 
@@ -105,6 +105,7 @@ export function salesAndPurchasesReport({ documents, range, division, type, part
   const totals = emptyTotals(columns);
   const rows = [];
   for (const document of documents || []) {
+    if (!isLiveDocument(document)) continue;
     if (division && division !== 'consolidated' && document.division !== division) continue;
     if (type && document.type !== type) continue;
     if (!inRange(document.date, range)) continue;
@@ -153,13 +154,14 @@ export function itemProfitabilityReport({ items, documents, docCosts, range, div
     ? purchaseCreditApplied({ documents, items, asOf: range.to })
     : null;
   for (const document of documents || []) {
+    if (!isLiveDocument(document)) continue;
     if (division && division !== 'consolidated' && document.division !== division) continue;
     if (!inRange(document.date, range)) continue;
     const totals = computeDocumentTotals(document);
     const costs = docCosts && docCosts.get(document.id) ? docCosts.get(document.id) : null;
     const sign = document.type === 'sale' ? 1 : document.type === 'saleReturn' ? -1 : 0;
     if (!sign && document.type !== 'purchaseCredit' && document.type !== 'purchaseReturn'
-      && document.type !== 'compensation') continue;
+      && document.type !== 'compensation' && document.type !== 'purchase') continue;
     for (const line of totals.lines) {
       const row = byItem.get(line.itemId);
       if (!row) continue;
@@ -187,15 +189,29 @@ export function itemProfitabilityReport({ items, documents, docCosts, range, div
         row.cost += costLine ? costLine.costPiasters : 0;
         continue;
       }
+      if (document.type === 'purchase') {
+        // Only the shortfall variance a covering purchase books to COGS
+        // (C4) touches item profit; the purchase itself is stock, not cost.
+        if (costLine) row.cost += Math.trunc(costLine.shortfallVariance || 0);
+        continue;
+      }
       if (document.type === 'purchaseReturn') {
         // Same gain division profit books: refund minus the cost the goods
-        // left stock at, as a cost reduction on this item.
-        if (costLine) row.cost += costLine.costPiasters - line.netAfterInvoiceDiscount;
+        // left stock at, as a cost reduction on this item. An untracked
+        // item held no stock and gains nothing (H1).
+        const item = (items || []).find((row2) => row2 && row2.id === line.itemId);
+        if (costLine && !(item && item.tracksStock === false)) {
+          row.cost += costLine.costPiasters - line.netAfterInvoiceDiscount;
+        }
         continue;
       }
       row.qty3 += (costLine ? costLine.baseQty3 : line.qty3) * sign;
       row.revenue += line.netAfterInvoiceDiscount * sign;
       row.cost += (costLine ? costLine.costPiasters : 0) * sign;
+      // A sale return settling a shortfall books its variance to COGS too.
+      if (document.type === 'saleReturn' && costLine) {
+        row.cost += Math.trunc(costLine.shortfallVariance || 0);
+      }
     }
   }
   // The stranding correction, as in division profit: a return in this
@@ -206,6 +222,7 @@ export function itemProfitabilityReport({ items, documents, docCosts, range, div
   if (range && range.from && docCosts) {
     const deltas = purchaseCreditPeriodDelta({ documents, items, from: range.from, to: range.to });
     for (const document of documents || []) {
+      if (!isLiveDocument(document)) continue;
       if (division && division !== 'consolidated' && document.division !== division) continue;
       const delta = deltas.get(document.id);
       if (!delta) continue;
@@ -266,7 +283,7 @@ export function partyProfitabilityReport({ parties, documents, docCosts, range, 
     // Only the side the report is about: a supplier-only party has no place (as a
     // zero row) in customer profitability, and vice versa.
     if (supplier ? !party.isSupplier : !party.isCustomer) {
-      const hasMovements = (documents || []).some((doc) => doc.partyId === party.id && wanted.includes(doc.type));
+      const hasMovements = (documents || []).some((doc) => isLiveDocument(doc) && doc.partyId === party.id && wanted.includes(doc.type));
       if (!hasMovements) continue;
     }
     eligible.set(party.id, party);
@@ -289,7 +306,7 @@ export function partyProfitabilityReport({ parties, documents, docCosts, range, 
     ? purchaseCreditApplied({ documents, items, asOf: range.to })
     : null;
   for (const document of documents || []) {
-    if (!wanted.includes(document.type)) continue;
+    if (!isLiveDocument(document) || !wanted.includes(document.type)) continue;
     if (division && division !== 'consolidated' && document.division !== division) continue;
     if (!inRange(document.date, range)) continue;
     const party = eligible.get(document.partyId);
@@ -322,6 +339,7 @@ export function partyProfitabilityReport({ parties, documents, docCosts, range, 
     } else {
       row.revenue += totals.total * sign;
       row.cost += (costs ? costs.totalCost : 0) * sign;
+      if (document.type === 'saleReturn' && costs) row.cost += Math.trunc(costs.cogsAdjustment || 0);
     }
   }
   // The stranding correction, as in division profit and partySummary: a
@@ -334,6 +352,7 @@ export function partyProfitabilityReport({ parties, documents, docCosts, range, 
   if (supplier && range && range.from && docCosts) {
     const deltas = purchaseCreditPeriodDelta({ documents, items, from: range.from, to: range.to });
     for (const document of documents || []) {
+      if (!isLiveDocument(document)) continue;
       if (division && division !== 'consolidated' && document.division !== division) continue;
       const delta = deltas.get(document.id);
       const costEntry = docCosts.get(document.id);
@@ -488,9 +507,9 @@ export function partySummaryReport({ parties, documents, payments, openingBalanc
       // or an opening balance alone — keeps its balance visible here.
       const wantedTypes = supplier
         ? ['purchase', 'purchaseReturn', 'purchaseCredit'] : ['sale', 'saleReturn', 'compensation'];
-      const hasMovements = (documents || []).some((doc) => doc.partyId === party.id && wantedTypes.includes(doc.type))
-        || (payments || []).some((pay) => pay.partyId === party.id && pay.role === role)
-        || (openingBalances || []).some((row) => row.partyId === party.id && row.role === role);
+      const hasMovements = (documents || []).some((doc) => isLiveDocument(doc) && doc.partyId === party.id && wantedTypes.includes(doc.type))
+        || (payments || []).some((pay) => isLiveRecord(pay) && pay.partyId === party.id && pay.role === role)
+        || (openingBalances || []).some((row) => isLiveRecord(row) && row.partyId === party.id && row.role === role);
       if (!hasMovements) continue;
     }
     eligible.set(party.id, party);
@@ -606,13 +625,14 @@ export function partySummaryReport({ parties, documents, payments, openingBalanc
     const openingRows = new Map();
     for (const opening of byParty.openingBalances.get(party.id) || []) {
       if (opening.role !== role) continue;
-      const openingDate = String(opening.date || opening.createdAt || '').slice(0, 10);
-      if (openingDate && openingDate > cutoff) continue;
+      // Same rule as aging (H6): an explicit date counts from that date;
+      // no date = brought forward before every movement, at any cutoff.
+      if (!openingCountsAt(opening, cutoff)) continue;
       addTo(openingRows, recordDivision(opening, party), Math.trunc(opening.amount || 0));
     }
     const primaryTotals = new Map();
     for (const document of partyDocuments) {
-      if (document.type !== primary) continue;
+      if (!isLiveDocument(document) || document.type !== primary) continue;
       if (String(document.date || '') > cutoff) continue;
       addTo(primaryTotals, document.division || party.division || null,
         computeDocumentTotals(document).total);
@@ -634,13 +654,15 @@ export function partySummaryReport({ parties, documents, payments, openingBalanc
   for (const party of eligible.values()) {
     const before = readingAt(party, from ? dayBefore(from) : null);
     const end = readingAt(party, to || '9999-12-31');
-    // The opening column carries every stored opening row (as it always
-    // has) plus the net of everything before the period; an opening row
-    // dated after the period end therefore still sits in opening and
-    // ending alike, and the ending is the aging slice plus that row.
+    // The opening column carries the stored opening rows effective by
+    // the period end plus the net of everything before the period. An
+    // opening explicitly dated after the period end is not in this
+    // period's opening or ending — the same cutoff aging reads (H6);
+    // an undated row is brought forward and always counts.
     const openingAll = new Map();
     for (const opening of byParty.openingBalances.get(party.id) || []) {
       if (opening.role !== role) continue;
+      if (!openingCountsAt(opening, to || '9999-12-31')) continue;
       addTo(openingAll, recordDivision(opening, party), Math.trunc(opening.amount || 0));
     }
     const divisions = new Set([
@@ -811,6 +833,7 @@ export function expensesByCategoryReport({ expenses, range, division }) {
   ];
   const map = new Map();
   for (const expense of expenses || []) {
+    if (!isLiveRecord(expense)) continue;
     if (division && division !== 'consolidated') {
       // A division's category total must equal its income-statement direct
       // expenses: shared expenses live in المجمّع only, exactly as in profit.js.
@@ -840,7 +863,9 @@ export function stockValuationReport({ items, itemState, division, includeCost }
   const rows = [];
   for (const item of items || []) {
     if (division && division !== 'consolidated' && item.division !== division) continue;
-    if (!item.tracksStock) continue;
+    // Legacy items may carry tracksStock: undefined — they track stock
+    // everywhere else, so they belong in the valuation too (H8).
+    if (item.tracksStock === false) continue;
     const state = itemState.get(item.id);
     if (!state) continue;
     if (state.qty3 === 0 && state.valuePiasters === 0) continue;
@@ -948,24 +973,37 @@ export function nearExpiryReport({ items, documents, expiry, asOf, division, thr
 /** Received and issued cheques by status, with due dates. */
 export function chequesReport({ payments, parties, division, direction, status }) {
   const partyById = new Map((parties || []).map((party) => [party.id, party]));
+  // Direction is a column of its own and the money totals split وارد /
+  // صادر (H2): one mixed total added what is owed TO us to what we owe.
+  // `amount` keeps each row's face value with no column total; the two
+  // direction columns carry the totals every renderer prints.
   const columns = [
     { key: 'date', labelKey: 'reports.columns.date', type: 'date' },
+    { key: 'direction', labelKey: 'payments.direction', type: 'text' },
     { key: 'party', labelKey: 'reports.columns.party', type: 'text' },
     { key: 'number', labelKey: 'reports.columns.chequeNumber', type: 'text' },
     { key: 'bankName', labelKey: 'reports.columns.bank', type: 'text' },
     { key: 'dueDate', labelKey: 'reports.columns.dueDate', type: 'date' },
     { key: 'status', labelKey: 'reports.columns.status', type: 'text' },
-    { key: 'amount', labelKey: 'reports.columns.amount', type: 'money', total: true },
+    { key: 'amount', labelKey: 'reports.columns.amount', type: 'money' },
+    { key: 'inflow', labelKey: 'reports.columns.inflow', type: 'money', total: true },
+    { key: 'outflow', labelKey: 'reports.columns.outflow', type: 'money', total: true },
   ];
   const rows = [];
   for (const payment of payments || []) {
-    if (!isChequePayment(payment)) continue;
+    if (!isLiveRecord(payment) || !isChequePayment(payment)) continue;
     if (division && division !== 'consolidated' && payment.division !== division) continue;
     if (direction && payment.direction !== direction) continue;
     if (status && (payment.cheque.status || 'pending') !== status) continue;
     const party = partyById.get(payment.partyId);
+    const amount = Math.trunc(payment.amount || 0);
+    const incoming = payment.direction === 'in';
     rows.push({
       date: payment.date,
+      // Arabic face value (the generic renderer prints text as-is) with
+      // the code beside it for programmatic readers.
+      direction: incoming ? 'وارد' : 'صادر',
+      directionCode: incoming ? 'in' : 'out',
       party: party ? party.name : '',
       partyId: payment.partyId,
       division: payment.division,
@@ -973,20 +1011,28 @@ export function chequesReport({ payments, parties, division, direction, status }
       bankName: payment.cheque.bankName || '',
       dueDate: payment.cheque.dueDate || '',
       status: chequeStatusLabelKey(payment.cheque.status),
-      amount: Math.trunc(payment.amount || 0),
+      amount,
+      inflow: incoming ? amount : 0,
+      outflow: incoming ? 0 : amount,
       paymentId: payment.id,
     });
   }
   rows.sort((a, b) => (a.dueDate === b.dueDate ? 0 : a.dueDate < b.dueDate ? -1 : 1));
   const totals = emptyTotals(columns);
-  // One rule everywhere (cheques screen, Excel, this report): the money total
-  // counts live cheques only. Bounced/cancelled rows still print for the
-  // record, but their amount is not money in hand or owed.
+  // One rule everywhere (cheques screen, Excel, this report): the money
+  // totals count live cheques only. Bounced/cancelled rows still print
+  // for the record, but their amount is not money in hand or owed.
+  // totals.amount stays as the legacy live-cheques sum for old readers;
+  // it is not a printed column total any more.
+  totals.amount = 0;
   for (const row of rows) {
     if (row.status === 'cheque.status.bounced' || row.status === 'cheque.status.cancelled') continue;
     sumInto(totals, row);
   }
-  return { id: 'cheques', columns, rows, totals };
+  return {
+    id: 'cheques', columns, rows, totals,
+    meta: { inflowTotal: totals.inflow, outflowTotal: totals.outflow },
+  };
 }
 
 /**
@@ -1070,10 +1116,10 @@ function pick(profit, field, sign = 1) {
 /** One page: the day's sales, purchases, cash movements and cheque movements. */
 export function todaySummaryReport({ documents, payments, accounts, accountBalances, asOf, division, items }) {
   const scope = (row) => !division || division === 'consolidated' || row.division === division || row.division === 'shared';
-  const docs = (documents || []).filter((document) => scope(document) && document.date === asOf);
+  const docs = (documents || []).filter((document) => isLiveDocument(document) && scope(document) && document.date === asOf);
   // Payments are NOT date-filtered here: todayFigures checks each kind's own date,
   // and a cheque received last week but cleared today is today's collection.
-  const pays = (payments || []).filter((payment) => scope(payment));
+  const pays = (payments || []).filter((payment) => isLiveRecord(payment) && scope(payment));
   const figures = todayFigures({ documents: docs, payments: pays, asOf });
   let sales = 0;
   let purchases = 0;
@@ -1097,7 +1143,7 @@ export function todaySummaryReport({ documents, payments, accounts, accountBalan
   if (asOf) {
     const deltas = purchaseCreditPeriodDelta({ documents, items, from: asOf, to: asOf });
     for (const document of documents || []) {
-      if (!scope(document)) continue;
+      if (!isLiveDocument(document) || !scope(document)) continue;
       const delta = deltas.get(document.id);
       if (delta) purchases -= delta.total;
     }
@@ -1136,6 +1182,7 @@ export function itemsWithoutCostReport({ items, division }) {
   ];
   const rows = [];
   for (const item of items || []) {
+    if (!isLiveRecord(item)) continue;
     if (division && division !== 'consolidated' && item.division !== division) continue;
     if (Math.trunc(item.defaultCost || 0) > 0) continue;
     rows.push({ itemId: item.id, name: itemDisplayName(item), division: item.division, baseUnit: item.baseUnit, tracksStock: item.tracksStock !== false, defaultCost: Math.trunc(item.defaultCost || 0) });
@@ -1154,7 +1201,8 @@ export function auditReport({ auditLog, range, division, userNames }) {
   const rows = [];
   for (const entry of auditLog || []) {
     if (division && division !== 'consolidated' && entry.division && entry.division !== division) continue;
-    if (range && !inRange(String(entry.at).slice(0, 10), range)) continue;
+    // Cairo day, not UTC (H8): 00:30 Cairo is still yesterday in UTC.
+    if (range && !inRange(cairoDayOf(entry.at), range)) continue;
     const name = userNames && entry.userId ? userNames[entry.userId] : '';
     rows.push({
       at: entry.at,
@@ -1190,6 +1238,7 @@ export function integrityReport({ documents, parties, items }) {
   const itemIds = new Set((items || []).map((item) => item.id));
   const rows = [];
   for (const document of documents || []) {
+    if (!isLiveDocument(document)) continue;
     if (!partyIds.has(document.partyId)) {
       rows.push({ kind: 'missingParty', documentId: document.id, number: document.number, division: document.division, date: document.date });
     }

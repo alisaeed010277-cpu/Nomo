@@ -10,6 +10,9 @@
 // never leaves it.
 
 import { SYNCED_STORES } from '../db.js';
+import {
+  serverNow, clockOffsetMs, restoreClockOffset, resetClock, CLOCK_OFFSET_META_KEY,
+} from '../sync/clock.js';
 
 export const OWNER_USER_ID = 'local-owner';
 export const SESSION_KEY = 'syncSession';
@@ -53,6 +56,17 @@ export function startLocalSession() {
 
 /** Reads the linked session from meta, or falls back to the local owner. */
 export async function loadSession(db) {
+  // The persisted server-clock offset comes back before anything judges
+  // token expiry, so an offline reload on a skewed phone clock keeps the
+  // correction the last login/renew measured.
+  if (db) {
+    try {
+      const offsetRow = await db.get('meta', CLOCK_OFFSET_META_KEY);
+      if (offsetRow && Number.isFinite(Number(offsetRow.value))) {
+        restoreClockOffset(Number(offsetRow.value));
+      }
+    } catch { /* an unreadable offset is no offset, never a boot failure */ }
+  }
   const row = db ? await db.get('meta', SESSION_KEY) : null;
   const stored = row && row.value ? row.value : null;
   if (stored && stored.workspaceId && stored.userId) {
@@ -156,7 +170,7 @@ export function isSignedIn() {
   return Boolean(session && session.token && !tokenExpired());
 }
 
-export function tokenExpired(at = Date.now()) {
+export function tokenExpired(at = serverNow()) {
   if (!session || !session.expiresAt) return true;
   const expiry = Date.parse(session.expiresAt);
   return !Number.isFinite(expiry) || expiry <= at;
@@ -192,14 +206,16 @@ function storedSessionOf(next) {
 }
 
 async function writeSessionInTx(tx, stored) {
-  // The renewal credential belongs to the device, not to one access token. Saving the
-  // session again for the same device (a re-login after an expiry, a forced PIN change)
-  // must not throw it away, or the next restart would ask for the PIN again.
-  const key = (await tx.get('meta', RENEWAL_KEY))?.value;
-  const keep = Boolean(key && stored.deviceId && key.deviceId === stored.deviceId
-    && key.workspaceId === stored.workspaceId && key.userId === stored.userId);
-  if (!keep) await tx.remove('meta', RENEWAL_KEY);
+  // A successful login/setup (the only writers through here) always clears
+  // the renewal credential: after sign-out-all, a PIN change or the idle
+  // limit the stored secret is dead, and keeping it made renewal reuse it
+  // and fail every 24h forever. Clearing is safe — the first sync with the
+  // fresh PIN-derived token enrols a new credential (renewal.js).
+  await tx.remove('meta', RENEWAL_KEY);
   await tx.put('meta', { key: SESSION_KEY, value: stored });
+  // Persist the clock offset the login response just measured, in the same
+  // transaction, so token expiry survives an offline reload.
+  await tx.put('meta', { key: CLOCK_OFFSET_META_KEY, value: clockOffsetMs() });
 }
 
 export async function saveSession(db, patch) {
@@ -428,8 +444,10 @@ export async function clearSession(db) {
   // it is unlinked), and the sync position (cursor, has-synced flag and
   // per-record base seqs), so a later re-link pulls from zero instead of
   // trusting the old workspace's bases. Business records are untouched.
+  resetClock();
   if (db) await db.tx(['meta', 'recordSync'], 'readwrite', async (tx) => {
     await tx.remove('meta', RENEWAL_KEY);
+    await tx.remove('meta', CLOCK_OFFSET_META_KEY);
     await tx.put('meta', { key: SESSION_KEY, value: null });
     await tx.put('meta', { key: 'licenseLocked', value: false });
     await tx.put('meta', { key: 'syncCursor', value: 0 });

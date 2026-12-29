@@ -1,6 +1,6 @@
 // Customers and suppliers: one set of components parameterised by role.
 
-import { computeAging, computeDocumentTotals, planAllocationRepair, statementLineDetails, purchaseCreditApplied, partyHasMovements, partyDivisionListRows, paymentKind } from '../../domain/ledger.js';
+import { computeAging, computeDocumentTotals, planAllocationRepair, statementLineDetails, purchaseCreditApplied, partyHasMovements, partyDivisionListRows, paymentKind, paymentPartyMovements } from '../../domain/ledger.js';
 import { chequeCountsForParty, normaliseChequeMode, chequeStatusLabelKey } from '../../domain/cheques.js';
 import { creditDaysFor, DEFAULT_CREDIT_DAYS } from '../../domain/credit.js';
 import { can } from '../../auth/permissions.js';
@@ -9,7 +9,7 @@ import { t, hasKey } from '../../i18n/ar.js';
 import { money, qty, date as fmtDate, digits, today, balanceWords } from '../format.js';
 import {
   el, frag, clear, pageHeader, card, button, iconButton, field, textInput, numberInput, textArea,
-  emptyState, chip, dataTable, segmented, sectionTitle, printBlock, afterSave, consumeNewRoute,
+  emptyState, chip, dataTable, segmented, sectionTitle, printBlock, afterSave, consumeNewRoute, dateInput,
 } from '../components.js';
 import { openSheet, confirmSheet, requirePasswordSheet, EDIT_DELETE_PASSWORD } from '../sheet.js';
 import { toast } from '../toast.js';
@@ -577,7 +577,18 @@ async function openOpeningBalance(ctx, party, role) {
   const existing = (await store.list('openingBalances')).find((row) => row.partyId === party.id && row.role === role);
   const body = el('div', { class: 'stack' });
   let amount = existing ? existing.amount : 0;
+  // H6: the opening balance carries its own date — without it the aging,
+  // statement and summary each guessed a different day for it.
+  let openingDate = existing ? (existing.date || '') : today();
   body.appendChild(el('p', { class: 'muted' }, role === 'supplier' ? t('parties.openingSupplierHint') : t('parties.openingCustomerHint')));
+  body.appendChild(field({
+    label: t('round61.openingDate'),
+    control: dateInput({
+      value: openingDate,
+      allowClear: true,
+      onChange: (value) => { openingDate = value || ''; },
+    }),
+  }));
   body.appendChild(field({
     label: t('parties.openingAmount'),
     control: numberInput({
@@ -597,8 +608,8 @@ async function openOpeningBalance(ctx, party, role) {
         closeOnClick: false,
         onClick: async () => {
           if (existing && !(await requirePasswordSheet())) return;
-          if (existing) await store.update('openingBalances', existing.id, { amount, rev: existing.rev });
-          else await store.create('openingBalances', { partyId: party.id, role, amount, division: party.division });
+          if (existing) await store.update('openingBalances', existing.id, { amount, date: openingDate || null, rev: existing.rev });
+          else await store.create('openingBalances', { partyId: party.id, role, amount, division: party.division, date: openingDate || null });
           toast(t('common.saved'), { tone: 'success' });
           sheet.close();
           ctx.rerender();
@@ -676,46 +687,42 @@ export function statementMovements({ party, role, documents, payments, dataset, 
     }
   }
   for (const payment of payments) {
-    // A legacy voucher with no role recorded moves NEITHER side's balance
-    // (computePartyBalances ignores it), so it must not enter either
-    // statement of a dual-role party — it used to close the customer
-    // statement at 300 and the supplier's at 700 against a 1,000 balance.
     if (payment.role !== role) continue;
     const amount = Math.trunc(payment.amount || 0);
     const discount = Math.trunc(payment.discount || 0);
-    const counted = chequeCountsForParty(payment, mode);
     const isCreditRow = payment.direction === 'in';
-    // The discount rides on the side that reduces the balance, exactly as the party balance
-    // counts it; a cheque that does not count yet moves nothing and is shown for the record.
     const reduces = role === 'customer' ? isCreditRow : !isCreditRow;
-    const moved = counted ? (reduces ? amount + discount : amount) : 0;
-    entries.push({
-      date: payment.date,
-      createdAt: String(payment.createdAt || ''),
-      seq: seq++,
-      // A bounced cheque is final and a cancelled one is void: neither is
-      // «لم يُحصّل بعد» (that is only a pending cheque awaiting its day),
-      // and an unknown legacy status is named unknown, never pending.
-      label: (payment.cheque && chequeStatusLabelKey(payment.cheque.status) === 'cheque.status.unknown')
-        ? t('parties.unknownChequeRow')
-        : t(counted
-          ? ({
-            customerIn: 'parties.collection',
-            supplierOut: 'parties.supplierPayment',
-            customerOut: 'payments.kindCustomerOut',
-            supplierIn: 'payments.kindSupplierIn',
-          }[paymentKind(payment)] || 'parties.collection')
-          : (payment.cheque && payment.cheque.status === 'bounced' ? 'parties.bouncedChequeRow'
-            : payment.cheque && payment.cheque.status === 'cancelled' ? 'parties.cancelledChequeRow'
-              : 'parties.unclearedChequeRow')),
-      reference: payment.number || '',
-      debit: isCreditRow ? 0 : moved,
-      credit: isCreditRow ? moved : 0,
-      kind: counted ? 'payment' : 'unclearedCheque',
-      // A bounced/cancelled (or not-yet-counting) cheque moves nothing, but
-      // its amount still prints on the statement/Excel for the record.
-      chequeAmount: counted ? 0 : amount,
-    });
+    const baseMoved = reduces ? amount + discount : amount;
+    const movements = paymentPartyMovements(payment, mode);
+    const labelFor = (kind) => {
+      if (payment.cheque && chequeStatusLabelKey(payment.cheque.status) === 'cheque.status.unknown') return t('parties.unknownChequeRow');
+      if (kind === 'reversal') return t('parties.bouncedChequeRow');
+      if (kind === 'record') return t(payment.cheque && payment.cheque.status === 'bounced' ? 'parties.bouncedChequeRow'
+        : payment.cheque && payment.cheque.status === 'cancelled' ? 'parties.cancelledChequeRow'
+          : 'parties.unclearedChequeRow');
+      return t({
+        customerIn: 'parties.collection', supplierOut: 'parties.supplierPayment',
+        customerOut: 'payments.kindCustomerOut', supplierIn: 'payments.kindSupplierIn',
+      }[paymentKind(payment)] || 'parties.collection');
+    };
+    if (!movements.length || (movements.length === 2 && movements[0].date === movements[1].date)) {
+      entries.push({
+        date: payment.date, createdAt: String(payment.createdAt || ''), seq: seq++,
+        label: labelFor('record'), reference: payment.number || '',
+        debit: 0, credit: 0, kind: 'unclearedCheque', chequeAmount: amount,
+      });
+      continue;
+    }
+    for (const movement of movements) {
+      const moved = baseMoved * movement.sign;
+      entries.push({
+        date: movement.date || payment.date, createdAt: String(payment.createdAt || ''), seq: seq++,
+        label: labelFor(movement.kind), reference: payment.number || '',
+        debit: isCreditRow ? (moved < 0 ? -moved : 0) : (moved > 0 ? moved : 0),
+        credit: isCreditRow ? (moved > 0 ? moved : 0) : (moved < 0 ? -moved : 0),
+        kind: 'payment', chequeAmount: 0,
+      });
+    }
   }
   entries.sort((a, b) => {
     if (a.date !== b.date) return a.date < b.date ? -1 : 1;

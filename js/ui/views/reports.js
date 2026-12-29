@@ -49,6 +49,108 @@ const REPORT_LIST = [
   { id: 'audit', titleKey: 'reports.titles.audit', needsCost: false, ownerOnly: true },
 ];
 
+/**
+ * H2 — cheques report direction + split totals, old shape and new shape.
+ *
+ * The old domain report had no direction column and one combined total
+ * (incoming 10,000 + outgoing 8,000 printed «الإجمالي 18,000»); the direction
+ * lived only on the payment each row points at (paymentId). The new domain
+ * shape may carry a direction column/row value and split totals
+ * (amountIn/amountOut, in/out, totalsByDirection, …). Either way the screen,
+ * print, CSV and Excel show وارد/صادر per row and «إجمالي الوارد» /
+ * «إجمالي الصادر» separately — never the combined figure.
+ */
+const DIRECTION_KEYS = ['direction', 'directionLabel', 'chequeDirection'];
+
+function canonicalDirection(value) {
+  if (value === null || value === undefined || value === '') return '';
+  const text = String(value).trim();
+  if (text === 'in' || text === 'incoming' || text === t('round61.in') || text.endsWith('.in')) return 'in';
+  if (text === 'out' || text === 'outgoing' || text === t('round61.out') || text.endsWith('.out')) return 'out';
+  return '';
+}
+
+function splitTotalValue(source, keys) {
+  if (!source || typeof source !== 'object') return undefined;
+  for (const key of keys) {
+    const raw = source[key];
+    if (raw === null || raw === undefined) continue;
+    const value = typeof raw === 'object'
+      ? (raw.amount !== undefined ? raw.amount : raw.total !== undefined ? raw.total : raw.value)
+      : raw;
+    if (value !== null && value !== undefined && Number.isFinite(Number(value))) return Number(value);
+  }
+  return undefined;
+}
+
+export function normalizeChequesReport(report, payments = []) {
+  if (!report || report.id !== 'cheques') return report;
+  const paymentById = new Map((payments || []).map((payment) => [payment.id, payment]));
+  const columns = (report.columns || []).map((column) => ({ ...column }));
+  let directionColumn = columns.find((column) => DIRECTION_KEYS.includes(column.key));
+  const rows = (report.rows || []).map((row) => {
+    const payment = paymentById.get(row.paymentId);
+    const direction = canonicalDirection(row.direction)
+      || canonicalDirection(row.directionLabel)
+      || canonicalDirection(row.chequeDirection)
+      || canonicalDirection(payment && payment.direction)
+      || (row.role === 'supplier' || (payment && payment.role === 'supplier') ? 'out'
+        : row.role === 'customer' || (payment && payment.role === 'customer') ? 'in' : '');
+    const next = { ...row, direction };
+    if (directionColumn) next[directionColumn.key] = direction;
+    return next;
+  });
+  if (!directionColumn && rows.some((row) => row.direction)) {
+    directionColumn = { key: 'direction', labelKey: 'payments.direction', type: 'text' };
+    const partyAt = columns.findIndex((column) => column.key === 'party');
+    columns.splice(partyAt >= 0 ? partyAt + 1 : Math.min(1, columns.length), 0, directionColumn);
+  }
+  if (directionColumn
+    && (!directionColumn.labelKey || t(directionColumn.labelKey) === directionColumn.labelKey)) {
+    directionColumn.labelKey = 'payments.direction';
+  }
+  // Split totals: the domain's own split wins when it sends one; otherwise
+  // sum the live rows per direction (bounced/cancelled print for the record
+  // but are not money in hand or owed — the domain's one-total rule).
+  const totals = { ...(report.totals || {}) };
+  const nested = [totals.totalsByDirection, report.meta && report.meta.totalsByDirection,
+    report.meta && report.meta.totals];
+  let amountIn = splitTotalValue(totals, ['amountIn', 'inAmount', 'incoming', 'received', 'in']);
+  let amountOut = splitTotalValue(totals, ['amountOut', 'outAmount', 'outgoing', 'issued', 'out']);
+  for (const source of nested) {
+    if (amountIn === undefined) amountIn = splitTotalValue(source, ['amountIn', 'inAmount', 'incoming', 'received', 'in']);
+    if (amountOut === undefined) amountOut = splitTotalValue(source, ['amountOut', 'outAmount', 'outgoing', 'issued', 'out']);
+  }
+  if ((amountIn === undefined || amountOut === undefined) && rows.some((row) => row.direction)) {
+    let computedIn = 0;
+    let computedOut = 0;
+    for (const row of rows) {
+      const status = String(row.status || '');
+      if (status === 'bounced' || status === 'cancelled'
+        || status.endsWith('.bounced') || status.endsWith('.cancelled')) continue;
+      if (row.direction === 'in') computedIn += Math.trunc(row.amount || 0);
+      else if (row.direction === 'out') computedOut += Math.trunc(row.amount || 0);
+    }
+    if (amountIn === undefined) amountIn = computedIn;
+    if (amountOut === undefined) amountOut = computedOut;
+  }
+  if (amountIn !== undefined && amountOut !== undefined) {
+    totals.amountIn = amountIn;
+    totals.amountOut = amountOut;
+  }
+  return { ...report, columns, rows, totals };
+}
+
+/** The split cheque totals when present: [{ label, amount }] وارد then صادر. */
+function chequeSplitTotals(report) {
+  const totals = report && report.totals;
+  if (!totals || totals.amountIn === undefined || totals.amountOut === undefined) return null;
+  return [
+    { label: t('round61.totalIn'), direction: t('round61.in'), amount: totals.amountIn },
+    { label: t('round61.totalOut'), direction: t('round61.out'), amount: totals.amountOut },
+  ];
+}
+
 export async function render(ctx) {
   const { store, route, container } = ctx;
   const division = route.division;
@@ -169,7 +271,7 @@ export async function render(ctx) {
       case 'nearExpiry':
         return nearExpiryReport({ items: dataset.items, documents: dataset.documents, expiry: derived.stock.expiry, asOf, division, thresholds: settings.private.nearExpiryThresholds });
       case 'cheques':
-        return chequesReport({ payments: dataset.payments, parties: dataset.parties, division });
+        return normalizeChequesReport(chequesReport({ payments: dataset.payments, parties: dataset.parties, division }), dataset.payments);
       case 'todaySummary':
         // «ملخص اليوم» reports today whatever the period selector says.
         return todaySummaryReport({
@@ -336,12 +438,16 @@ export async function render(ctx) {
                 ? el('strong', {}, t('common.total'))
                 : (column.key === 'scope'
                   ? ''
-                  : (report.totals[column.key] !== undefined
-                    ? el('strong', {}, formatCell(
-                      report.totals[column.key],
-                      (report.columns.find((entry) => entry.key === column.key) || {}).type || 'money',
-                    ))
-                    : '')),
+                  // H2: never one combined cheque total in the footer either
+                  : (column.key === 'amount' && chequeSplitTotals(report)
+                    ? el('strong', {}, chequeSplitTotals(report)
+                      .map((split) => `${split.label}: ${money(split.amount)}`).join(' · '))
+                    : (report.totals[column.key] !== undefined
+                      ? el('strong', {}, formatCell(
+                        report.totals[column.key],
+                        (report.columns.find((entry) => entry.key === column.key) || {}).type || 'money',
+                      ))
+                      : ''))),
             }))
             : null,
           renderCell: (row, column) => {
@@ -358,7 +464,17 @@ export async function render(ctx) {
         : emptyState({ title: t('common.noData'), hint: t('reports.emptyHint') }));
       if (!totalsAsRow && report.totals && Object.keys(report.totals).length) {
         const totalsRow = el('div', { class: 'totals-summary' });
+        const split = chequeSplitTotals(report);
         for (const column of report.columns.filter((entry) => entry.total)) {
+          // H2: the cheques amount total is two totals, وارد and صادر
+          if (split && column.key === 'amount') {
+            for (const line of split) {
+              totalsRow.appendChild(el('div', { class: 'summary-row' },
+                el('span', {}, line.label),
+                el('strong', {}, money(line.amount))));
+            }
+            continue;
+          }
           totalsRow.appendChild(el('div', { class: 'summary-row' },
             el('span', {}, t(column.labelKey)),
             el('strong', {}, formatCell(report.totals[column.key], column.type))));
@@ -421,13 +537,28 @@ export async function render(ctx) {
       return cells;
     });
     if (report.totals && Object.keys(report.totals).length) {
-      const totalsCells = {};
-      report.columns.forEach((column, index) => {
-        if (index === 0) totalsCells[column.key] = t('common.total');
-        else if (column.total) totalsCells[column.key] = formatCell(report.totals[column.key], column.type);
-        else totalsCells[column.key] = '';
-      });
-      rows.push(totalsCells);
+      const split = chequeSplitTotals(report);
+      if (split) {
+        // H2: two printed totals rows, وارد and صادر — never their sum
+        for (const line of split) {
+          const cells = {};
+          report.columns.forEach((column, index) => {
+            if (index === 0) cells[column.key] = line.label;
+            else if (DIRECTION_KEYS.includes(column.key)) cells[column.key] = line.direction;
+            else if (column.key === 'amount') cells[column.key] = money(line.amount);
+            else cells[column.key] = '';
+          });
+          rows.push(cells);
+        }
+      } else {
+        const totalsCells = {};
+        report.columns.forEach((column, index) => {
+          if (index === 0) totalsCells[column.key] = t('common.total');
+          else if (column.total) totalsCells[column.key] = formatCell(report.totals[column.key], column.type);
+          else totalsCells[column.key] = '';
+        });
+        rows.push(totalsCells);
+      }
     }
     const period = effectivePeriod(id);
     const notes = [];
@@ -528,9 +659,12 @@ export async function render(ctx) {
             }
             return { value: exportText(column, value, row), type: 'text' };
           })),
-          totals: report.totals && Object.keys(report.totals).length
+          // H2: split cheque totals are appended as two rows below; the one
+          // totals row would have to carry their combined sum.
+          totals: report.totals && Object.keys(report.totals).length && !chequeSplitTotals(report)
             ? report.columns.map((column, index) => {
-              if (index === 0) return t('common.total');
+              // H17: the label is text even when column 0 is a date column
+              if (index === 0) return { value: t('common.total'), type: 'text' };
               if (!column.total) return '';
               const value = report.totals[column.key];
               if (value === null || value === undefined) return '';
@@ -547,6 +681,19 @@ export async function render(ctx) {
         if (report.meta && report.meta.summary) {
           for (const line of report.meta.summary) {
             sheet.rows.push(summaryExcelRow(report.columns, line, t(line.labelKey)));
+          }
+        }
+        // H2: «إجمالي الوارد» / «إجمالي الصادر» as their own rows: the label
+        // forced text in the date column (H17), the amount a real number.
+        const split = chequeSplitTotals(report);
+        if (split) {
+          for (const line of split) {
+            sheet.rows.push(report.columns.map((column, index) => {
+              if (index === 0) return { value: line.label, type: 'text' };
+              if (DIRECTION_KEYS.includes(column.key)) return { value: line.direction, type: 'text' };
+              if (column.key === 'amount') return { value: Number(line.amount || 0) / 100, type: 'number' };
+              return '';
+            }));
           }
         }
         return buildWorkbook({ sheets: [sheet], title });
@@ -574,6 +721,11 @@ export async function render(ctx) {
       case 'month':
         return value ? digits(`${String(value).slice(5, 7)}/${String(value).slice(0, 4)}`) : '—';
       default:
+        // H2: cheque direction reads وارد/صادر on screen and on paper
+        if (column && DIRECTION_KEYS.includes(column.key)) {
+          const direction = canonicalDirection(value);
+          if (direction) return direction === 'in' ? t('round61.in') : t('round61.out');
+        }
         if (column && ['status', 'group', 'label', 'docType'].includes(column.key) && String(value).indexOf('.') !== -1) {
           return t(String(value));
         }
@@ -707,8 +859,19 @@ function exportCsv(report, filename, heading = '') {
     }).join(','));
   }
   // Every report with totals on screen ends its CSV with the same totals row,
-  // under the same label as print and Excel.
-  if (report.totals && Object.keys(report.totals).length) {
+  // under the same label as print and Excel. H2: cheques end with two rows,
+  // «إجمالي الوارد» and «إجمالي الصادر», never their combined sum.
+  const split = chequeSplitTotals(report);
+  if (split) {
+    for (const line of split) {
+      lines.push(report.columns.map((column, index) => {
+        if (index === 0) return csvText(line.label);
+        if (DIRECTION_KEYS.includes(column.key)) return csvText(line.direction);
+        if (column.key === 'amount') return csvCell(column, line.amount);
+        return '';
+      }).join(','));
+    }
+  } else if (report.totals && Object.keys(report.totals).length) {
     lines.push(report.columns.map((column, index) => {
       if (index === 0) return csvText(t('common.total'));
       if (!column.total) return '';

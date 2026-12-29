@@ -12,6 +12,7 @@
 import { DIVISION_IDS } from '../config/divisions.js';
 import {
   computeDocumentTotals, purchaseCreditApplied, purchaseCreditCogsShare, purchaseCreditPeriodDelta,
+  isLiveDocument, isLiveRecord,
 } from './ledger.js';
 
 export function inRange(date, range) {
@@ -47,7 +48,9 @@ export function computeDivisionRevenue({ division, documents, docCosts, expenses
   const creditAppliedAsOf = range && range.to
     ? purchaseCreditApplied({ documents, items, asOf: range.to })
     : null;
+  const itemById = new Map((items || []).map((item) => [item && item.id, item]));
   for (const document of documents || []) {
+    if (!isLiveDocument(document)) continue;
     if (document.division !== division) continue;
     if (!inRange(document.date, range)) continue;
     const totals = computeDocumentTotals(document);
@@ -65,6 +68,8 @@ export function computeDivisionRevenue({ division, documents, docCosts, expenses
     } else if (document.type === 'saleReturn') {
       saleReturns += totals.total;
       cogs -= cost;
+      // Shortfall variance the return settled (C4) books to COGS here.
+      cogs += costEntry ? Math.trunc(costEntry.cogsAdjustment || 0) : 0;
     } else if (document.type === 'compensation') {
       // COMPENSATION POLICY — proposed, pending Ali's approval (F-09):
       // free goods out of stock earn no sale revenue, so nothing is deducted
@@ -78,6 +83,10 @@ export function computeDivisionRevenue({ division, documents, docCosts, expenses
       cogs += cost;
     } else if (document.type === 'purchase') {
       purchases += totals.total;
+      // Covering a negative shelf at a new price: the difference from
+      // what the earlier sale charged is COGS in the purchase period
+      // (C4), never wiped from stock value.
+      cogs += costEntry ? Math.trunc(costEntry.cogsAdjustment || 0) : 0;
     } else if (document.type === 'purchaseCredit') {
       // Net purchases fall by the APPLIED discount only: a legacy notice
       // beyond its eligible purchases (or stranded by a later return in old
@@ -115,7 +124,21 @@ export function computeDivisionRevenue({ division, documents, docCosts, expenses
       // 480.00 refund, and profit saw neither. Only when the replay cost is
       // known; without docCosts there is no honest gain to book.
       if (costEntry) {
-        const gain = totals.total - cost;
+        // An untracked item (tracksStock === false) held no stock, so its
+        // return gains nothing (H1) — per line, so a mixed invoice only
+        // books the tracked lines' gain. The replay already costs an
+        // untracked return at its refund; this guards docCosts built
+        // any other way when items are known.
+        let gain = totals.total - cost;
+        if (items) {
+          gain = 0;
+          for (const line of totals.lines) {
+            const item = itemById.get(line.itemId);
+            if (item && item.tracksStock === false) continue;
+            const costLine = costEntry.lines.find((entry) => entry.index === line.index);
+            gain += line.netAfterInvoiceDiscount - (costLine ? costLine.costPiasters : 0);
+          }
+        }
         purchaseReturnGain += gain;
         cogs -= gain;
       }
@@ -134,7 +157,7 @@ export function computeDivisionRevenue({ division, documents, docCosts, expenses
   if (range && range.from && docCosts) {
     const deltas = purchaseCreditPeriodDelta({ documents, items, from: range.from, to: range.to });
     for (const document of documents || []) {
-      if (document.division !== division) continue;
+      if (!isLiveDocument(document) || document.division !== division) continue;
       const delta = deltas.get(document.id);
       if (!delta) continue;
       const costEntry = docCosts.get(document.id);
@@ -157,7 +180,7 @@ export function computeDivisionRevenue({ division, documents, docCosts, expenses
   }
   let directExpenses = 0;
   for (const expense of expenses || []) {
-    if (expense.scope !== division) continue;
+    if (!isLiveRecord(expense) || expense.scope !== division) continue;
     if (!inRange(expense.date, range)) continue;
     directExpenses += Math.trunc(expense.amount || 0);
   }
@@ -191,7 +214,7 @@ export function computeDivisionRevenue({ division, documents, docCosts, expenses
 export function netSalesByMonth(documents, range) {
   const out = {};
   for (const document of documents || []) {
-    if (!DIVISION_IDS.includes(document.division)) continue;
+    if (!isLiveDocument(document) || !DIVISION_IDS.includes(document.division)) continue;
     if (!inRange(document.date, range)) continue;
     const month = String(document.date || '').slice(0, 7);
     if (!out[month]) out[month] = { chicks: 0, feed: 0, meds: 0 };
@@ -216,7 +239,7 @@ export function computeProfit({ documents, docCosts, expenses, range, items }) {
   }
   const periodExpenses = filterByRange(expenses, range);
   const sharedExpenses = periodExpenses
-    .filter((expense) => expense.scope === 'shared')
+    .filter((expense) => isLiveRecord(expense) && expense.scope === 'shared')
     .reduce((sum, expense) => sum + Math.trunc(expense.amount || 0), 0);
   const divisionProfitTotal = DIVISION_IDS.reduce((sum, division) => sum + divisions[division].divisionProfit, 0);
   const directExpensesTotal = DIVISION_IDS.reduce((sum, division) => sum + divisions[division].directExpenses, 0);

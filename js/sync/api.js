@@ -5,6 +5,7 @@
 // "revoked" from "wrong workspace".
 
 import { apiBase, PROTOCOL_VERSION } from '../config/backend.js';
+import { setServerTime } from './clock.js';
 
 export const ENDPOINTS = {
   health: '/health',
@@ -88,17 +89,39 @@ async function request(path, { method = 'GET', body, token, timeoutMs = SYNC_TIM
     requestStats.lastAt = new Date().toISOString();
     const text = await response.text();
     let payload = null;
+    let parsed = false;
     if (text) {
       try {
         payload = JSON.parse(text);
+        parsed = Boolean(payload) && typeof payload === 'object' && !Array.isArray(payload);
       } catch {
         payload = null;
       }
     }
+    const header = (name) => {
+      try {
+        return response.headers && typeof response.headers.get === 'function'
+          ? response.headers.get(name) : null;
+      } catch { return null; }
+    };
     if (!response.ok) {
-      throw new SyncHttpError(response.status, (payload && payload.error) || `http-${response.status}`, payload);
+      // A JSON error body still carries the server's clock; an HTML error
+      // page from a portal/proxy does not get to move it.
+      if (parsed) setServerTime(payload.serverTime || header('date'));
+      throw new SyncHttpError(response.status, (parsed && payload.error) || `http-${response.status}`, parsed ? payload : null);
     }
-    return payload || {};
+    // A 200 that is not a JSON object is a captive portal / proxy page, not
+    // an empty success: treating it as {} once marked a fresh device synced,
+    // seeded duplicate treasuries and re-flagged records not-on-server. It
+    // is a network-class failure (status 0), so callers retry, never settle.
+    const contentType = header('content-type');
+    if (!parsed || (contentType && !/application\/json/i.test(contentType))) {
+      throw new SyncHttpError(0, 'invalid-response');
+    }
+    // The server's own stamp when it rides along, else the Date header —
+    // login/renew must correct the clock before token expiry is judged.
+    setServerTime(payload.serverTime || header('date'));
+    return payload;
   } catch (error) {
     if (error instanceof SyncHttpError) throw error;
     if (error && error.name === 'AbortError') throw new SyncHttpError(0, 'timeout');
@@ -149,7 +172,16 @@ export async function changePin(payload, token) {
 }
 
 export async function pull(payload, token) {
-  return request(ENDPOINTS.pull, { method: 'POST', body: { protocolVersion: PROTOCOL_VERSION, ...payload }, token });
+  const response = await request(ENDPOINTS.pull, { method: 'POST', body: { protocolVersion: PROTOCOL_VERSION, ...payload }, token });
+  // Shape-check the page before the engine touches the cursor: a JSON body
+  // without a changes array / numeric cursor is not a pull result, whatever
+  // answered it.
+  if (!Array.isArray(response.changes)
+    || typeof response.nextSeq !== 'number' || !Number.isFinite(response.nextSeq)
+    || response.nextSeq < 0) {
+    throw new SyncHttpError(0, 'invalid-response');
+  }
+  return response;
 }
 
 export async function push(payload, token) {

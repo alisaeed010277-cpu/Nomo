@@ -13,6 +13,14 @@ export function csvText(value) {
 /** Keyed values (scope/status/group/label) export as their Arabic label. */
 export function exportText(column, value, row) {
   if (value === null || value === undefined) return '';
+  // Cheque direction (H2): 'in'/'out' — or a label key ending in .in/.out —
+  // exports as وارد/صادر, never as the stored code. Arabic passes through.
+  if (column && ['direction', 'directionLabel', 'chequeDirection'].includes(column.key)) {
+    const text = String(value);
+    if (text === 'in' || text === 'incoming' || text.endsWith('.in')) return 'وارد';
+    if (text === 'out' || text === 'outgoing' || text.endsWith('.out')) return 'صادر';
+    return text;
+  }
   if (column && column.key === 'kind' && value) return t(`accounts.kinds.${value}`);
   if (column && column.key === 'scope' && value) return t(`divisions.${value}`);
   if (column && ['status', 'group', 'label', 'docType'].includes(column.key) && String(value).includes('.')) {

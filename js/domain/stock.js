@@ -307,17 +307,25 @@ function initialState(item) {
     // order: if those goods come back as a sale return, the share reverses
     // instead of leaving interim profit and inflated stock behind.
     creditCogsEntries: [],
+    // Discount-notice amount applied against the CURRENT shelf generation;
+    // reset the moment the shelf empties (see recomputeCost, H7).
+    creditApplied: 0,
   };
 }
 
 function recomputeCost(state) {
-  if (state.qty3 > 0) {
-    if (state.valuePiasters < 0) state.valuePiasters = 0;
+  // The book value is never wiped or clamped here (C4): a short position
+  // carries its negative value, a residual at zero quantity stays on the
+  // books, and the unit cost is simply value ÷ quantity whenever there
+  // is a quantity to divide by. At exactly zero the last known cost
+  // stands (callers set it from the movement that emptied the shelf).
+  if (state.qty3 !== 0) {
     state.costMilli = mulDivRoundHalfUp(state.valuePiasters, 1000000, state.qty3);
-  } else {
-    // No stock on hand: keep the last known cost and keep value consistent with it.
-    state.valuePiasters = costFor(state.qty3, state.costMilli);
   }
+  // Once nothing is on hand, a discount notice applied against the old
+  // shelf no longer describes the next one: a later linked purchase
+  // return must price from its source again, not from a stale marker.
+  if (state.qty3 <= 0) state.creditApplied = 0;
 }
 
 /**
@@ -642,7 +650,8 @@ export function replayStock({ documents, items }) {
   // first one left, never re-read the allocation from the start and push
   // the earliest expiry past what was bought from it.
   const returnedBySourceLineExpiry = new Map();
-  const ordered = sortDocuments((documents || []).filter((document) => document.status !== 'draft'));
+  const ordered = sortDocuments((documents || []).filter((document) => document
+    && !document.deletedAt && document.status !== 'draft'));
   const context = { documents: new Map(), itemMap };
   // The applied amount of every discount notice, final-net capped by the
   // ledger — the same figure the supplier balance counts. Capping here by
@@ -667,7 +676,14 @@ export function replayStock({ documents, items }) {
     replayOrder += 1;
     const totals = computeDocumentTotals(document);
     const effect = STOCK_EFFECT[document.type] || 0;
-    const docRecord = { id: document.id, type: document.type, lines: [], totalCost: 0, order: replayOrder };
+    const docRecord = {
+      id: document.id, type: document.type, lines: [], totalCost: 0, order: replayOrder,
+      // Shortfall variance booked to COGS by this document (C4): a receipt
+      // covering a negative shelf at a different price than the shortfall
+      // was carried at. Profit/item-profitability add it to COGS in this
+      // document's period; totalCost stays the receipt's own cost.
+      cogsAdjustment: 0,
+    };
     context.documents.set(document.id, docRecord);
     for (const line of totals.lines) {
       const item = itemMap.get(line.itemId);
@@ -717,6 +733,19 @@ export function replayStock({ documents, items }) {
         const sourceLine = document.type === 'saleReturn' && document.sourceDocumentId
           ? findSourceLine(context.documents.get(document.sourceDocumentId), line)
           : null;
+        if (document.type === 'purchaseReturn') {
+          // No stock was ever held, so the return leaves at exactly the
+          // refund: gain zero (H1). Pricing it at qty × defaultCost (0
+          // when unset) booked the whole refund as phantom profit.
+          const refund = Math.trunc(line.netAfterInvoiceDiscount || 0);
+          const costMilli = baseQty3 > 0 ? mulDivRoundHalfUp(refund, 1000000, baseQty3) : 0;
+          docRecord.lines.push({
+            itemId: item.id, index: line.index, baseQty3, costMilli,
+            costPiasters: refund, provisionalCost: false, noStock: true,
+          });
+          docRecord.totalCost += refund;
+          continue;
+        }
         const costMilli = sourceLine && sourceLine.costMilli !== undefined
           ? sourceLine.costMilli
           : defaultCostAt(item, document) * 1000;
@@ -787,16 +816,43 @@ export function replayStock({ documents, items }) {
         const provisionalReceipt = document.type === 'saleReturn'
           && (costInfo.provisional === true || costInfo.costMilli === 0);
         if (provisionalReceipt) itemState.provisional = true;
+        // Shortfall settlement (C4): goods arriving against a negative
+        // shelf were already sold at the shortfall's carrying cost. The
+        // covered part of this receipt therefore does not enter stock
+        // value at its receipt price — the difference between what it
+        // actually cost and what the sale already charged is a COGS
+        // adjustment in THIS document's period, never wiped by clamping
+        // the value to zero. Sell 10 carried @100, buy 10 @150: variance
+        // +500 to COGS, stock 0 @150. Buy 11 @80 instead: variance -200,
+        // one sack remains worth 80. A partial cover leaves the rest of
+        // the shortfall at its carrying cost for the next receipt.
+        let shortfallVariance = 0;
+        if (itemState.qty3 < 0 && baseQty3 > 0) {
+          const coveredQty3 = Math.min(baseQty3, -itemState.qty3);
+          const coveredReceipt = coveredQty3 >= baseQty3
+            ? costPiasters
+            : mulDivRoundHalfUp(costPiasters, coveredQty3, baseQty3);
+          const coveredCarrying = coveredQty3 >= -itemState.qty3
+            ? -itemState.valuePiasters
+            : mulDivRoundHalfUp(-itemState.valuePiasters, coveredQty3, -itemState.qty3);
+          shortfallVariance = coveredReceipt - coveredCarrying;
+        }
         itemState.qty3 += baseQty3;
-        itemState.valuePiasters += costPiasters;
+        itemState.valuePiasters += costPiasters - shortfallVariance;
         if (costPiasters > 0 || document.type === 'purchase') itemState.costKnown = true;
-        // Still short after a sale return: the short position is valued at
-        // the return's own (dated/source) cost, never at today's default
-        // cost seeded into the initial state.
-        if (document.type === 'saleReturn' && itemState.qty3 <= 0) {
+        // Emptied exactly by this receipt: the last known cost is the
+        // receipt's actual price, not the old shortfall carrying cost.
+        // Still short after a sale return with no carrying value: the
+        // return's own (dated/source) cost stands, never today's default.
+        if (itemState.qty3 === 0 && baseQty3 > 0) itemState.costMilli = receiptMilli;
+        else if (document.type === 'saleReturn' && itemState.qty3 < 0 && itemState.valuePiasters === 0) {
           itemState.costMilli = receiptMilli;
         }
         recomputeCost(itemState);
+        if (itemState.qty3 === 0 && baseQty3 > 0) itemState.costMilli = receiptMilli;
+        else if (document.type === 'saleReturn' && itemState.qty3 < 0 && itemState.valuePiasters === 0) {
+          itemState.costMilli = receiptMilli;
+        }
         if (document.type === 'purchase') {
           addToBucket(expiryState, line.expiry, baseQty3);
         } else if (document.type === 'saleReturn') {
@@ -847,7 +903,10 @@ export function replayStock({ documents, items }) {
           lineIndex: line.index,
           qty3: baseQty3,
           unitCostMilli: receiptMilli,
-          valuePiasters: costPiasters,
+          // Stock-value delta: the covered part settled the shortfall and
+          // its variance went to COGS, so value rose by cost - variance.
+          valuePiasters: costPiasters - shortfallVariance,
+          shortfallVariance,
           qtyAfter3: itemState.qty3,
           costMilliAfter: itemState.costMilli,
           expiry: expiryKey(line.expiry),
@@ -856,27 +915,32 @@ export function replayStock({ documents, items }) {
         movements.push(movement);
         docRecord.lines.push({
           itemId: item.id, index: line.index, baseQty3, costMilli: receiptMilli, costPiasters,
+          shortfallVariance,
           provisionalCost: provisionalReceipt, expiryAllocation: expiryAllocation || [{ expiry: expiryKey(line.expiry) || null, qty3: baseQty3 }],
         });
         docRecord.totalCost += costPiasters;
+        docRecord.cogsAdjustment += shortfallVariance;
         itemState.lastMovementDate = document.date;
         continue;
       }
       if (effect < 0) {
         if (costInfo.provisional === true) itemState.provisional = true;
         costPiasters = costFor(baseQty3, costInfo.costMilli);
-        if (itemState.qty3 > 0 && baseQty3 <= itemState.qty3) {
+        if (itemState.qty3 > 0 && baseQty3 > 0 && baseQty3 <= itemState.qty3) {
           // Goods leaving a weighted-average shelf never carry out more
-          // than the shelf is worth, and the last units carry the whole
-          // remaining value: a linked purchase return priced at its source
-          // purchase cost otherwise drove stock value negative (clamped to
-          // zero by recomputeCost) or left a residual at zero quantity
-          // (wiped), breaking stock + customer − supplier = profit by that
-          // amount either way. The gain/loss on the return (or the sale's
-          // COGS) absorbs the difference.
-          costPiasters = baseQty3 === itemState.qty3
+          // than their proportional share of the shelf's value, and the
+          // last units carry the whole remaining value. A linked purchase
+          // return priced at its source cost above the average otherwise
+          // zeroed the value of the units still on hand (5@100 + 5@20,
+          // return 6 linked @100 left 4 sacks worth 0 — H7) or drove it
+          // negative. The gain/loss on the return absorbs the difference.
+          // baseQty3 > 0 guard: a line converting to zero base units
+          // (0.020 kilo of a 50kg sack) must never divide by it (C1).
+          const proportionalShare = baseQty3 === itemState.qty3
             ? itemState.valuePiasters
-            : Math.min(costPiasters, itemState.valuePiasters);
+            : mulDivRoundHalfUp(itemState.valuePiasters, baseQty3, itemState.qty3);
+          costPiasters = Math.min(costPiasters, proportionalShare);
+          if (baseQty3 === itemState.qty3) costPiasters = itemState.valuePiasters;
           costInfo.costMilli = mulDivRoundHalfUp(costPiasters, 1000000, baseQty3);
         }
         if (costInfo.costMilli > 0 && !costInfo.provisional) itemState.costKnown = true;

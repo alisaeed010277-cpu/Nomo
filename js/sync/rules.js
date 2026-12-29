@@ -607,6 +607,45 @@ export function normalizeLegacyBody(store, body) {
   return out;
 }
 
+/**
+ * A document line's quantity in base-unit thousandths — the same conversion
+ * the app's replay uses (feed طن/كيلو rationally from the item attrs, other
+ * alt units by their stored factor, unknown/missing factor as 1). A line
+ * whose quantity converts to ZERO (20 grams of a 50kg sack) moves no stock
+ * but still carries money, and replaying it divides by that zero and
+ * crashes every screen on every device: the server refuses such a line
+ * (`invalid-field:lines`) and the client asks the same question here.
+ */
+export function lineBaseQty3(item, line) {
+  const qty3 = Math.trunc((line && line.qty3) || 0);
+  const sign = qty3 < 0 ? -1 : 1;
+  const roundDiv = (a, b, denominator) => {
+    const n = BigInt(Math.trunc(a)) * BigInt(Math.trunc(b));
+    const d = BigInt(Math.trunc(denominator));
+    const absN = n < 0n ? -n : n;
+    return sign * Number((2n * absN + d) / (2n * d));
+  };
+  const attrs = (item && item.attrs) || {};
+  if (item && item.division === 'feed' && line && line.unit === 'طن' && Number(attrs.bagsPerTon) > 0) {
+    const numerator = Math.round(Number(attrs.bagsPerTon) * 1000000);
+    if (numerator > 0) return roundDiv(qty3, numerator, 1000000);
+  }
+  if (item && item.division === 'feed' && line && line.unit === 'كيلو' && Number(attrs.packWeightKg) > 0) {
+    const denominator = Math.round(Number(attrs.packWeightKg) * 1000000);
+    if (denominator > 0) return roundDiv(qty3, 1000000, denominator);
+  }
+  let factor = 1;
+  if (line && line.unit && item && line.unit !== item.baseUnit) {
+    const units = Array.isArray(item.altUnits) ? item.altUnits : [];
+    const found = units.find((unit) => unit && unit.name === line.unit);
+    if (found && Number(found.factor) > 0) factor = Number(found.factor);
+    else if (line.unit === 'طن' && Number(attrs.bagsPerTon) > 0) factor = Number(attrs.bagsPerTon);
+    else if (line.unit === 'كيلو' && Number(attrs.packWeightKg) > 0) factor = 1 / Number(attrs.packWeightKg);
+  }
+  const factorMicro = Math.max(1, Math.round(factor * 1000000));
+  return roundDiv(qty3, factorMicro, 1000000);
+}
+
 /** Validates one record body against the store rule. Returns {ok, reason}. */
 export function validateBody(store, body) {
   const rule = storeRule(store);

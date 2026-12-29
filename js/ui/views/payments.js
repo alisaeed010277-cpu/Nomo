@@ -3,7 +3,7 @@
 // open invoices. A cheque carries its number, bank and due date and stays pending until
 // it is cleared from the cheques screen.
 
-import { computeAging, autoAllocate, movementHistoricalBalance, paymentKind, paymentSettles } from '../../domain/ledger.js';
+import { computeAging, autoAllocate, movementHistoricalBalance, paymentKind, paymentSettles, canonicalAllocations } from '../../domain/ledger.js';
 import { filterPayments } from '../../domain/search.js';
 import { exportExcel } from '../../docs/exports.js';
 import { PAYMENT_METHODS, METHOD_ACCOUNT_KINDS, chequeStatusLabelKey } from '../../domain/cheques.js';
@@ -35,6 +35,14 @@ const KIND_LABEL = {
 export function deadCheque(payment) {
   return Boolean(payment && payment.method === 'cheque' && payment.cheque
     && ['bounced', 'cancelled'].includes(payment.cheque.status));
+}
+
+// C6: a settled cheque (cleared/bounced/cancelled) is final paper —
+// never deleted, and its kind/party/allocations are frozen in the editor
+// exactly as the store refuses them.
+export function settledCheque(payment) {
+  return Boolean(payment && payment.method === 'cheque' && payment.cheque
+    && ['cleared', 'bounced', 'cancelled'].includes(payment.cheque.status));
 }
 
 export function paymentKindLabel(payment) {
@@ -120,7 +128,7 @@ export async function render(ctx) {
               tone: 'ghost',
               onClick: () => openPaymentSheet(ctx, { division: payment.division, payment }),
             }),
-            button({
+            settledCheque(payment) ? null : button({
               label: t('common.delete'),
               size: 'sm',
               tone: 'ghost',
@@ -290,7 +298,7 @@ export async function openPaymentSheet(ctx, { division, partyId, direction, role
       method: payment.method || 'cash',
       date: payment.date || today(),
       note: payment.note || '',
-      allocations: (payment.allocations || []).map((row) => ({ ...row })),
+      allocations: canonicalAllocations(payment.allocations),
       cheque: payment.cheque
         ? { ...payment.cheque }
         : { number: '', bankName: '', dueDate: '' },
@@ -356,6 +364,14 @@ export async function openPaymentSheet(ctx, { division, partyId, direction, role
   const renderParty = () => {
     clear(partyFieldNode);
     const isSupplier = draft.role === 'supplier';
+    if (chequeLocked) {
+      const chosen = dataset.parties.find((party) => party.id === draft.partyId);
+      partyFieldNode.appendChild(field({
+        label: t(isSupplier ? 'parties.supplierLabel' : 'parties.customerLabel'),
+        control: el('p', { class: 'muted' }, chosen ? chosen.name : t('common.unknown')),
+      }));
+      return;
+    }
     partyFieldNode.appendChild(field({
       label: t(isSupplier ? 'parties.supplierLabel' : 'parties.customerLabel'),
       control: searchSelect({
@@ -397,6 +413,11 @@ export async function openPaymentSheet(ctx, { division, partyId, direction, role
   };
   const renderDirection = () => {
     clear(directionNode);
+    if (chequeLocked) {
+      directionNode.appendChild(chip(t(KIND_LABEL[paymentKind(draft)] || 'payments.in'),
+        draft.direction === 'in' ? 'positive' : 'negative'));
+      return;
+    }
     directionNode.appendChild(segmented({
       options: Object.keys(KIND_FIELDS).map((kind) => ({ value: kind, label: t(KIND_LABEL[kind]) })),
       value: paymentKind(draft),
@@ -561,10 +582,18 @@ export async function openPaymentSheet(ctx, { division, partyId, direction, role
     // silently on save. Their cap is at least the allocated amount, so
     // keeping them is always allowed; raising beyond it is not invented.
     const allocatedInvoices = [];
+    // H14: an allocation whose invoice was deleted (another device) used
+    // to vanish from this list while staying in the draft, so every save
+    // died on missingDocument with no way to remove the dead row. It is
+    // shown as an orphan with a remove button instead.
+    const orphanAllocations = [];
     for (const row of draft.allocations) {
       if (!row || !row.documentId || open.some((item) => item.documentId === row.documentId)) continue;
       const document = dataset.documents.find((entry) => entry.id === row.documentId);
-      if (!document || document.deletedAt) continue;
+      if (!document || document.deletedAt) {
+        orphanAllocations.push(row);
+        continue;
+      }
       allocatedInvoices.push({
         documentId: document.id,
         number: document.number,
@@ -573,18 +602,45 @@ export async function openPaymentSheet(ctx, { division, partyId, direction, role
       });
     }
     open.push(...allocatedInvoices);
+    if (orphanAllocations.length) {
+      allocationsNode.appendChild(sectionTitle(t('payments.allocate')));
+      allocationsNode.appendChild(el('p', { class: 'inline-error' },
+        t('round61.orphanAllocation')));
+      for (const row of orphanAllocations) {
+        allocationsNode.appendChild(el('div', { class: 'alloc-row' },
+          el('span', { class: 'alloc-row__label' }, t('round61.deletedInvoice')),
+          el('span', { class: 'muted' }, money(Math.max(0, Math.trunc(row.amount || 0)))),
+          chequeLocked ? null : button({
+            label: t('common.remove'),
+            size: 'sm',
+            tone: 'ghost',
+            onClick: () => {
+              draft.allocations = draft.allocations
+                .filter((entry) => entry.documentId !== row.documentId);
+              allocationTouched = true;
+              renderAllocations();
+            },
+          })));
+      }
+    }
     if (open.length === 0) {
-      allocationsNode.appendChild(el('p', { class: 'muted' }, t('payments.noOpenInvoices')));
+      if (!orphanAllocations.length) {
+        allocationsNode.appendChild(el('p', { class: 'muted' }, t('payments.noOpenInvoices')));
+      }
+      allocationSummary = el('div');
+      allocationsNode.appendChild(allocationSummary);
+      renderAllocationSummary();
       return;
     }
     if (!allocationTouched) draft.allocations = autoAllocate(open, Math.trunc(draft.amount || 0) + Math.trunc(draft.discount || 0));
-    allocationsNode.appendChild(sectionTitle(t('payments.allocate')));
+    if (!orphanAllocations.length) allocationsNode.appendChild(sectionTitle(t('payments.allocate')));
     allocationsNode.appendChild(el('p', { class: 'muted' }, t(allocationTouched ? 'payments.allocateHint' : 'payments.allocateAutoHint')));
     for (const invoice of open) {
       const existing = draft.allocations.find((row) => row.documentId === invoice.documentId);
       const allocationInput = numberInput({
         value: existing ? existing.amount : 0,
         scale: 2,
+        disabled: chequeLocked,
         onChange: (value) => {
           allocationTouched = true;
           const found = draft.allocations.find((entry) => entry.documentId === invoice.documentId);

@@ -17,9 +17,18 @@ export const XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsh
 /** One cell, converted the same way in the body and in the totals row. */
 function toCell(cell, column = {}) {
   const value = cell && typeof cell === 'object' && 'value' in cell ? cell : { value: cell };
-  if (value.type) return value;
   // an empty cell stays empty: it must not become a zero in the spreadsheet
   if (value.value === '' || value.value === null || value.value === undefined) return { value: '', type: 'text' };
+  // H17: a non-numeric string (the «الإجمالي» label in a date/money column) is
+  // text, whatever type was claimed for it — never a numeric <v>, never a
+  // silent 0. Date/datetime strings still convert below when untyped.
+  if (typeof value.value === 'string'
+    && (value.type === 'number' || value.type === 'date' || value.type === 'datetime'
+      || ((column.type === 'money' || column.type === 'number' || column.type === 'qty')
+        && !Number.isFinite(Number(value.value))))) {
+    return { value: value.value, type: 'text' };
+  }
+  if (value.type) return value;
   // money arrives in piasters like everywhere else in the app and leaves as pounds
   if (column.type === 'money') return { value: Number(value.value || 0) / 100, type: 'number' };
   if (column.type === 'number') return { value: Number(value.value || 0), type: 'number' };
