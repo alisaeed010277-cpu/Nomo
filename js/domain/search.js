@@ -19,6 +19,18 @@ export function normalizeArabic(input) {
   return text;
 }
 
+/**
+ * One Arabic-aware substring test for every picker/list search: both sides
+ * go through normalizeArabic, so احمد finds أحمد, فاطمه finds فاطمة, and
+ * ي/ى, ة/ه, hamza forms and diacritics never hide a row. Document numbers
+ * and phone digits survive the same normalisation on both sides.
+ */
+export function searchIncludes(haystack, query) {
+  const needle = normalizeArabic(query);
+  if (!needle) return true;
+  return normalizeArabic(haystack).includes(needle);
+}
+
 export function normalizeNumber(input) {
   return String(input || '')
     .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))

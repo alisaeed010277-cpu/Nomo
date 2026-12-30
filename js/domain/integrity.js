@@ -4,7 +4,7 @@
 
 import { DIVISION_IDS } from '../config/divisions.js';
 import { replayStock, itemWithoutCost } from './stock.js';
-import { computePartyBalances, computeAccountBalances, computeDocumentTotals, allocationsByDocument, allocationAnomalies } from './ledger.js';
+import { computePartyBalances, computeAccountBalances, computeDocumentTotals, allocationsByDocument, allocationAnomalies, linkedReturnCreditByDocument } from './ledger.js';
 
 const SEVERITY = {
   orphanReference: 'high',
@@ -159,10 +159,16 @@ export function checkIntegrity(dataset, options = {}) {
       }
     }
   }
+  // P1-01: the floor an allocation may reach is what the list shows as
+  // «المتبقي» — total − paidNow − linked-return credit still owed back.
+  const linkedCredit = linkedReturnCreditByDocument(documents, payments, {
+    chequeBalanceAt, allocatedMap: allocatedByInvoice,
+  });
   for (const [invoiceId, allocated] of allocatedByInvoice) {
     const invoice = documentById.get(invoiceId);
     if (!invoice) continue;
-    const remaining = computeDocumentTotals(invoice).total - Math.trunc(invoice.paidNow || 0);
+    const remaining = computeDocumentTotals(invoice).total
+      - Math.trunc(invoice.paidNow || 0) - (linkedCredit.get(invoiceId) || 0);
     if (allocated > remaining) over.push(`${invoice.number}: تخصيص ${allocated} > المتبقي ${remaining}`);
   }
   push(findings, 'overAllocation', over);

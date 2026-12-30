@@ -729,9 +729,22 @@ export async function importBackup({ dbAccess, store, backupDatabase, parsed, us
     }
     revivedCounts[storeName] = revived;
   }
+  // A queued row this import replaces may carry Worker instructions the
+  // import did not revoke (restore / stockTimelineOverride / the P0-03
+  // chequeViaBody undo step): carry them over, exactly as putOutbox does,
+  // or the imported final body is judged without its legal sequence.
+  const queuedByKey = new Map((await dbAccess.getAll('outbox').catch(() => []))
+    .map((row) => [row.id, row]));
   const outboxRows = changed.map(({ store: storeName, record, revived }) => {
     const row = store.outboxRow(storeName, record, record.deletedAt ? 'delete' : 'put');
-    return revived ? { ...row, restore: true } : row;
+    const queued = queuedByKey.get(row.id);
+    const next = { ...row };
+    if (revived || (queued && queued.restore === true && row.op === 'put')) next.restore = true;
+    if (queued && queued.stockTimelineOverride === true) next.stockTimelineOverride = true;
+    if (queued && queued.chequeViaBody && queued.chequeViaBody.cheque) {
+      next.chequeViaBody = queued.chequeViaBody;
+    }
+    return next;
   });
   const auditRow = makeAuditRow({
     id: newId(),

@@ -739,6 +739,38 @@ export function documentReturnCredit(document, documents, payments, options = {}
 }
 
 /**
+ * Linked-return credit per original invoice, for a whole list at once
+ * (P1-01): Map(sourceDocumentId -> credit still owed back to the party).
+ * The invoice list and its Excel deduct this from «المتبقي» — a fully
+ * settled invoice with a linked return read as a red debt before, because
+ * only the detail screen netted the return. Same credit definition as
+ * documentReturnCredit().linked: return total − refunded now − vouchers
+ * pointed at the return, floored at zero; a return whose party/division
+ * does not match its source invoice credits nothing.
+ */
+export function linkedReturnCreditByDocument(documents, payments, options = {}) {
+  const allocated = options.allocatedMap
+    || allocationsByDocument(payments, { ...options, documents: options.documents || documents });
+  const byId = new Map((documents || []).filter(isLiveDocument)
+    .map((document) => [document.id, document]));
+  const map = new Map();
+  for (const row of documents || []) {
+    if (!isLiveDocument(row) || !row.sourceDocumentId) continue;
+    const returnType = row.type === 'saleReturn' ? 'sale'
+      : row.type === 'purchaseReturn' ? 'purchase' : null;
+    if (!returnType) continue;
+    const source = byId.get(row.sourceDocumentId);
+    if (!source || source.type !== returnType
+      || source.partyId !== row.partyId || source.division !== row.division) continue;
+    const totals = computeDocumentTotals(row);
+    const credit = Math.max(0,
+      totals.total - Math.trunc(row.paidNow || 0) - (allocated.get(row.id) || 0));
+    if (credit) map.set(source.id, (map.get(source.id) || 0) + credit);
+  }
+  return map;
+}
+
+/**
  * A real book can already hold money that was collected but never pointed at an invoice, while
  * the invoices it belongs to still show as owing. This builds the ordinary allocations that
  * would settle those invoices oldest-first, payment by payment. It changes nothing: the caller

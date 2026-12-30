@@ -1199,3 +1199,91 @@ body.is-launcher .view {
 body.is-launcher .launcher {
   padding-block-end: 0;
 }
+
+/* ---------- desktop fill (1024px and up only; phones/tablets untouched) ----------
+   The 1200px view cap left ~240px of blank on each side of a 1920 screen and
+   squeezed eight KPI boxes into one row of 152px cards with 14px figures.
+   Desktop gets a wider stage, bigger nav icons and KPI tracks wide enough
+   that the boxes wrap into roomy rows instead of shrinking. */
+@media (min-width: 1024px) {
+  .view {
+    max-width: 1560px;
+    padding: 28px 36px 40px;
+  }
+
+  .app-header {
+    padding-inline: 36px;
+  }
+
+  .app-brand__mark {
+    width: 42px;
+    height: 42px;
+    font-size: 22px;
+  }
+
+  .app-brand__name {
+    font-size: 18px;
+  }
+
+  .app-nav__glyph {
+    font-size: 20px;
+  }
+
+  .app-nav__item {
+    min-height: 50px;
+    font-size: 15px;
+  }
+
+  .page-header__title {
+    font-size: 26px;
+  }
+
+  .kpi-grid {
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    gap: var(--space-4);
+  }
+
+  .kpi-grid--wide {
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  }
+
+  .info-grid {
+    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+    gap: var(--space-4);
+  }
+
+  .division-cards {
+    gap: var(--space-4);
+  }
+}
+
+/* launcher tiles grow a little on tall desktop windows; the short-window
+   fit rules above still win on short screens */
+@media (min-width: 1024px) and (min-height: 761px) {
+  .launcher__grid {
+    max-width: 860px;
+    gap: var(--space-5);
+  }
+
+  .tile {
+    width: clamp(220px, calc((100vh - 400px) / 2.05), 390px);
+    max-width: 390px;
+  }
+
+  .tile__title {
+    font-size: 18px;
+  }
+
+  .tile__subtitle {
+    font-size: 13px;
+  }
+
+  .launcher__logo {
+    width: 88px;
+    height: 88px;
+  }
+
+  .launcher__name {
+    font-size: 40px;
+  }
+}

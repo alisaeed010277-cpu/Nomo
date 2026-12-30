@@ -681,11 +681,40 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
   // refused insufficient-stock. Every outbox write in this store goes
   // through here so no path can forget. A delete drops `restore` (the
   // resurrection is being undone on purpose); the override rides along.
+  // P0-03: the frozen facts of a cheque body, for deciding whether a
+  // coalescing write steps over a state the Worker must see.
+  function chequeFrozenKey(body) {
+    if (!body || body.method !== 'cheque' || !body.cheque) return null;
+    return JSON.stringify([
+      body.direction, body.role || null, body.partyId,
+      Math.trunc(body.amount || 0), Math.trunc(body.discount || 0),
+      canonicalAllocations(body.allocations),
+    ]);
+  }
   async function putOutbox(tx, row) {
     const queued = await tx.get('outbox', row.id);
     const merged = { ...row };
     if (queued && queued.restore === true && row.op === 'put') merged.restore = true;
     if (queued && queued.stockTimelineOverride === true) merged.stockTimelineOverride = true;
+    // P0-03: cleared -> pending (legal undo) then cancel/edit/delete
+    // offline coalesced into ONE row whose final body the Worker judged
+    // straight against `cleared` and refused cheque-locked forever. The
+    // intermediate body now rides the row as `chequeViaBody`: the Worker
+    // validates stored -> via -> final as the legal sequence it was, so
+    // the coalesced push lands exactly like the two pushes would have.
+    // The EARLIEST via wins — it is the undo step itself, before any
+    // pending edit changed the frozen facts.
+    if (row.store === 'payments' && queued) {
+      if (queued.chequeViaBody && queued.chequeViaBody.cheque) {
+        merged.chequeViaBody = queued.chequeViaBody;
+      } else if (queued.body && queued.body.method === 'cheque' && queued.body.cheque
+        && !queued.body.deletedAt) {
+        const steppedOver = Boolean(row.body && row.body.deletedAt)
+          || chequeStatus(queued.body) !== chequeStatus(row.body)
+          || chequeFrozenKey(queued.body) !== chequeFrozenKey(row.body);
+        if (steppedOver) merged.chequeViaBody = queued.body;
+      }
+    }
     await tx.put('outbox', merged);
     return merged;
   }
@@ -1096,42 +1125,91 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
   // (the new party's invoice read «مسددة» from the old party's money
   // while aging still showed it open). Lowering the total under what is
   // already allocated (plus linked-return credit) is refused the same
-  // way. Only a change is judged: a legacy row already below the floor
-  // can still take a note edit, it just cannot be lowered further.
+  // way. Only a WORSENING change is judged: a legacy row already below
+  // the floor can still take a note edit, it just cannot sink further.
+  // P0-06/P0-07 (30 Dec audit): the old early return (`newTotal >=
+  // oldTotal`) let two worsening edits through — cutting the original
+  // quantity (or swapping its item) under a linked return while raising
+  // the price to keep the total, and raising paidNow over allocated +
+  // return credit. Both are judged here, inside the write transaction,
+  // on every edit path (editor, generic update, conflict restore).
   async function assertDocumentPartyAndTotalInsideTx(tx, existing, merged) {
     if (!existing || !merged || merged.deletedAt) return;
     const partyChanged = merged.partyId !== existing.partyId;
     const newTotal = computeDocumentTotals(merged).total;
     const oldTotal = computeDocumentTotals(existing).total;
-    if (!partyChanged && newTotal >= oldTotal) return;
-    const [payments, documents] = await Promise.all([
-      tx.getAll('payments'), tx.getAll('documents'),
+    const newPaidNow = Math.max(0, Math.trunc(merged.paidNow || 0));
+    const oldPaidNow = Math.max(0, Math.trunc(existing.paidNow || 0));
+    const [payments, documents, items] = await Promise.all([
+      tx.getAll('payments'), tx.getAll('documents'), tx.getAll('items'),
     ]);
-    const allocated = (payments || [])
+    const livePayments = (payments || []).filter((row) => row && !row.deletedAt
       // CRIT-08: bounced/cancelled cheque allocations settle nothing and
       // must not lock the invoice forever.
-      .filter((row) => row && !row.deletedAt
-        && !(row.method === 'cheque' && row.cheque
-          && ['bounced', 'cancelled'].includes(chequeStatus(row))))
+      && !(row.method === 'cheque' && row.cheque
+        && ['bounced', 'cancelled'].includes(chequeStatus(row))));
+    const allocatedTo = (documentId) => livePayments
       .reduce((sum, row) => sum + (row.allocations || [])
-        .filter((entry) => entry && entry.documentId === existing.id)
+        .filter((entry) => entry && entry.documentId === documentId)
         .reduce((inner, entry) => inner + Math.max(0, Math.trunc(entry.amount || 0)), 0), 0);
+    const allocated = allocatedTo(existing.id);
     const linkedReturns = (documents || [])
-      .filter((row) => row && !row.deletedAt && row.id !== existing.id
-        && row.sourceDocumentId === existing.id);
+      .filter((row) => row && !row.deletedAt && row.status !== 'draft'
+        && row.id !== existing.id && row.sourceDocumentId === existing.id);
     if (partyChanged && (allocated > 0 || linkedReturns.length)) {
       throw new StoreError('validation.documentPartyLocked', {
         params: { allocated, linked: linkedReturns.length },
       });
     }
-    if (newTotal < oldTotal) {
+    // P0-06: the original must still cover what its linked returns took
+    // back, per item in base units. Cutting the quantity under the
+    // returned amount — or replacing the item so its quantity reads
+    // zero — breaks the return's cap after the fact and is refused.
+    // Only a cut is judged: a legacy original already under its return
+    // can still take a note edit.
+    const returnType = existing.type === 'sale' ? 'saleReturn'
+      : existing.type === 'purchase' ? 'purchaseReturn' : null;
+    if (returnType && linkedReturns.some((row) => row.type === returnType)) {
+      const itemById = new Map((items || []).filter((row) => row && !row.deletedAt)
+        .map((row) => [row.id, row]));
+      const returnedByItem = new Map();
+      for (const row of linkedReturns) {
+        if (row.type !== returnType) continue;
+        for (const [itemId, qty3] of baseQtyByItem(row, itemById)) {
+          returnedByItem.set(itemId, (returnedByItem.get(itemId) || 0) + qty3);
+        }
+      }
+      const oldQty = baseQtyByItem(existing, itemById);
+      const newQty = baseQtyByItem(merged, itemById);
+      for (const [itemId, returnedQty3] of returnedByItem) {
+        const availableQty3 = newQty.get(itemId) || 0;
+        if (availableQty3 < returnedQty3 && availableQty3 < (oldQty.get(itemId) || 0)) {
+          const item = itemById.get(itemId);
+          throw new StoreError('validation.documentBelowLinkedReturns', {
+            params: {
+              item: item ? item.name : itemId,
+              availableQty3, requestedQty3: returnedQty3,
+              linked: linkedReturns.filter((row) => row.type === returnType)
+                .map((row) => row.number || row.id).join('، '),
+            },
+          });
+        }
+      }
+    }
+    // P0-07 + HIGH-06: allocated + linked-return credit still owed back
+    // + paidNow may never exceed the total — judged when the total drops
+    // OR paidNow rises (the two worsening directions), so a legacy row
+    // already over the floor is not trapped on a note edit.
+    if (newTotal < oldTotal || newPaidNow > oldPaidNow) {
       const returnCredit = linkedReturns
-        .reduce((sum, row) => sum + Math.max(0, computeDocumentTotals(row).total), 0);
-      // HIGH-06: paid-now cash already moved counts toward the floor.
-      const paidNow = Math.max(0, Math.trunc(merged.paidNow || 0));
-      if (newTotal < allocated + returnCredit + paidNow) {
+        .filter((row) => !returnType || row.type === returnType)
+        .reduce((sum, row) => sum + Math.max(0,
+          computeDocumentTotals(row).total
+          - Math.max(0, Math.trunc(row.paidNow || 0))
+          - allocatedTo(row.id)), 0);
+      if (newTotal < allocated + returnCredit + newPaidNow) {
         throw new StoreError('validation.documentTotalBelowAllocations', {
-          params: { allocated: allocated + paidNow, returnCredit, total: newTotal },
+          params: { allocated: allocated + newPaidNow, returnCredit, total: newTotal },
         });
       }
     }

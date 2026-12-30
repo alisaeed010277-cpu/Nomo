@@ -1,7 +1,8 @@
 // Sales, purchases, returns, compensations: list, editor sheet, detail, print.
 
 import { PURCHASE_TYPES, DIVISION_IDS, itemDisplayName } from '../../config/divisions.js';
-import { computeDocumentTotals, allocationsByDocument, documentRemaining, documentReturnCredit, movementHistoricalBalance } from '../../domain/ledger.js';
+import { computeDocumentTotals, allocationsByDocument, documentRemaining, documentReturnCredit, linkedReturnCreditByDocument, movementHistoricalBalance } from '../../domain/ledger.js';
+import { searchIncludes } from '../../domain/search.js';
 import { exportExcel } from '../../docs/exports.js';
 import { reportFileName } from '../../docs/files.js';
 import { saleExpiryHint, replayStock, negativeStockAfter, saleReturnExcess } from '../../domain/stock.js';
@@ -74,11 +75,33 @@ export async function renderList(ctx, { types, listKey = 'sales' }) {
   const settings = await ctx.store.settings();
   const { store, route, container, navigate } = ctx;
   const division = route.division;
-  const dataset = await store.loadDataset();
-  const partyById = new Map(dataset.parties.map((party) => [party.id, party]));
-  const derived = await store.derived();
+  await store.derived();
   const chequeOptions = { chequeBalanceAt: settings.private.chequeBalanceAt };
-  const allocatedByDoc = allocationsByDocument(dataset.payments, { ...chequeOptions, documents: dataset.documents });
+  // Mutable on purpose: «حفظ وجديد» saves over this list and opens a fresh
+  // editor without rerendering the route, so the list must be able to
+  // re-read its data in place (search/filters/page preserved) — otherwise
+  // cancelling the last empty editor revealed a stale list missing every
+  // invoice just saved.
+  let partyById = new Map();
+  let allocatedByDoc = new Map();
+  let linkedCreditByDoc = new Map();
+  let documents = [];
+  function applyDataset(dataset) {
+    partyById = new Map(dataset.parties.map((party) => [party.id, party]));
+    allocatedByDoc = allocationsByDocument(dataset.payments,
+      { ...chequeOptions, documents: dataset.documents });
+    // P1-01: «المتبقي» nets the linked-return credit, in the list and Excel.
+    linkedCreditByDoc = linkedReturnCreditByDocument(dataset.documents, dataset.payments,
+      { ...chequeOptions, allocatedMap: allocatedByDoc });
+    documents = dataset.documents
+      .filter((document) => types.includes(document.type))
+      .filter((document) => division === 'consolidated' || document.division === division);
+  }
+  applyDataset(await store.loadDataset());
+  async function refreshListData() {
+    applyDataset(await store.loadDataset());
+    renderRows();
+  }
 
   const state = {
     search: '',
@@ -100,23 +123,21 @@ export async function renderList(ctx, { types, listKey = 'sales' }) {
     return value === key ? t(`documents.list.${listKey}.${kind}`) : value;
   }
 
-  const documents = dataset.documents
-    .filter((document) => types.includes(document.type))
-    .filter((document) => division === 'consolidated' || document.division === division);
-
   const listNode = el('div', { class: 'stack' });
 
   function filtered() {
-    const needle = state.search.trim().toLowerCase();
     return documents
       .filter((document) => (state.typeFilter ? document.type === state.typeFilter : true))
       .filter((document) => (state.from ? document.date >= state.from : true))
       .filter((document) => (state.to ? document.date <= state.to : true))
       .filter((document) => {
-        if (!needle) return true;
+        if (!state.search.trim()) return true;
         const party = partyById.get(document.partyId);
-        const haystack = `${document.number} ${party ? party.name : ''} ${document.notes || ''}`.toLowerCase();
-        return haystack.includes(needle);
+        // Arabic-aware, like every other search: احمد finds أحمد's invoices.
+        return searchIncludes(
+          `${document.number} ${party ? party.name : ''} ${document.notes || ''}`,
+          state.search,
+        );
       })
       .sort((a, b) => (a.date === b.date ? (a.number < b.number ? 1 : -1) : a.date < b.date ? 1 : -1));
   }
@@ -141,7 +162,7 @@ export async function renderList(ctx, { types, listKey = 'sales' }) {
         title: typeText('empty'),
         hint: t('documents.emptyHint', { noun: nounOne(activeType()) }),
         actionLabel: t(newDocumentKey(activeType())),
-        onAction: () => openEditor(ctx, { type: activeType() }),
+        onAction: () => openEditor(ctx, { type: activeType(), onSaved: refreshListData }),
       }));
       return;
     }
@@ -170,7 +191,7 @@ export async function renderList(ctx, { types, listKey = 'sales' }) {
         }
         if (column.key === 'remaining') {
           const totals = computeDocumentTotals(document);
-          const remaining = totals.total - Math.trunc(document.paidNow || 0) - (allocatedByDoc.get(document.id) || 0);
+          const remaining = totals.total - Math.trunc(document.paidNow || 0) - (allocatedByDoc.get(document.id) || 0) - (linkedCreditByDoc.get(document.id) || 0);
           if (remaining <= 0) return chip(t('documents.paid'), 'positive');
           // A return/compensation remainder is credit owed TO the party,
           // not a debt: never the red debt badge.
@@ -264,7 +285,7 @@ export async function renderList(ctx, { types, listKey = 'sales' }) {
               const party = partyById.get(document.partyId);
               const totals = totalsOf(document);
               const paidNow = Math.trunc(document.paidNow || 0);
-              const remaining = totals.total - paidNow - (allocatedByDoc.get(document.id) || 0);
+              const remaining = totals.total - paidNow - (allocatedByDoc.get(document.id) || 0) - (linkedCreditByDoc.get(document.id) || 0);
               return [
                 document.number,
                 document.date,
@@ -280,7 +301,7 @@ export async function renderList(ctx, { types, listKey = 'sales' }) {
               const cells = all.map((document) => {
                 const totals = totalsOf(document);
                 const paidNow = Math.trunc(document.paidNow || 0);
-                const remaining = totals.total - paidNow - (allocatedByDoc.get(document.id) || 0);
+                const remaining = totals.total - paidNow - (allocatedByDoc.get(document.id) || 0) - (linkedCreditByDoc.get(document.id) || 0);
                 return [totals.total, paidNow, totals.total - remaining, remaining];
               });
               const sum = (index) => cells.reduce((acc, row) => acc + row[index], 0);
@@ -291,7 +312,7 @@ export async function renderList(ctx, { types, listKey = 'sales' }) {
       }),
       button({
         label: t(newDocumentKey(activeType())),
-        onClick: () => openEditor(ctx, { type: activeType() }),
+        onClick: () => openEditor(ctx, { type: activeType(), onSaved: refreshListData }),
       })),
     }));
   }
@@ -316,25 +337,25 @@ export async function renderList(ctx, { types, listKey = 'sales' }) {
 
   if (route.id === 'new') {
     consumeNewRoute(ctx);
-    openEditor(ctx, { type: activeType() });
+    openEditor(ctx, { type: activeType(), onSaved: refreshListData });
   }
 }
 
 /** The document editor sheet. */
 let editorOpening = false;
-export async function openEditor(ctx, { type, existing, division, reuseHistoryEntry }) {
+export async function openEditor(ctx, { type, existing, division, reuseHistoryEntry, onSaved }) {
   // Double-tap on «جديد» (or edit) while the dataset loads must not stack
   // two editors: the second call is dropped until the first sheet is open.
   if (editorOpening) return;
   editorOpening = true;
   try {
-    return await openEditorInner(ctx, { type, existing, division, reuseHistoryEntry });
+    return await openEditorInner(ctx, { type, existing, division, reuseHistoryEntry, onSaved });
   } finally {
     editorOpening = false;
   }
 }
 
-async function openEditorInner(ctx, { type, existing, division, reuseHistoryEntry }) {
+async function openEditorInner(ctx, { type, existing, division, reuseHistoryEntry, onSaved }) {
   const { store } = ctx;
   const targetDivision = division || (existing ? existing.division : (ctx.route.division === 'consolidated' ? DIVISION_IDS[0] : ctx.route.division));
   const dataset = await store.loadDataset();
@@ -566,7 +587,9 @@ async function openEditorInner(ctx, { type, existing, division, reuseHistoryEntr
   }
 
   function updateTotals() {
-    const preview = { ...draft, lines: draft.lines };
+    // P0-08: a line with no item yet is not money — it must not inflate
+    // the displayed total (it used to, then vanish silently at save).
+    const preview = { ...draft, lines: draft.lines.filter((line) => line.itemId) };
     const totals = computeDocumentTotals(preview);
     clear(totalsNode);
     totalsNode.appendChild(el('div', { class: 'totals-bar__row' },
@@ -602,7 +625,15 @@ async function openEditorInner(ctx, { type, existing, division, reuseHistoryEntr
       liveWarnings.push(t('validation.paidNowExceedsTotal'));
     }
     draft.lines.forEach((line, index) => {
-      if (!line.itemId || line.unitPrice !== 0) return;
+      if (!line.itemId) {
+        // Named before saving, and refused at save — never dropped silently.
+        if (line.qty3 || line.unitPrice) {
+          liveWarnings.push(t('validation.linePrefix', { line: digits(String(index + 1)) })
+            + `: ${t('validation.itemRequired')}`);
+        }
+        return;
+      }
+      if (line.unitPrice !== 0) return;
       const item = items.find((row) => row.id === line.itemId);
       liveWarnings.push(t('validation.zeroPrice', { line: digits(String(index + 1)), item: item ? item.name : '' }));
     });
@@ -874,7 +905,7 @@ async function openEditorInner(ctx, { type, existing, division, reuseHistoryEntr
           if (value === draft.division) return;
           setUnsaved(false, 'documents-editor');
           sheet.closeSilently();
-          await openEditor(ctx, { type: docType, division: value, reuseHistoryEntry: sheetDepth() === 0 });
+          await openEditor(ctx, { type: docType, division: value, reuseHistoryEntry: sheetDepth() === 0, onSaved });
         },
       }),
     }));
@@ -941,12 +972,13 @@ async function openEditorInner(ctx, { type, existing, division, reuseHistoryEntr
     try {
       const payload = {
         ...draft,
-        // A line with an item but no quantity stays in the payload: dropping it here is what
-        // made the form say «أضف سطراً واحداً على الأقل» over a line the user could see. It now
-        // reaches validation and the message names the line that is missing the quantity.
+        // Every line stays in the payload — itemless ones included
+        // (P0-08): filtering them out here deleted a priced line silently
+        // while the totals bar had counted it. Validation now refuses
+        // the save naming the line («اختر الصنف أو احذف السطر»).
         // Strip editor-only fields (_hintNode is a DOM node): IndexedDB
         // cannot clone it and the save died silently in 3.3.18.
-        lines: draft.lines.filter((line) => line.itemId).map((line) => {
+        lines: draft.lines.map((line) => {
           const { _hintNode, _baseUnitPrice, ...clean } = line;
           return clean;
         }),
@@ -1081,7 +1113,11 @@ async function openEditorInner(ctx, { type, existing, division, reuseHistoryEntr
         // the entries cannot collapse into one.
         const reuseHistoryEntry = sheetDepth() === 1;
         sheet.closeSilently();
-        await openEditor(ctx, { type: docType, division: draft.division, reuseHistoryEntry });
+        // Refresh the list behind the editor NOW: cancelling the fresh
+        // empty editor must reveal the invoices just saved, not the
+        // snapshot from before the first save.
+        if (onSaved) await onSaved();
+        await openEditor(ctx, { type: docType, division: draft.division, reuseHistoryEntry, onSaved });
         // the next document starts empty, so nothing is pending: clear the flag the closing
         // sheet may have set on its way out
         setUnsaved(false, unsavedKey);

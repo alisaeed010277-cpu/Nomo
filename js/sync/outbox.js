@@ -448,6 +448,7 @@ export function batchIdFor(rows) {
     attempt: row.attempt || 0,
     restore: row.restore === true,
     stockTimelineOverride: row.stockTimelineOverride === true,
+    chequeViaBody: row.chequeViaBody ?? null,
     logoShrinkOf: row.logoShrinkOf || null,
     logoShrinkFields: Array.isArray(row.logoShrinkFields) ? row.logoShrinkFields : null,
     body: row.body ?? null,

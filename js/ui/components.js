@@ -5,6 +5,7 @@ import { parseScaled, toWesternDigits, mulDivRoundHalfUp, displayFromScaled, dis
 import { digits as formatDigits, dateTextFromIso, parseDateText, groupDateDigits } from './format.js';
 import { openSheet, closeTopSheet, closeSheetSilently } from './sheet.js';
 import { toast } from './toast.js';
+import { searchIncludes } from '../domain/search.js';
 
 export function el(tag, attrs, ...children) {
   const node = document.createElement(tag);
@@ -293,9 +294,10 @@ export function searchSelect({ items: initialItems, value, placeholder, onSelect
     });
     const renderList = (text) => {
       clear(listNode);
-      const needle = String(text || '').trim().toLowerCase();
-      const filtered = needle
-        ? items.filter((item) => `${item.label} ${item.sub || ''} ${item.meta || ''}`.toLowerCase().includes(needle))
+      // Arabic-aware: احمد finds أحمد and فاطمه finds فاطمة in every
+      // picker (parties, items, accounts, source invoices alike).
+      const filtered = String(text || '').trim()
+        ? items.filter((item) => searchIncludes(`${item.label} ${item.sub || ''} ${item.meta || ''}`, text))
         : items;
       if (allowClear) {
         listNode.appendChild(listRow({

@@ -103,6 +103,10 @@ function changeFor(row, baseSeqs) {
     body: cleanBody(row.store, row.body),
     ...(row.restore === true ? { restore: true } : {}),
     ...(row.stockTimelineOverride === true ? { stockTimelineOverride: true } : {}),
+    // P0-03: the coalesced cheque undo step rides the change so the
+    // Worker can judge stored -> via -> final as the legal sequence.
+    ...(row.chequeViaBody && row.chequeViaBody.cheque
+      ? { chequeViaBody: cleanBody(row.store, row.chequeViaBody) } : {}),
     ...(typeof row.logoShrinkOf === 'string' && row.logoShrinkOf
       ? { logoShrinkOf: row.logoShrinkOf } : {}),
   };
@@ -110,7 +114,8 @@ function changeFor(row, baseSeqs) {
 
 function estimateChangeBytes(row) {
   const body = cleanBody(row.store, row.body);
-  return JSON.stringify({ store: row.store, id: row.recordId, baseSeq: 0, deleted: false, body }).length + 64;
+  const via = row.chequeViaBody ? JSON.stringify(cleanBody(row.store, row.chequeViaBody)).length : 0;
+  return JSON.stringify({ store: row.store, id: row.recordId, baseSeq: 0, deleted: false, body }).length + via + 64;
 }
 
 /**
