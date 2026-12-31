@@ -1,6 +1,6 @@
 // Items, stock on hand, stock card and lots.
 
-import { DIVISIONS, DIVISION_IDS, itemAltUnits, itemUnitOptions, itemDisplayName, itemIdentityKey } from '../../config/divisions.js';
+import { DIVISIONS, DIVISION_IDS, itemAltUnits, itemUnitOptions, itemDisplayName, itemIdentityKey, divisionCountsStockValue } from '../../config/divisions.js';
 import { normalizeArabic } from '../../domain/search.js';
 import { can } from '../../auth/permissions.js';
 import { unitsForItem } from '../../domain/qty.js';
@@ -131,8 +131,18 @@ export async function renderList(ctx) {
               if (withCost) line.push(item.value || 0);
               return line;
             }),
+            // Consolidated total follows the dashboard/valuation rule
+            // (CB-25): chicks rows still print their own value, but the
+            // «قيمة المخزون» total leaves the hidden division out and
+            // says so, instead of a third figure.
             totals: withCost
-              ? [t('common.total'), '', '', null, all.reduce((sum, item) => sum + (item.value || 0), 0)]
+              ? [
+                division === 'consolidated' && all.some((item) => !divisionCountsStockValue(item.division))
+                  ? t('common.totalWithoutChicks') : t('common.total'),
+                '', '', null,
+                all.filter((item) => division !== 'consolidated' || divisionCountsStockValue(item.division))
+                  .reduce((sum, item) => sum + (item.value || 0), 0),
+              ]
               : [t('common.total'), '', '', null],
           });
         },

@@ -56,6 +56,14 @@ export async function enqueueAllRecords(db, store, options = {}) {
       // with attempt 0 and the record's old `at` rebuilds the original batch
       // id byte for byte, and the stored replay would refuse it forever.
       if (queued || options.retry) row.attempt = Math.max((Number(queued && queued.attempt) || 0) + 1, retryAttempt);
+      // Same carry-over putOutbox does: a re-queued rejected cheque must
+      // keep its legal-sequence via body (and restore/override flags), or
+      // the re-seed push is judged without them and refused again.
+      if (queued && queued.restore === true && row.op === 'put') row.restore = true;
+      if (queued && queued.stockTimelineOverride === true) row.stockTimelineOverride = true;
+      if (queued && queued.chequeViaBody && queued.chequeViaBody.cheque) {
+        row.chequeViaBody = queued.chequeViaBody;
+      }
       rows.push(row);
     }
   }

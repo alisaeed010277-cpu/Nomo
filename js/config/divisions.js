@@ -130,6 +130,18 @@ export function isDivision(id) {
   return DIVISION_IDS.includes(id);
 }
 
+/**
+ * Whether a division's stock value counts in the consolidated «قيمة
+ * المخزون» figure (CB-25): chicks hides stock value on its own
+ * dashboard, so the consolidated dashboard, the consolidated valuation
+ * report and the items Excel total all leave it out — one rule, read
+ * from here, instead of three readings that disagreed by the whole
+ * chicks shelf.
+ */
+export function divisionCountsStockValue(id) {
+  return Boolean(DIVISIONS[id] && DIVISIONS[id].features && DIVISIONS[id].features.stockValue);
+}
+
 export function divisionConfig(id) {
   return DIVISIONS[id] || null;
 }

@@ -155,7 +155,15 @@ export function negativeStockAfter({ documents, items, candidate, original }) {
   const beforeDocs = live;
   const afterDocs = live.filter((document) => !(original && document.id === original.id)
     && !(!original && candidate && document.id === candidate.id));
-  if (candidate && !candidate.deletedAt && candidate.status !== 'draft') afterDocs.push(candidate);
+  if (candidate && !candidate.deletedAt && candidate.status !== 'draft') {
+    // An edit keeps its original creation instant in replay order, exactly
+    // as the store's merged record does. The editor draft carries no
+    // createdAt, and judging it as '' sorted a backdated purchase before
+    // that day's sale in the pre-check while the store judged it after —
+    // so no confirm window appeared and the save hit the hard refusal.
+    afterDocs.push(candidate.createdAt || !original
+      ? candidate : { ...candidate, createdAt: original.createdAt });
+  }
   // Chronological, not just a final balance: moving a purchase to after the
   // sale it covered (or deleting it while a later purchase covers the total)
   // leaves the final quantity healthy while the sale replays uncovered and its

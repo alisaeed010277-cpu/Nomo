@@ -4,7 +4,8 @@
 import { SYNCED_STORES, SCHEMA_VERSION } from './db.js';
 import { normalizeArabic } from './domain/search.js';
 import { computeDocumentTotals } from './domain/ledger.js';
-import { computePartyBalances, computeAccountBalances, planAllocationRepair, allocationAnomalies, canonicalAllocations } from './domain/ledger.js';
+import { computePartyBalances, computeAccountBalances, planAllocationRepair, allocationAnomalies, canonicalAllocations, paymentSettles } from './domain/ledger.js';
+import { formatMoney } from './domain/money.js';
 import { planFingerprint } from './domain/bulk-apply.js';
 import { replayStock, stockShortages, negativeStockAfter, purchaseCreditExcess, STOCK_OUT_TYPES } from './domain/stock.js';
 import { DOCUMENT_TYPE_CODE, DIVISION_IDS, DIVISIONS, SHARED } from './config/divisions.js';
@@ -562,6 +563,37 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     if (!alreadyDuplicate) throw new StoreError('validation.openingBalanceExists');
   }
 
+  // CB-21 cheap guard: one live expense per (recurringTemplateId, month).
+  // The month-posting sheet checks alreadyPosted once when it opens, so
+  // two tabs (or a stale sheet) both posted the rent/salaries twice. The
+  // check therefore lives inside the write transaction, like the opening
+  // balance guard above: a second posting of the same template+month is
+  // refused whole. A deleted posting frees the month again, plain
+  // expenses (no template) are untouched, and editing a historical
+  // duplicate in place (same template+month as itself) stays allowed —
+  // only moving a row INTO a month another live row already holds refuses.
+  async function assertRecurringExpenseUniqueInTx(tx, candidates, selfId = null) {
+    const wanted = (candidates || []).filter((row) => row && !row.deletedAt
+      && row.recurringTemplateId && typeof row.date === 'string' && row.date.length >= 7);
+    if (!wanted.length) return;
+    const keyOf = (row) => `${row.recurringTemplateId}\u0000${row.date.slice(0, 7)}`;
+    const seen = new Set();
+    for (const row of wanted) {
+      if (seen.has(keyOf(row))) throw new StoreError('expenses.alreadyPosted');
+      seen.add(keyOf(row));
+    }
+    const existing = await tx.getAll('expenses');
+    const self = selfId ? existing.find((row) => row && row.id === selfId) : null;
+    for (const row of wanted) {
+      if (self && !self.deletedAt && keyOf(self) === keyOf(row)) continue;
+      const clash = existing.some((other) => other && !other.deletedAt
+        && other.id !== selfId && other.id !== row.id
+        && other.recurringTemplateId && typeof other.date === 'string'
+        && keyOf(other) === keyOf(row));
+      if (clash) throw new StoreError('expenses.alreadyPosted');
+    }
+  }
+
   // 3.3.19: editor-only fields (keys starting with «_», e.g. the conversion
   // hint's DOM node _hintNode added in 3.3.18) must never reach IndexedDB:
   // a DOM node is not structured-cloneable, so the put threw DataCloneError
@@ -696,23 +728,42 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     const merged = { ...row };
     if (queued && queued.restore === true && row.op === 'put') merged.restore = true;
     if (queued && queued.stockTimelineOverride === true) merged.stockTimelineOverride = true;
-    // P0-03: cleared -> pending (legal undo) then cancel/edit/delete
+    // P0-03/CB-05: cleared -> pending (legal undo) then cancel/edit/delete
     // offline coalesced into ONE row whose final body the Worker judged
     // straight against `cleared` and refused cheque-locked forever. The
-    // intermediate body now rides the row as `chequeViaBody`: the Worker
-    // validates stored -> via -> final as the legal sequence it was, so
-    // the coalesced push lands exactly like the two pushes would have.
-    // The EARLIEST via wins — it is the undo step itself, before any
-    // pending edit changed the frozen facts.
+    // intermediate body rides the row as `chequeViaBody`: the Worker
+    // validates stored -> via -> final as the legal sequence it was.
+    // The via that matters is the FIRST `pending` body: stored settled ->
+    // that pending (frozen facts still the stored ones) -> anything is
+    // legal, however many later steps coalesce. A note edit on the settled
+    // cheque BEFORE the undo used to pin the via to that settled body, and
+    // the pending step was then stepped over and lost (CB-05) — so a
+    // settled via is upgraded to its pending form (same frozen facts,
+    // exactly the undo step) once the queued body has passed pending,
+    // while an already-pending via is kept earliest and never replaced.
     if (row.store === 'payments' && queued) {
-      if (queued.chequeViaBody && queued.chequeViaBody.cheque) {
-        merged.chequeViaBody = queued.chequeViaBody;
-      } else if (queued.body && queued.body.method === 'cheque' && queued.body.cheque
-        && !queued.body.deletedAt) {
-        const steppedOver = Boolean(row.body && row.body.deletedAt)
-          || chequeStatus(queued.body) !== chequeStatus(row.body)
-          || chequeFrozenKey(queued.body) !== chequeFrozenKey(row.body);
-        if (steppedOver) merged.chequeViaBody = queued.body;
+      const via = queued.chequeViaBody && queued.chequeViaBody.cheque
+        ? queued.chequeViaBody : null;
+      const queuedBody = queued.body && queued.body.method === 'cheque'
+        && queued.body.cheque && !queued.body.deletedAt ? queued.body : null;
+      const steppedOver = queuedBody && (Boolean(row.body && row.body.deletedAt)
+        || chequeStatus(queuedBody) !== chequeStatus(row.body)
+        || chequeFrozenKey(queuedBody) !== chequeFrozenKey(row.body));
+      if (via && chequeStatus(via) === 'pending') {
+        merged.chequeViaBody = via;
+      } else if (queuedBody && chequeStatus(queuedBody) === 'pending'
+        && (steppedOver || via)) {
+        merged.chequeViaBody = via ? {
+          ...via,
+          cheque: {
+            ...via.cheque, status: 'pending', statusDate: null,
+            clearedDate: null, clearedAccountId: null, wasCleared: false,
+          },
+        } : queuedBody;
+      } else if (via) {
+        merged.chequeViaBody = via;
+      } else if (steppedOver) {
+        merged.chequeViaBody = queuedBody;
       }
     }
     await tx.put('outbox', merged);
@@ -1173,10 +1224,14 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
       const itemById = new Map((items || []).filter((row) => row && !row.deletedAt)
         .map((row) => [row.id, row]));
       const returnedByItem = new Map();
+      const returnedValueByItem = new Map();
       for (const row of linkedReturns) {
         if (row.type !== returnType) continue;
         for (const [itemId, qty3] of baseQtyByItem(row, itemById)) {
           returnedByItem.set(itemId, (returnedByItem.get(itemId) || 0) + qty3);
+        }
+        for (const [itemId, value] of netValueByItem(row)) {
+          returnedValueByItem.set(itemId, (returnedValueByItem.get(itemId) || 0) + value);
         }
       }
       const oldQty = baseQtyByItem(existing, itemById);
@@ -1191,6 +1246,34 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
               availableQty3, requestedQty3: returnedQty3,
               linked: linkedReturns.filter((row) => row.type === returnType)
                 .map((row) => row.number || row.id).join('، '),
+            },
+          });
+        }
+      }
+      // A1, from the other side: cutting the original's price (or raising
+      // its invoice discount) under what its linked returns already took
+      // back in VALUE strands them exactly as cutting quantity does. Only
+      // a deepening excess is judged, so a legacy stranded return does not
+      // trap a note edit of the original.
+      const oldValue = netValueByItem(existing);
+      const newValue = netValueByItem(merged);
+      for (const [itemId, returnedQty3] of returnedByItem) {
+        const returnedValue = returnedValueByItem.get(itemId) || 0;
+        const excessOf = (qty3, value) => (qty3 > 0
+          ? { num: BigInt(returnedValue) * BigInt(qty3) - BigInt(returnedQty3) * BigInt(value), den: BigInt(qty3) }
+          : { num: BigInt(returnedValue), den: 1n });
+        const before = excessOf(oldQty.get(itemId) || 0, oldValue.get(itemId) || 0);
+        const after = excessOf(newQty.get(itemId) || 0, newValue.get(itemId) || 0);
+        if (after.num > after.den && after.num * before.den > before.num * after.den) {
+          const item = itemById.get(itemId);
+          const availableQty3 = newQty.get(itemId) || 0;
+          const allowed = availableQty3 > 0
+            ? Math.max(0, Math.floor((returnedQty3 * (newValue.get(itemId) || 0)) / availableQty3))
+            : 0;
+          throw new StoreError('validation.returnValueExceedsOriginal', {
+            params: {
+              item: item ? item.name : itemId,
+              allowed: formatMoney(allowed), requested: formatMoney(returnedValue),
             },
           });
         }
@@ -1222,6 +1305,18 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
   // where that history exists. With no history at all the goods may
   // predate the program, so the editor's explicit warning stays the
   // guard there instead of a hard block inventing a refusal.
+  // Net value per item: line net after line and invoice discounts — the
+  // money a return of that item may at most give back.
+  function netValueByItem(document) {
+    const totals = new Map();
+    for (const line of computeDocumentTotals(document).lines) {
+      if (!line || !line.itemId) continue;
+      totals.set(line.itemId, (totals.get(line.itemId) || 0)
+        + Math.trunc(line.netAfterInvoiceDiscount || 0));
+    }
+    for (const [itemId, value] of totals) totals.set(itemId, Math.max(0, value));
+    return totals;
+  }
   function baseQtyByItem(document, itemById) {
     const totals = new Map();
     for (const line of (document && document.lines) || []) {
@@ -1255,6 +1350,13 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
         },
       });
     };
+    // A1: quantity was capped, value was not — a return priced above its
+    // original invented party credit and negative profit with one typing
+    // slip. The value cap is per item, net of line/invoice discounts on
+    // both sides, judged as an exact fraction (BigInt) with one piaster
+    // of line-rounding tolerance. valueExcess(row) maps itemId to
+    // { num, den, allowed, requested }: excess piasters = num / den.
+    let valueExcess;
     if (candidate.sourceDocumentId) {
       const source = (documents || []).find((row) => row && row.id === candidate.sourceDocumentId);
       if (!source || source.deletedAt) throw new StoreError('validation.referenceDeleted');
@@ -1265,38 +1367,218 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
         });
       }
       const sourceQty = baseQtyByItem(source, itemById);
+      const sourceValue = netValueByItem(source);
       const alreadyReturned = new Map();
+      const alreadyValue = new Map();
       for (const row of live) {
         if (row.type !== candidate.type || row.sourceDocumentId !== source.id) continue;
         for (const [itemId, qty3] of baseQtyByItem(row, itemById)) {
           alreadyReturned.set(itemId, (alreadyReturned.get(itemId) || 0) + qty3);
+        }
+        for (const [itemId, value] of netValueByItem(row)) {
+          alreadyValue.set(itemId, (alreadyValue.get(itemId) || 0) + value);
         }
       }
       for (const [itemId, qty3] of requested) {
         const remaining = (sourceQty.get(itemId) || 0) - (alreadyReturned.get(itemId) || 0);
         if (qty3 > remaining) refuse(itemId, Math.max(0, remaining), qty3);
       }
-      return;
-    }
-    const net = new Map();
-    const historyItems = new Set();
-    for (const row of live) {
-      if (row.partyId !== candidate.partyId || row.division !== candidate.division) continue;
-      const sign = row.type === sourceType ? 1 : row.type === candidate.type ? -1 : 0;
-      if (!sign) continue;
-      for (const [itemId, qty3] of baseQtyByItem(row, itemById)) {
-        historyItems.add(itemId);
-        net.set(itemId, (net.get(itemId) || 0) + sign * qty3);
+      valueExcess = (row) => {
+        const rowQty = baseQtyByItem(row, itemById);
+        const rowValue = netValueByItem(row);
+        const out = new Map();
+        for (const itemId of new Set([...rowQty.keys(), ...rowValue.keys()])) {
+          const qty3 = rowQty.get(itemId) || 0;
+          const value = rowValue.get(itemId) || 0;
+          const sQty = sourceQty.get(itemId) || 0;
+          const sValue = sourceValue.get(itemId) || 0;
+          const aQty = alreadyReturned.get(itemId) || 0;
+          const aValue = alreadyValue.get(itemId) || 0;
+          // Cumulative proportional cap: everything returned so far plus
+          // this row may not pass the original net value of the quantity
+          // returned so far plus this row — a partial return above the
+          // original unit price is refused, not only a full one.
+          let entry;
+          if (sQty > 0) {
+            const allowedNum = BigInt(aQty + qty3) * BigInt(sValue) - BigInt(aValue) * BigInt(sQty);
+            entry = {
+              num: BigInt(value) * BigInt(sQty) - allowedNum,
+              den: BigInt(sQty),
+              allowed: Math.max(0, Number(allowedNum / BigInt(sQty))),
+              requested: value,
+            };
+          } else {
+            entry = { num: BigInt(value), den: 1n, allowed: 0, requested: value };
+          }
+          const cumulativeAllowed = sValue - aValue;
+          if (BigInt(value - cumulativeAllowed) * entry.den > entry.num) {
+            entry = {
+              num: BigInt(value - cumulativeAllowed), den: 1n,
+              allowed: Math.max(0, cumulativeAllowed), requested: value,
+            };
+          }
+          out.set(itemId, entry);
+        }
+        return out;
+      };
+    } else {
+      const net = new Map();
+      const historyItems = new Set();
+      const pools = new Map();
+      const poolFor = (itemId) => {
+        if (!pools.has(itemId)) {
+          pools.set(itemId, {
+            sourceQty: 0, sourceValue: 0, returnedQty: 0, returnedValue: 0,
+            maxValue: 0, maxQty: 0,
+          });
+        }
+        return pools.get(itemId);
+      };
+      for (const row of live) {
+        if (row.partyId !== candidate.partyId || row.division !== candidate.division) continue;
+        const sign = row.type === sourceType ? 1 : row.type === candidate.type ? -1 : 0;
+        if (!sign) continue;
+        const rowQty = baseQtyByItem(row, itemById);
+        const rowValue = netValueByItem(row);
+        for (const itemId of new Set([...rowQty.keys(), ...rowValue.keys()])) {
+          historyItems.add(itemId);
+          const qty3 = rowQty.get(itemId) || 0;
+          const value = rowValue.get(itemId) || 0;
+          net.set(itemId, (net.get(itemId) || 0) + sign * qty3);
+          const pool = poolFor(itemId);
+          if (sign > 0) {
+            pool.sourceQty += qty3;
+            pool.sourceValue += value;
+            // Highest original net unit price for the item: returning at
+            // the dearest batch's price is legitimate, above it is not.
+            if (qty3 > 0 && (pool.maxQty === 0
+              || BigInt(value) * BigInt(pool.maxQty) > BigInt(pool.maxValue) * BigInt(qty3))) {
+              pool.maxValue = value;
+              pool.maxQty = qty3;
+            }
+          } else {
+            pool.returnedQty += qty3;
+            pool.returnedValue += value;
+          }
+        }
       }
+      // HIGH-05: history is per item. An item this party never traded may
+      // predate the program (editor warning is the guard); a traded item is
+      // capped at its net quantity.
+      for (const [itemId, qty3] of requested) {
+        if (!historyItems.has(itemId)) continue;
+        const available = Math.max(0, net.get(itemId) || 0);
+        if (qty3 > available) refuse(itemId, available, qty3);
+      }
+      valueExcess = (row) => {
+        const rowQty = baseQtyByItem(row, itemById);
+        const rowValue = netValueByItem(row);
+        const out = new Map();
+        for (const itemId of new Set([...rowQty.keys(), ...rowValue.keys()])) {
+          if (!historyItems.has(itemId)) continue;
+          const qty3 = rowQty.get(itemId) || 0;
+          const value = rowValue.get(itemId) || 0;
+          const pool = poolFor(itemId);
+          let entry;
+          if (pool.maxQty > 0) {
+            const allowedNum = BigInt(qty3) * BigInt(pool.maxValue);
+            entry = {
+              num: BigInt(value) * BigInt(pool.maxQty) - allowedNum,
+              den: BigInt(pool.maxQty),
+              allowed: Math.max(0, Number(allowedNum / BigInt(pool.maxQty))),
+              requested: value,
+            };
+          } else {
+            entry = { num: BigInt(value), den: 1n, allowed: 0, requested: value };
+          }
+          // Cumulative cap: returned value in total may not pass the
+          // total net value ever sold/bought of the item.
+          const cumulativeAllowed = pool.sourceValue - pool.returnedValue;
+          if (BigInt(value - cumulativeAllowed) * entry.den > entry.num) {
+            entry = {
+              num: BigInt(value - cumulativeAllowed), den: 1n,
+              allowed: Math.max(0, cumulativeAllowed), requested: value,
+            };
+          }
+          out.set(itemId, entry);
+        }
+        return out;
+      };
     }
-    // HIGH-05: history is per item. An item this party never traded may
-    // predate the program (editor warning is the guard); a traded item is
-    // capped at its net quantity.
-    for (const [itemId, qty3] of requested) {
-      if (!historyItems.has(itemId)) continue;
-      const available = Math.max(0, net.get(itemId) || 0);
-      if (qty3 > available) refuse(itemId, available, qty3);
+    // A legacy return already over the value cap is not trapped on a note
+    // edit or an improvement; deepening its excess is refused. Moving it
+    // to another party/source is a new judgement, no allowance carried.
+    const comparable = original && original.type === candidate.type
+      && original.partyId === candidate.partyId
+      && original.division === candidate.division
+      && (original.sourceDocumentId || null) === (candidate.sourceDocumentId || null);
+    const before = comparable ? valueExcess(original) : new Map();
+    for (const [itemId, entry] of valueExcess(candidate)) {
+      if (entry.num <= entry.den) continue; // within one piaster of rounding
+      const previous = before.get(itemId);
+      if (previous && entry.num * previous.den <= previous.num * entry.den) continue;
+      const item = itemById.get(itemId);
+      throw new StoreError('validation.returnValueExceedsOriginal', {
+        params: {
+          item: item ? item.name : itemId,
+          allowed: formatMoney(entry.allowed),
+          requested: formatMoney(entry.requested),
+        },
+      });
     }
+  }
+
+  /**
+   * A2: a settlement discount settles debt like cash, so a discount larger
+   * than the debt left after the paid amount invented party credit that
+   * silently ate future invoices. Cap: discount <= max(0, debt - amount),
+   * where debt is the party's whole-book balance on the voucher's side
+   * before this voucher (opening balances included, other vouchers
+   * counted on receipt so two pending cheques cannot each discount the
+   * same debt). The paid amount alone may still exceed the debt — that
+   * is a genuine advance. A legacy excess voucher is not trapped on a
+   * note edit; deepening the excess is refused.
+   */
+  async function assertSettlementDiscountInsideTx(tx, candidate, original) {
+    if (!candidate || candidate.deletedAt) return;
+    const discount = Math.trunc(candidate.discount || 0);
+    if (discount <= 0 || !paymentSettles(candidate)) return;
+    const role = candidate.role === 'supplier' || candidate.role === 'customer'
+      ? candidate.role
+      : (candidate.direction === 'out' ? 'supplier' : 'customer');
+    const [documents, payments, openingBalances, items] = await Promise.all([
+      tx.getAll('documents'), tx.getAll('payments'),
+      tx.getAll('openingBalances'), tx.getAll('items'),
+    ]);
+    const others = (payments || []).filter((row) => row && !row.deletedAt
+      && row.id !== candidate.id && !(original && row.id === original.id));
+    const balances = computePartyBalances({
+      parties: [{ id: candidate.partyId }],
+      openingBalances, documents, payments: others, items,
+    }, { chequeBalanceAt: 'receipt' });
+    const entry = balances.get(candidate.partyId) || { customer: 0, supplier: 0 };
+    const debt = Math.max(0, Math.trunc(entry[role] || 0));
+    const excessOf = (row) => Math.trunc(row.discount || 0)
+      - Math.max(0, debt - Math.max(0, Math.trunc(row.amount || 0)));
+    const excess = excessOf(candidate);
+    if (excess <= 0) return;
+    // The original's excess is an allowance only while its discount was
+    // actually settling: a cancelled/bounced cheque's discount counted
+    // for nothing, so reviving it is judged fresh against today's debt.
+    const originalCounted = original && !(original.method === 'cheque' && original.cheque
+      && ['bounced', 'cancelled'].includes(chequeStatus(original)));
+    const comparable = original && !original.deletedAt && originalCounted
+      && original.partyId === candidate.partyId
+      && (original.role || null) === (candidate.role || null)
+      && original.direction === candidate.direction;
+    if (comparable && excess <= excessOf(original)) return;
+    throw new StoreError('validation.settlementDiscountExceedsDebt', {
+      params: {
+        allowed: formatMoney(Math.max(0, debt - Math.max(0, Math.trunc(candidate.amount || 0)))),
+        requested: formatMoney(discount),
+        debt: formatMoney(debt),
+      },
+    });
   }
 
   // Root guard against the whole divergence class (live 28 Dec 2026: the app
@@ -1402,7 +1684,7 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     const txStores = storeName === 'documents'
       ? [storeName, 'outbox', 'auditLog', 'items', 'payments']
       : storeName === 'payments'
-        ? [storeName, 'outbox', 'auditLog', 'documents']
+        ? [storeName, 'outbox', 'auditLog', 'documents', 'openingBalances', 'items']
         : [storeName, 'outbox', 'auditLog'];
     await db.tx(txStores, 'readwrite', async (tx) => {
       if (storeName === 'documents') {
@@ -1411,8 +1693,12 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
         await assertNoDuplicateItemLinesInsideTx(tx, record);
         await assertPurchaseCreditInsideTx(tx, record, null);
       }
-      if (storeName === 'payments') await assertAllocationsInsideTx(tx, record);
+      if (storeName === 'payments') {
+        await assertAllocationsInsideTx(tx, record);
+        await assertSettlementDiscountInsideTx(tx, record, null);
+      }
       if (storeName === 'openingBalances') await assertOpeningBalanceUniqueInTx(tx, record, null);
+      if (storeName === 'expenses') await assertRecurringExpenseUniqueInTx(tx, [record]);
       await tx.put(storeName, record);
       await putOutbox(tx, outboxRow(storeName, record, 'put'));
       await auditInside(tx, {
@@ -1444,8 +1730,22 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     });
     for (const record of records) { assertServerShape(storeName, record); await assertReferencesAlive(storeName, record); }
     if (!records.length) return records;
-    await db.tx([storeName, 'outbox', 'auditLog'], 'readwrite', async (tx) => {
+    const batchStores = storeName === 'payments'
+      ? [storeName, 'outbox', 'auditLog', 'documents', 'openingBalances', 'items']
+      : storeName === 'documents'
+        ? [storeName, 'outbox', 'auditLog', 'items']
+        : [storeName, 'outbox', 'auditLog'];
+    await db.tx(batchStores, 'readwrite', async (tx) => {
+      if (storeName === 'expenses') await assertRecurringExpenseUniqueInTx(tx, records);
       for (const record of records) {
+        // Judged one by one against the rows already put in this same
+        // transaction: two returns/discounts each inside its cap but
+        // together over it refuse, and the abort saves none of them.
+        if (storeName === 'documents') await assertReturnCapInsideTx(tx, record, null);
+        if (storeName === 'payments') {
+          await assertAllocationsInsideTx(tx, record);
+          await assertSettlementDiscountInsideTx(tx, record, null);
+        }
         await tx.put(storeName, record);
         await putOutbox(tx, outboxRow(storeName, record, 'put'));
         await auditInside(tx, {
@@ -1590,11 +1890,22 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     const allocationTouched = allocationChanged || (storeName === 'payments'
       && Array.isArray(patch.allocations)
       && Object.keys(patch).every((key) => key === 'allocations' || key === 'rev'));
+    // Reviving a bounced/cancelled cheque makes its discount settle debt
+    // again, so the discount cap is judged then too — a note edit or a
+    // bounce/clear transition of an already-judged voucher is not.
+    const chequeRevived = storeName === 'payments' && !tombstoning
+      && existing.method === 'cheque' && merged.method === 'cheque'
+      && ['bounced', 'cancelled'].includes(chequeStatus(existing))
+      && !['bounced', 'cancelled'].includes(chequeStatus(merged));
+    const discountJudged = storeName === 'payments' && !tombstoning
+      && (allocationChanged || chequeRevived);
     const baseTxStores = storeName === 'documents'
       ? [storeName, 'outbox', 'auditLog', 'items', 'payments']
-      : allocationTouched
-        ? [storeName, 'outbox', 'auditLog', 'documents']
-        : [storeName, 'outbox', 'auditLog'];
+      : discountJudged
+        ? [storeName, 'outbox', 'auditLog', 'documents', 'openingBalances', 'items']
+        : allocationTouched
+          ? [storeName, 'outbox', 'auditLog', 'documents']
+          : [storeName, 'outbox', 'auditLog'];
     const txStores = tombstoning ? deleteTxStores(storeName, baseTxStores) : baseTxStores;
     await db.tx(txStores, 'readwrite', async (tx) => {
       // Re-read inside the transaction: a save from another tab that landed
@@ -1623,7 +1934,11 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
         }
       }
       if (allocationTouched && !tombstoning) await assertAllocationsInsideTx(tx, merged);
+      if (discountJudged) await assertSettlementDiscountInsideTx(tx, merged, existing);
       if (storeName === 'openingBalances') await assertOpeningBalanceUniqueInTx(tx, merged, id);
+      if (storeName === 'expenses' && !tombstoning) {
+        await assertRecurringExpenseUniqueInTx(tx, [merged], id);
+      }
       await tx.put(storeName, merged);
       await putOutbox(tx, outboxRow(storeName, merged, tombstoning ? 'delete' : 'put', {
         stockTimelineOverride: options.allowNegativeStockTimeline === true,
@@ -1809,9 +2124,23 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     const code = DOCUMENT_TYPE_CODE[type];
     const metaKey = `seq:${division}:${type}`;
     const row = await tx.get('meta', metaKey);
-    const next = (row && Number(row.value) ? Number(row.value) : 0) + 1;
+    let highest = row && Number(row.value) ? Number(row.value) : 0;
+    // CB-09 cheap guard: after a device wipe + initialPull the meta
+    // counter is gone but the pulled documents are here — issuing 0001
+    // again collides on the server (duplicate-document-number). Resume
+    // past the highest existing number for this exact prefix+device
+    // (tombstones included: the server still holds that number), inside
+    // the same transaction that writes the new document.
+    const head = `${prefix}-${code}-${localDeviceCode}-`;
+    for (const document of await tx.getAll('documents')) {
+      const number = String((document && document.number) || '');
+      if (!number.startsWith(head)) continue;
+      const suffix = number.slice(head.length);
+      if (/^\d+$/.test(suffix)) highest = Math.max(highest, Number(suffix));
+    }
+    const next = highest + 1;
     await tx.put('meta', { key: metaKey, value: next });
-    return `${prefix}-${code}-${localDeviceCode}-${String(next).padStart(4, '0')}`;
+    return `${head}${String(next).padStart(4, '0')}`;
   }
 
   async function createDocument(input) {
@@ -2036,8 +2365,9 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
       // A restored voucher may not point at a deleted/foreign invoice,
       // and may not rewrite a settled cheque's frozen facts either.
       // Explicit owner conflict-restore is the deliberate exception to the cheque lock.
-      void existing;
       await assertAllocationsInsideTx(reader, restored);
+      await assertSettlementDiscountInsideTx(
+        reader, restored, existing && !existing.deletedAt ? existing : null);
     }
     if (storeName === 'parties' && existing && restored.division !== existing.division) {
       // Same division lock as an ordinary edit: a restored version from
@@ -2836,6 +3166,7 @@ export function createAppStore({ db, deviceId, userId, clock, deviceCode }) {
     auditInside,
     notifySaved,
     outboxRow,
+    putOutbox,
     stampCreate,
     stampUpdate,
     newId,

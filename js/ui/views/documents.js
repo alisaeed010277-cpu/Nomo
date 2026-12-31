@@ -429,12 +429,16 @@ async function openEditorInner(ctx, { type, existing, division, reuseHistoryEntr
         if (!item) return;
         const priced = totals.lines[lineIndex];
         const baseQty3 = toBaseQty3(item, Math.trunc(line.qty3 || 0), line.unit || item.baseUnit);
+        // Floor, never round up: the store caps a return at the original
+        // net value for its quantity, and an auto price rounded up by a
+        // fraction of a piaster per unit would trip that cap on a
+        // legitimate full return.
         let price = priced && baseQty3 > 0
-          ? Math.round((priced.netAfterInvoiceDiscount * 1000) / baseQty3)
+          ? Math.floor((priced.netAfterInvoiceDiscount * 1000) / baseQty3)
           : line.unitPrice;
         if (!(priced && baseQty3 > 0) && line.unit && line.unit !== item.baseUnit) {
           const alt = unitsForItem(item).find((unit) => unit.name === line.unit);
-          if (alt && alt.factor > 0) price = Math.round(line.unitPrice / alt.factor);
+          if (alt && alt.factor > 0) price = Math.floor(line.unitPrice / alt.factor);
         }
         let entry = index.get(line.itemId);
         if (!entry) {
@@ -561,7 +565,7 @@ async function openEditorInner(ctx, { type, existing, division, reuseHistoryEntr
       const remaining = baseQty3 - (returned.get(line.itemId) || 0);
       const priced = totals.lines[lineIndex];
       const netPrice = priced && baseQty3 > 0
-        ? Math.round((priced.netAfterInvoiceDiscount * 1000) / baseQty3) : line.unitPrice;
+        ? Math.floor((priced.netAfterInvoiceDiscount * 1000) / baseQty3) : line.unitPrice;
       return { item, remaining, netPrice, expiry: line.expiry || '' };
     }).filter(Boolean);
     if (!draft.lines.some((line) => line.itemId)) {
@@ -579,7 +583,7 @@ async function openEditorInner(ctx, { type, existing, division, reuseHistoryEntr
       if (match && (!line.unitPrice || autoPriced.get(line) === line.unitPrice)) {
         // CRIT-06: netPrice is per base unit; a ton line keeps ton price.
         const factor = unitFactor(match.item, line.unit || match.item.baseUnit) || 1;
-        line.unitPrice = Math.round(match.netPrice * factor);
+        line.unitPrice = Math.floor(match.netPrice * factor);
         line._baseUnitPrice = match.netPrice;
         autoPriced.set(line, line.unitPrice);
       }
@@ -1019,10 +1023,19 @@ async function openEditorInner(ctx, { type, existing, division, reuseHistoryEntr
       // below zero (goods already sold): warn and confirm, never hard-block a
       // legitimate correction. Overselling itself stays hard-blocked in the store.
       let allowNegativeStockTimeline = false;
+      // The candidate is judged in the merged shape the store will judge:
+      // an edit keeps its original createdAt, so a backdated purchase
+      // moved onto a sale's day meets this confirm window instead of
+      // passing the pre-check and hitting the store's hard refusal.
+      const candidateShape = {
+        ...payload,
+        id: existing ? existing.id : 'candidate',
+        createdAt: currentExisting ? currentExisting.createdAt : undefined,
+      };
       if (!['sale', 'compensation', 'purchaseReturn'].includes(docType)) {
         const negative = negativeStockAfter({
           documents: freshDocuments, items: freshItems,
-          candidate: { ...payload, id: existing ? existing.id : 'candidate' },
+          candidate: candidateShape,
           original: currentExisting,
         });
         if (negative.length) {
@@ -1039,7 +1052,7 @@ async function openEditorInner(ctx, { type, existing, division, reuseHistoryEntr
       if (docType === 'saleReturn') {
         const excess = saleReturnExcess({
           documents: freshDocuments, items: freshItems,
-          candidate: { ...payload, id: existing ? existing.id : 'candidate' },
+          candidate: candidateShape,
           original: currentExisting,
         });
         if (excess.length) {

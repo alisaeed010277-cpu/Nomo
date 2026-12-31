@@ -67,16 +67,76 @@ export function toWesternDigits(text) {
 }
 
 /**
+ * One reading of the latin comma, shared by parsing and by what the field
+ * shows while typing. A keyboard whose decimal key produces a comma used
+ * to inflate 12,50 into 1,250 (the comma was always deleted as a thousands
+ * mark). Now a single comma followed by 1–2 digits — or by 3+ digits that
+ * cannot be a thousands group (0,125, 1234,500) — is the decimal point,
+ * while a comma in a valid thousands grouping (1,500, 1,234,567,
+ * 1,234.56) stays a thousands mark, so the grouped text the field itself
+ * displays always round-trips to the same value. With both separators
+ * present the last one is the decimal point (1.234,56 and 1,234.56 alike).
+ * Arabic marks are unambiguous and keep their meaning (٫ decimal, ٬
+ * thousands). Returns text with '.' as the only decimal separator and no
+ * thousands marks; a trailing decimal separator is preserved for typing.
+ */
+export function normalizeNumericText(input, scale) {
+  let text = toWesternDigits(String(input === null || input === undefined ? '' : input))
+    .replace(/٫/g, '.')
+    .replace(/[٬\u066c\u00a0\s_]/g, '')
+    .replace(/[−–—]/g, '-');
+  const sign = text.startsWith('-') ? '-' : '';
+  const body = sign ? text.slice(1) : text;
+  if (!/^[\d.,]*$/.test(body) || !body.includes(',')) return text;
+  const decimalComma = (whole, fraction) => {
+    if (fraction.length === 0) return true; // «12,» is a point being typed
+    if (fraction.length <= 2) return true;
+    if (fraction.length > 3) return true;
+    // Exactly three digits after the comma: a thousands group only when
+    // the part before it can head a grouping (1–3 digits, no leading
+    // zero). «,234» is what deleting the first digit of 1,234 leaves, so
+    // an empty head is thousands too, never 0.234.
+    return whole.length > 3 || (whole.length > 0 && whole.startsWith('0'));
+  };
+  const lastComma = body.lastIndexOf(',');
+  const lastDot = body.lastIndexOf('.');
+  let normalized;
+  if (lastDot !== -1 && lastDot > lastComma) {
+    normalized = body.replace(/,/g, ''); // 1,234.56
+  } else if (lastDot !== -1) {
+    normalized = body.replace(/\./g, '').replace(/,(?=[^,]*$)/, '.').replace(/,/g, '');
+  } else {
+    const parts = body.split(',');
+    if (parts.length === 2) {
+      const [whole, fraction] = parts;
+      normalized = decimalComma(whole, fraction)
+        ? `${whole}.${fraction}` : `${whole}${fraction}`;
+    } else if (parts.every((part, index) => (index === 0
+      ? part.length >= 1 && part.length <= 3 : part.length === 3))) {
+      normalized = parts.join(''); // 1,234,567
+    } else {
+      const fraction = parts[parts.length - 1];
+      const whole = parts.slice(0, -1).join('');
+      normalized = decimalComma(whole, fraction) || fraction.length <= 2
+        ? `${whole}.${fraction}` : parts.join('');
+    }
+  }
+  void scale;
+  return sign + normalized;
+}
+
+/**
  * Parses user input into a scaled integer.
  * Accepts Arabic-Indic digits, Arabic decimal separator (٫), Arabic thousands (٬),
- * latin comma / space thousands and a leading minus sign.
+ * a latin decimal comma (12,50) or thousands comma (1,500), space thousands
+ * and a leading minus sign.
  * Returns null for empty or unusable input. Rounds half up at the given scale.
  */
 export function parseScaled(input, scale) {
   if (input === null || input === undefined) return null;
   let text = toWesternDigits(String(input)).trim();
   if (text === '') return null;
-  text = text.replace(/[٬,\u066c\u00a0\s_]/g, '').replace(/٫/g, '.').replace(/[−–—]/g, '-');
+  text = normalizeNumericText(text, scale);
   if (text === '-' || text === '.' || text === '-.') return null;
   const match = /^(-)?(\d*)(?:\.(\d*))?$/.exec(text);
   if (!match) return null;
@@ -224,23 +284,83 @@ export function displayFromScaled(value, scale) {
  * the shown text and the parsed value can never disagree.
  */
 export function displayWhileTyping(raw, scale) {
-  let text = toWesternDigits(String(raw === null || raw === undefined ? '' : raw))
-    .replace(/\u066B/g, '.')
-    .replace(/[\u066C,\u00a0\s_]/g, '')
-    .replace(/[−–—]/g, '-');
+  // The decimal comma becomes the shown point (12,50 -> 12.50) so the user
+  // sees the reading the value will take; a thousands comma is regrouped.
+  let text = normalizeNumericText(raw, scale);
   const negative = text.startsWith('-');
   text = text.replace(/-/g, '');
   const dot = text.indexOf('.');
   let whole = (dot === -1 ? text : text.slice(0, dot)).replace(/[^0-9]/g, '');
   let fraction = dot === -1 ? '' : text.slice(dot + 1).replace(/[^0-9]/g, '');
-  if (scale === 0) fraction = '';
-  else fraction = fraction.slice(0, scale);
+  // Scale 0 (days) keeps the typed fraction visible while typing: dropping
+  // the point turned the next fraction digit into an integer digit, so
+  // 12,50 in a days field became 1,250 instead of rounding to 13.
+  fraction = fraction.slice(0, scale === 0 ? 2 : scale);
   whole = whole.replace(/^0+(?=\d)/, '');
   const grouped = whole === '' ? '' : groupInteger(whole);
   let body;
-  if (scale > 0 && dot !== -1) body = `${grouped === '' ? '0' : grouped}.${fraction}`;
+  if (dot !== -1) body = `${grouped === '' ? '0' : grouped}.${fraction}`;
   else body = grouped;
   if (body === '') return negative ? '-' : '';
   return negative ? `-${body}` : body;
+}
+
+/**
+ * Where the caret lands after the field reformats `raw` into `next`:
+ * after the same number of significant characters (digits and the decimal
+ * point) that stood before it. A decimal comma counts as the point it
+ * becomes; a thousands comma does not count. Caret 0 is a real position —
+ * deleting the first digit of 1,234 leaves it at the start, so the next
+ * digit typed goes in front (5,234), never at the end (2,345).
+ */
+/**
+ * One real field edit: raw text + caret + inputType, against the text the
+ * field itself showed before the edit. The comma the field inserted as a
+ * thousands mark must never be re-read as a decimal point when the user
+ * corrects the number: 12,345 backspaced to «12,34» is 1,234, not 12.34;
+ * 1,500 backspaced to «1,50» is 150, not 1.50. So when the previous shown
+ * text was grouped (comma, no point) and the edit is a deletion or a
+ * digit insertion, its commas are grouping and are stripped before the
+ * usual reading. A comma the user actually types is decimal intent
+ * (12,50 -> 12.50, and after a grouped integer 1,234, -> 1,234.), and a
+ * paste keeps the standalone reading (1,500 thousands, 12,50 decimal).
+ * Returns the text to show and where the caret lands in it.
+ */
+export function numberInputEdit(raw, caret, scale, previousShown, inputType) {
+  const text = String(raw === null || raw === undefined ? '' : raw);
+  const at = caret === null || caret === undefined ? text.length : caret;
+  const previous = String(previousShown === null || previousShown === undefined ? '' : previousShown);
+  const groupedBefore = previous.includes(',') && !previous.includes('.');
+  const typedSeparator = inputType === 'insertText'
+    && text.length === previous.length + 1
+    && (text[at - 1] === ',' || text[at - 1] === '.');
+  const pasted = inputType === 'insertFromPaste' || inputType === 'insertFromDrop';
+  let effective = text;
+  let effectiveCaret = at;
+  if (groupedBefore && !typedSeparator && !pasted && !text.includes('.')) {
+    effective = text.replace(/,/g, '');
+    effectiveCaret = at - (text.slice(0, at).match(/,/g) || []).length;
+  } else if (typedSeparator && groupedBefore && text[at - 1] === ',') {
+    // The typed comma is the decimal point; earlier commas are grouping.
+    effective = `${text.slice(0, at - 1).replace(/,/g, '')}.${text.slice(at)}`;
+    effectiveCaret = effective.indexOf('.') + 1;
+  }
+  const next = displayWhileTyping(effective, scale);
+  return { next, caret: numberInputCaret(effective, effectiveCaret, next, scale) };
+}
+
+export function numberInputCaret(raw, caret, next, scale) {
+  const text = String(raw === null || raw === undefined ? '' : raw);
+  const at = caret === null || caret === undefined ? text.length : caret;
+  const before = normalizeNumericText(text.slice(0, at), scale)
+    .replace(/[^0-9.]/g, '').length;
+  const shown = String(next === null || next === undefined ? '' : next);
+  if (before === 0) return shown.startsWith('-') && at > 0 ? 1 : 0;
+  let seen = 0;
+  for (let index = 0; index < shown.length; index += 1) {
+    if (/[0-9.]/.test(shown[index])) seen += 1;
+    if (seen >= before) return index + 1;
+  }
+  return shown.length;
 }
 

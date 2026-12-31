@@ -192,14 +192,12 @@ export async function commitAllocations(ctx, previewPlan) {
       const merged = store.stampUpdate(existing, { allocations });
       byId.set(merged.id, merged);
       await tx.put('payments', merged);
-      // H9: replacing the queued row must not drop a restore/override
-      // instruction an earlier write put on it.
-      const queued = await tx.get('outbox', `payments\u0000${merged.id}`);
-      await tx.put('outbox', {
-        ...store.outboxRow('payments', merged, 'put'),
-        ...(queued && queued.restore === true ? { restore: true } : {}),
-        ...(queued && queued.stockTimelineOverride === true ? { stockTimelineOverride: true } : {}),
-      });
+      // CB-06: queue through the store's one outbox writer, exactly like
+      // every other payment edit — hand-writing the row here dropped the
+      // chequeViaBody undo step (and could drop restore/override), so a
+      // cheque undone to pending offline then bulk-allocated was refused
+      // cheque-locked on sync forever.
+      await store.putOutbox(tx, store.outboxRow('payments', merged, 'put'));
       await store.auditInside(tx, {
         action: 'update',
         entity: 'payments',

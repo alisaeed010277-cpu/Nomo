@@ -1,7 +1,7 @@
 // Report builders. Each returns { id, columns, rows, totals } so one generic
 // table renderer can draw it, print it and export it as CSV.
 
-import { DIVISION_IDS, DOCUMENT_TYPE_ROLE, divisionSuffix, itemDisplayName } from '../config/divisions.js';
+import { DIVISION_IDS, DOCUMENT_TYPE_ROLE, divisionSuffix, itemDisplayName, divisionCountsStockValue } from '../config/divisions.js';
 import { computeDocumentTotals, computeAging, buildStatement, computePartyBalances, compareChronological, purchaseCreditApplied, purchaseCreditCogsShare, purchaseCreditPeriodDelta, localToday, isLiveDocument, isLiveRecord, openingCountsAt, cairoDayOf } from './ledger.js';
 import { inRange, computeProfit, incomeStatement, netSalesByMonth } from './profit.js';
 import { divRoundHalfUp, mulDivRoundHalfUp } from './money.js';
@@ -861,8 +861,15 @@ export function stockValuationReport({ items, itemState, division, includeCost }
     { key: 'value', labelKey: 'reports.columns.value', type: 'money', total: true },
   ];
   const rows = [];
+  const consolidated = !division || division === 'consolidated';
   for (const item of items || []) {
     if (division && division !== 'consolidated' && item.division !== division) continue;
+    // Consolidated valuation follows the dashboard's stock-value rule
+    // (CB-25): a division that hides stock value (chicks) stays out of
+    // the consolidated total, rows and all, so the two «قيمة المخزون»
+    // figures are one number. Asking for that division by name still
+    // values its shelf explicitly.
+    if (consolidated && !divisionCountsStockValue(item.division)) continue;
     // Legacy items may carry tracksStock: undefined — they track stock
     // everywhere else, so they belong in the valuation too (H8).
     if (item.tracksStock === false) continue;
@@ -882,7 +889,11 @@ export function stockValuationReport({ items, itemState, division, includeCost }
   rows.sort((a, b) => (b.value || 0) - (a.value || 0));
   const totals = includeCost ? emptyTotals(columns) : {};
   if (includeCost) rows.forEach((row) => sumInto(totals, row));
-  return { id: 'stock-valuation', columns: includeCost ? columns : columns.slice(0, 2), rows, totals: nullMixedUnitQtyTotal(rows, totals) };
+  return {
+    id: 'stock-valuation', columns: includeCost ? columns : columns.slice(0, 2), rows,
+    totals: nullMixedUnitQtyTotal(rows, totals),
+    meta: { excludedStockValueDivisions: consolidated ? DIVISION_IDS.filter((id) => !divisionCountsStockValue(id)) : [] },
+  };
 }
 
 export function slowMovingReport({ items, documents, itemState, division, asOf, days = 60 }) {
@@ -977,17 +988,23 @@ export function chequesReport({ payments, parties, division, direction, status }
   // صادر (H2): one mixed total added what is owed TO us to what we owe.
   // `amount` keeps each row's face value with no column total; the two
   // direction columns carry the totals every renderer prints.
+  // Print widths are sized for A4 portrait with the index column
+  // (CB-33): at the generic widths this 11-column table gave «م» a
+  // negative inner width and money columns 64px, so amounts painted
+  // over each other. «المبلغ» is print-hidden — وارد/صادر already carry
+  // the same figure per row and the totals — while screen/Excel/CSV
+  // keep every column.
   const columns = [
-    { key: 'date', labelKey: 'reports.columns.date', type: 'date' },
-    { key: 'direction', labelKey: 'payments.direction', type: 'text' },
-    { key: 'party', labelKey: 'reports.columns.party', type: 'text' },
-    { key: 'number', labelKey: 'reports.columns.chequeNumber', type: 'text' },
-    { key: 'bankName', labelKey: 'reports.columns.bank', type: 'text' },
-    { key: 'dueDate', labelKey: 'reports.columns.dueDate', type: 'date' },
-    { key: 'status', labelKey: 'reports.columns.status', type: 'text' },
-    { key: 'amount', labelKey: 'reports.columns.amount', type: 'money' },
-    { key: 'inflow', labelKey: 'reports.columns.inflow', type: 'money', total: true },
-    { key: 'outflow', labelKey: 'reports.columns.outflow', type: 'money', total: true },
+    { key: 'date', labelKey: 'reports.columns.date', type: 'date', printWidth: 1.3 },
+    { key: 'direction', labelKey: 'payments.direction', type: 'text', printWidth: 0.8 },
+    { key: 'party', labelKey: 'reports.columns.party', type: 'text', printWidth: 2.2 },
+    { key: 'number', labelKey: 'reports.columns.chequeNumber', type: 'text', printWidth: 1.3 },
+    { key: 'bankName', labelKey: 'reports.columns.bank', type: 'text', printWidth: 1.7 },
+    { key: 'dueDate', labelKey: 'reports.columns.dueDate', type: 'date', printWidth: 1.3 },
+    { key: 'status', labelKey: 'reports.columns.status', type: 'text', printWidth: 1.1 },
+    { key: 'amount', labelKey: 'reports.columns.amount', type: 'money', printHidden: true },
+    { key: 'inflow', labelKey: 'reports.columns.inflow', type: 'money', total: true, printWidth: 1.5 },
+    { key: 'outflow', labelKey: 'reports.columns.outflow', type: 'money', total: true, printWidth: 1.5 },
   ];
   const rows = [];
   for (const payment of payments || []) {

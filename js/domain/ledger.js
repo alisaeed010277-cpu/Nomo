@@ -1813,13 +1813,16 @@ export function buildStatement({ partyId, role, documents, payments, openingBala
     if (amount === 0) continue;
     // Signed opening (H6): a negative customer opening is money held for
     // him — a CREDIT row, never a negative debit; a negative supplier
-    // opening flips to debit the same way. The date is the recorded date
-    // or the Cairo entry day, and the row sorts before every movement
-    // (brought forward) however late it was typed in.
+    // opening flips to debit the same way. An opening with NO recorded
+    // date is brought forward before every movement however late it was
+    // typed in; one WITH an explicit date counts from that date only —
+    // the same openingCountsAt rule aging and the summary report read —
+    // so it sorts at its date, not before earlier movements (CB-15).
     const owedSide = role === 'supplier' ? 'credit' : 'debit';
     const otherSide = owedSide === 'credit' ? 'debit' : 'credit';
     push({
       date: openingBalanceDate(opening),
+      openingExplicitDate: /^\d{4}-\d{2}-\d{2}$/.test(String(opening.date || '').slice(0, 10)),
       kind: 'opening',
       refId: opening.id,
       label: 'openingBalance',
@@ -1913,10 +1916,17 @@ export function buildStatement({ partyId, role, documents, payments, openingBala
       }, payment);
     }
   }
-  // Opening rows first (brought forward), then chronology.
-  rows.sort((a, b) => (a.kind === 'opening') === (b.kind === 'opening')
-    ? compareChronological(a, b)
-    : (a.kind === 'opening' ? -1 : 1));
+  // Undated opening rows first (brought forward); everything else —
+  // including a dated opening — in chronology, a dated opening ahead of
+  // same-day movements (it counts from the start of its date).
+  const broughtForward = (row) => row.kind === 'opening' && !row.openingExplicitDate;
+  rows.sort((a, b) => {
+    if (broughtForward(a) !== broughtForward(b)) return broughtForward(a) ? -1 : 1;
+    if (a.date === b.date && (a.kind === 'opening') !== (b.kind === 'opening')) {
+      return a.kind === 'opening' ? -1 : 1;
+    }
+    return compareChronological(a, b);
+  });
   let balance = 0;
   return rows.map((row) => {
     // Customer balance is debit-led (he owes), supplier balance is credit-led
@@ -1937,11 +1947,14 @@ export function movementHistoricalBalance({ partyId, role, refId, documents, pay
   const own = rows.filter((row) => row.refId === refId);
   if (!own.length) return null;
   const firstAt = rows.indexOf(own[0]);
-  // CRIT-08: a bounced cheque has a second, later reversal row with the
-  // same refId. The receipt balance is after the receipt movement only;
-  // extending to the reversal swallowed every movement in between.
+  // CRIT-08/CB-15: a bounced cheque has a second, later reversal row with
+  // the same refId. The receipt balance is after the receipt movement
+  // only; extending to the reversal swallowed every movement in between —
+  // and when nothing sits between, the reversal is the very next row, so
+  // adjacency alone must never pull it in.
   let lastAt = firstAt;
-  while (lastAt + 1 < rows.length && rows[lastAt + 1].refId === refId) lastAt += 1;
+  while (lastAt + 1 < rows.length && rows[lastAt + 1].refId === refId
+    && rows[lastAt + 1].kind !== 'chequeReversal') lastAt += 1;
   // The statement values a discount notice at its FINAL applied amount, so
   // its running balance is today's reading, not the day's. «الرصيد السابق»
   // must be the balance as it stood then: a notice stranded by a later

@@ -623,22 +623,31 @@ async function openOpeningBalance(ctx, party, role) {
 export function statementMovements({ party, role, documents, payments, dataset, chequeBalanceAt }) {
   const mode = normaliseChequeMode(chequeBalanceAt);
   const rows = [];
-  // Every opening row counts (a merge/restore can leave two), exactly as the
-  // party balance sums them — the first row alone hid the rest.
-  const openingRows = (dataset.openingBalances || []).filter((row) => row.partyId === party.id && row.role === role);
-  const openingRow = openingRows[0] || null;
+  // Every live opening row counts (a merge/restore can leave two), exactly
+  // as the party balance sums them — the first row alone hid the rest.
+  // Each row enters the chronology at its OWN date: an undated opening is
+  // brought forward before every movement, a dated one counts from its
+  // date only (openingCountsAt, CB-15) — aggregating them into one row
+  // pinned at the top put a May-10 opening ahead of a May-1 invoice on
+  // screen, PDF and Excel alike.
+  const openingRows = (dataset.openingBalances || [])
+    .filter((row) => !row.deletedAt && row.partyId === party.id && row.role === role);
   const opening = openingRows.reduce((sum, row) => sum + Math.trunc(row.amount || 0), 0);
-  if (openingRow) {
-    // a supplier's positive opening balance is money we owe them, so it sits on the credit side
-    const openingCredit = role === 'supplier' ? opening > 0 : opening < 0;
-    rows.push({
-      date: openingRow.date || '', label: t('parties.openingBalance'), reference: '—',
-      debit: openingCredit ? 0 : Math.abs(opening), credit: openingCredit ? Math.abs(opening) : 0, balance: opening, kind: 'opening',
-    });
-  }
   const entries = [];
   const itemById = new Map(((dataset && dataset.items) || []).map((item) => [item.id, item]));
   let seq = 0;
+  for (const openingRow of openingRows) {
+    const amount = Math.trunc(openingRow.amount || 0);
+    if (amount === 0 && openingRows.length > 1) continue;
+    // a supplier's positive opening balance is money we owe them, so it sits on the credit side
+    const openingCredit = role === 'supplier' ? amount > 0 : amount < 0;
+    entries.push({
+      date: openingRow.date || '', createdAt: String(openingRow.createdAt || ''), seq: seq++,
+      label: t('parties.openingBalance'), reference: '—',
+      debit: openingCredit ? 0 : Math.abs(amount), credit: openingCredit ? Math.abs(amount) : 0,
+      kind: 'opening',
+    });
+  }
   const wantedTypes = role === 'supplier'
     ? ['purchase', 'purchaseReturn', 'purchaseCredit']
     : ['sale', 'saleReturn', 'compensation'];
@@ -726,10 +735,13 @@ export function statementMovements({ party, role, documents, payments, dataset, 
   }
   entries.sort((a, b) => {
     if (a.date !== b.date) return a.date < b.date ? -1 : 1;
+    // a dated opening counts from the start of its date, ahead of that
+    // day's movements (an undated one already sorts first on '')
+    if ((a.kind === 'opening') !== (b.kind === 'opening')) return a.kind === 'opening' ? -1 : 1;
     if (a.createdAt !== b.createdAt) return a.createdAt < b.createdAt ? -1 : 1;
     return a.seq - b.seq;
   });
-  let running = opening;
+  let running = 0;
   for (const entry of entries) {
     // the running balance reads from the party's side: positive means they owe us (customer)
     // or we owe them (supplier), which is how the party balance is quoted everywhere else

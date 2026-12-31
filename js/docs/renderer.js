@@ -236,7 +236,7 @@ export function createLayout({ measure = approximateMeasure, page = PAGE, divisi
      * A table with a header that repeats on every page and rows that never split.
      * columns: [{ key, label, width (fraction), align, render(row) }]
      */
-    table({ columns, rows, size = 31, headerSize = 31, padding = 21, minRowHeight = 58, statement = false }) {
+    table({ columns, rows, size = 31, headerSize = 31, padding = 21, minRowHeight = 58, statement = false, keepWithNext = 0 }) {
       const total = columns.reduce((sum, column) => sum + (column.width || 1), 0);
       const widths = columns.map((column) => Math.round(((column.width || 1) / total) * contentWidth));
       const xs = [];
@@ -245,10 +245,18 @@ export function createLayout({ measure = approximateMeasure, page = PAGE, divisi
         cursorX -= width;
         xs.push(cursorX);
       }
+      // A narrow column (the «م» index of an 11-column report) must keep a
+      // positive inner width: padding wider than the column painted text
+      // over its neighbours (CB-33). Normal tables keep their padding.
+      const pad = Math.min(padding, Math.max(4, Math.floor(Math.min(...widths) / 3)));
       const font = fontString(700, size);
       const headerFont = fontString(700, headerSize);
       const rowLine = statement ? STMT_LINE : LINE;
       const rowLineWidth = statement ? 4 : 3;
+      const lineH = Math.round(size * 1.45);
+      const limitY = page.height - page.margin - footerReserved;
+      // Height available to rows under a header on a fresh page.
+      const freshAvail = limitY - page.margin - 66;
 
       const drawHeader = () => {
         const height = 66;
@@ -257,9 +265,9 @@ export function createLayout({ measure = approximateMeasure, page = PAGE, divisi
         columns.forEach((column, index) => {
           current.ops.push({
             type: 'text',
-            x: column.align === 'left' ? xs[index] + padding
+            x: column.align === 'left' ? xs[index] + pad
               : column.align === 'center' ? xs[index] + widths[index] / 2
-                : xs[index] + widths[index] - padding,
+                : xs[index] + widths[index] - pad,
             y: y + height * 0.66,
             text: column.label,
             font: headerFont,
@@ -272,56 +280,79 @@ export function createLayout({ measure = approximateMeasure, page = PAGE, divisi
         y += height;
       };
 
-      ensure(66 + minRowHeight);
-      drawHeader();
-      rows.forEach((row, rowIndex) => {
+      const detailIndex = columns.findIndex((column) => column.detailBox);
+      const blockHeight = (block) => block.nameLines.length * 50
+        + block.calcLines.length * 50 + block.extraLines.length * 44 + 25;
+      const detailBoxHeight = (blocks) => (blocks.length
+        ? 17 + blocks.reduce((sum, block) => sum + blockHeight(block), 0) : 0);
+      const segmentHeight = (cellsLines, blocks) => {
+        const labelHeight = detailIndex >= 0
+          ? cellsLines[detailIndex].length * lineH + (blocks.length ? 17 + detailBoxHeight(blocks) : 0)
+          : 0;
+        return Math.max(
+          minRowHeight,
+          labelHeight + pad * 1.2,
+          ...cellsLines.map((lines, index) => (index === detailIndex
+            ? 0 : lines.length * lineH + pad * 1.2)),
+        );
+      };
+
+      // Measure one row once: wrapped cells plus its detail blocks. A
+      // single detail block taller than a page segment (a very long item
+      // name) is pre-split into line chunks so the splitter below can
+      // always place at least one chunk per page.
+      const prepareRow = (row) => {
         const cells = columns.map((column, index) => {
           const value = column.render ? column.render(row) : row[column.key];
-          return {
-            text: value === null || value === undefined ? '' : String(value),
-            lines: wrapText(value === null || value === undefined ? '' : String(value), widths[index] - padding * 2, font, measure),
-          };
+          const text = value === null || value === undefined ? '' : String(value);
+          return { text, lines: wrapText(text, Math.max(10, widths[index] - pad * 2), font, measure) };
         });
-        // Statement detail box (.stmt-det): the invoice's items inside the
-        // بيان cell, name bold then «qty × price = net ج», dashed separators,
-        // pale fill with a thick right rule. Display only.
-        const detailIndex = columns.findIndex((column) => column.detailBox);
         const details = detailIndex >= 0 && Array.isArray(row.detailItems) ? row.detailItems : [];
-        const detailWidth = detailIndex >= 0 ? widths[detailIndex] - padding * 2 : 0;
-        const detailBlocks = details.map((detail) => ({
-          nameLines: wrapText(detail.name, detailWidth - 42, fontString(700, 33), measure),
-          calcLines: wrapText(detail.calc, detailWidth - 42, fontString(700, 31), measure),
-          extraLines: detail.extra ? wrapText(detail.extra, detailWidth - 42, fontString(700, 29), measure) : [],
-        }));
-        const detailHeight = details.length
-          ? 17 + detailBlocks.reduce((sum, block) => sum
-            + block.nameLines.length * 50 + block.calcLines.length * 50
-            + block.extraLines.length * 44 + 25, 0)
-          : 0;
-        const labelHeight = detailIndex >= 0
-          ? cells[detailIndex].lines.length * Math.round(size * 1.45) + (details.length ? 17 + detailHeight : 0)
-          : 0;
-        const height = Math.max(
-          minRowHeight,
-          labelHeight + padding * 1.2,
-          ...cells.map((cell, index) => (index === detailIndex
-            ? 0
-            : cell.lines.length * Math.round(size * 1.45) + padding * 1.2)),
-        );
-        if (ensure(height)) drawHeader();
+        const detailWidth = detailIndex >= 0 ? widths[detailIndex] - pad * 2 : 0;
+        const blocks = [];
+        for (const detail of details) {
+          const tagged = [
+            ...wrapText(detail.name, Math.max(10, detailWidth - 42), fontString(700, 33), measure)
+              .map((text) => ({ kind: 'nameLines', text, height: 50 })),
+            ...wrapText(detail.calc, Math.max(10, detailWidth - 42), fontString(700, 31), measure)
+              .map((text) => ({ kind: 'calcLines', text, height: 50 })),
+            ...(detail.extra
+              ? wrapText(detail.extra, Math.max(10, detailWidth - 42), fontString(700, 29), measure)
+                .map((text) => ({ kind: 'extraLines', text, height: 44 }))
+              : []),
+          ];
+          let block = { nameLines: [], calcLines: [], extraLines: [] };
+          let height = 25;
+          for (const line of tagged) {
+            if (height + line.height > 900 && height > 25) {
+              blocks.push(block);
+              block = { nameLines: [], calcLines: [], extraLines: [] };
+              height = 25;
+            }
+            block[line.kind].push(line.text);
+            height += line.height;
+          }
+          blocks.push(block);
+        }
+        const cellsLines = cells.map((cell) => cell.lines);
+        return { row, cells, cellsLines, blocks, detailWidth, height: segmentHeight(cellsLines, blocks) };
+      };
+
+      const drawSegment = (prep, rowIndex, cellsLines, blocks) => {
+        const height = segmentHeight(cellsLines, blocks);
         if (rowIndex % 2 === 1) {
           current.ops.push({ type: 'rect', x: page.margin, y, width: contentWidth, height, fill: ZEBRA, radius: 0 });
         }
-        cells.forEach((cell, index) => {
+        cellsLines.forEach((lines, index) => {
           const column = columns[index];
-          const color = column.color ? column.color(row) : INK;
-          cell.lines.forEach((line, lineIndex) => {
+          const color = column.color ? column.color(prep.row) : INK;
+          lines.forEach((line, lineIndex) => {
             current.ops.push({
               type: 'text',
-              x: column.align === 'left' ? xs[index] + padding
+              x: column.align === 'left' ? xs[index] + pad
                 : column.align === 'center' ? xs[index] + widths[index] / 2
-                  : xs[index] + widths[index] - padding,
-              y: y + padding * 0.9 + Math.round(size * 1.45) * (lineIndex + 0.75),
+                  : xs[index] + widths[index] - pad,
+              y: y + pad * 0.9 + lineH * (lineIndex + 0.75),
               text: line,
               font,
               size,
@@ -330,14 +361,18 @@ export function createLayout({ measure = approximateMeasure, page = PAGE, divisi
             });
           });
         });
-        if (details.length) {
-          const boxX = xs[detailIndex] + padding;
-          const boxY = y + padding * 0.9 + cells[detailIndex].lines.length * Math.round(size * 1.45) + 17;
-          current.ops.push({ type: 'rect', x: boxX, y: boxY, width: detailWidth, height: detailHeight, fill: '#f2f6fa', radius: 8 });
-          current.ops.push({ type: 'rect', x: boxX + detailWidth - 8, y: boxY, width: 8, height: detailHeight, fill: DOC_TITLE, radius: 0 });
+        if (blocks.length) {
+          // Statement detail box (.stmt-det): the invoice's items inside
+          // the بيان cell, name bold then «qty × price = net ج», dashed
+          // separators, pale fill with a thick right rule. Display only.
+          const boxX = xs[detailIndex] + pad;
+          const boxY = y + pad * 0.9 + cellsLines[detailIndex].length * lineH + 17;
+          const boxHeight = detailBoxHeight(blocks);
+          current.ops.push({ type: 'rect', x: boxX, y: boxY, width: prep.detailWidth, height: boxHeight, fill: '#f2f6fa', radius: 8 });
+          current.ops.push({ type: 'rect', x: boxX + prep.detailWidth - 8, y: boxY, width: 8, height: boxHeight, fill: DOC_TITLE, radius: 0 });
           let cursor = boxY + 8;
-          detailBlocks.forEach((block, blockIndex) => {
-            const textX = boxX + detailWidth - 21;
+          blocks.forEach((block, blockIndex) => {
+            const textX = boxX + prep.detailWidth - 21;
             block.nameLines.forEach((line) => {
               current.ops.push({ type: 'text', x: textX, y: cursor + 38, text: line, font: fontString(700, 33), size: 33, color: INK, align: 'right' });
               cursor += 50;
@@ -351,14 +386,132 @@ export function createLayout({ measure = approximateMeasure, page = PAGE, divisi
               cursor += 44;
             });
             cursor += 12;
-            if (blockIndex < detailBlocks.length - 1) {
-              current.ops.push({ type: 'line', x1: boxX + 21, x2: boxX + detailWidth - 21, y: cursor, color: STMT_LINE, width: 2, dash: [7, 7] });
+            if (blockIndex < blocks.length - 1) {
+              current.ops.push({ type: 'line', x1: boxX + 21, x2: boxX + prep.detailWidth - 21, y: cursor, color: STMT_LINE, width: 2, dash: [7, 7] });
               cursor += 13;
             }
           });
         }
         y += height;
         current.ops.push({ type: 'line', x1: page.margin, x2: page.margin + contentWidth, y, color: rowLine, width: rowLineWidth });
+        return height;
+      };
+
+      // A row taller than a whole fresh page (a statement invoice with
+      // 16+ items, CB-17) splits across pages: detail blocks flow page
+      // to page under a repeated header, the بيان cell continuing as
+      // «(تابع) …», instead of painting past the page foot and losing
+      // every item from the 16th on.
+      const drawSplitRow = (prep, rowIndex, isLast = false) => {
+        const queues = prep.cellsLines.map((lines) => [...lines]);
+        let blockAt = 0;
+        // The closing block after the table (signature / closing balance)
+        // must not sit alone on a fresh page: the last row's final
+        // segment leaves keepWithNext room under it, unless that room
+        // cannot exist on a fresh page at all.
+        const reserve = isLast && keepWithNext > 0 && keepWithNext < freshAvail - minRowHeight
+          ? keepWithNext : 0;
+        for (let guard = 0; guard < 10000; guard += 1) {
+          const blocksLeft = prep.blocks.length - blockAt;
+          const queuesLeft = queues.some((queue) => queue.length);
+          if (!blocksLeft && !queuesLeft) return;
+          const available = limitY - reserve - y;
+          if (available < minRowHeight && available < freshAvail - reserve) { startPage(); drawHeader(); continue; }
+          // Plan this segment: label lines (leaving room for one detail
+          // block when blocks remain), then as many blocks as fit.
+          let labelTake = 0;
+          if (detailIndex >= 0 && queues[detailIndex].length) {
+            const reserve = blocksLeft ? 17 + detailBoxHeight([prep.blocks[blockAt]]) : 0;
+            const fit = Math.floor((available - pad * 1.2 - reserve) / lineH);
+            labelTake = Math.max(0, Math.min(queues[detailIndex].length, fit));
+            if (labelTake === 0 && available < freshAvail - reserve) {
+              startPage(); drawHeader(); continue;
+            }
+            if (labelTake === 0) labelTake = 1;
+          }
+          const trialLines = queues.map((queue, index) => (index === detailIndex
+            ? queue.slice(0, labelTake) : []));
+          const blocks = [];
+          while (blockAt + blocks.length < prep.blocks.length) {
+            const next = [...blocks, prep.blocks[blockAt + blocks.length]];
+            if (segmentHeight(trialLines, next) > available && blocks.length) break;
+            if (segmentHeight(trialLines, next) > available && available < freshAvail - reserve) break;
+            blocks.push(prep.blocks[blockAt + blocks.length]);
+            if (segmentHeight(trialLines, blocks) > available) break;
+          }
+          if (blocksLeft && !blocks.length && available < freshAvail - reserve) {
+            startPage(); drawHeader(); continue;
+          }
+          // Other cells ride this segment up to its height; any remainder
+          // continues on the next page instead of overflowing the row.
+          let height = segmentHeight(trialLines, blocks);
+          if (detailIndex < 0 || (!blocks.length && !labelTake)) {
+            const fitLines = Math.max(1, Math.floor((available - pad * 1.2) / lineH));
+            queues.forEach((queue, index) => { trialLines[index] = queue.slice(0, fitLines); });
+            height = segmentHeight(trialLines, blocks);
+          } else {
+            const fitLines = Math.max(1, Math.floor((height - pad * 1.2) / lineH));
+            queues.forEach((queue, index) => {
+              if (index !== detailIndex) trialLines[index] = queue.slice(0, fitLines);
+            });
+          }
+          drawSegment(prep, rowIndex, trialLines, blocks);
+          trialLines.forEach((lines, index) => { queues[index] = queues[index].slice(lines.length); });
+          blockAt += blocks.length;
+          const more = blockAt < prep.blocks.length || queues.some((queue) => queue.length);
+          if (!more) return;
+          startPage();
+          drawHeader();
+          if (detailIndex >= 0 && blockAt < prep.blocks.length && !queues[detailIndex].length) {
+            const label = prep.cells[detailIndex].text;
+            queues[detailIndex] = wrapText(label ? `(تابع) ${label}` : '(تابع)',
+              Math.max(10, widths[detailIndex] - pad * 2), font, measure);
+          }
+        }
+      };
+
+      const preps = new Map();
+      const prepAt = (index) => {
+        if (!preps.has(index)) preps.set(index, prepareRow(rows[index]));
+        return preps.get(index);
+      };
+      if (rows.length) {
+        // Never leave an orphan header at the page foot: the header is
+        // placed only with room for the first row whole — or, for a row
+        // taller than a page, its first segment (label + one item).
+        const first = prepAt(0);
+        const firstNeed = first.height <= freshAvail
+          ? first.height
+          : segmentHeight(
+            first.cellsLines.map((lines, index) => (index === detailIndex ? lines.slice(0, 1) : lines.slice(0, 1))),
+            first.blocks.slice(0, 1),
+          );
+        ensure(66 + Math.min(firstNeed + (rows.length === 1 ? keepWithNext : 0), freshAvail));
+      } else {
+        ensure(66 + minRowHeight);
+      }
+      drawHeader();
+      rows.forEach((row, rowIndex) => {
+        const prep = prepAt(rowIndex);
+        const isLast = rowIndex === rows.length - 1;
+        // Keep the closing block with the last row: if the row fits but
+        // the signature / closing line after it would not, the row moves
+        // with it instead of leaving it alone on an empty page (13
+        // cheques used to orphan «المحاسب» + its line).
+        const reserve = isLast && keepWithNext > 0 && keepWithNext < freshAvail - minRowHeight
+          ? keepWithNext : 0;
+        if (prep.height + reserve <= limitY - y) {
+          drawSegment(prep, rowIndex, prep.cellsLines, prep.blocks);
+        } else if (prep.height <= freshAvail
+          && (prep.height > limitY - y || y > page.margin + 66 + minRowHeight)) {
+          startPage();
+          drawHeader();
+          drawSegment(prep, rowIndex, prep.cellsLines, prep.blocks);
+        } else if (prep.height <= freshAvail) {
+          drawSegment(prep, rowIndex, prep.cellsLines, prep.blocks);
+        } else {
+          drawSplitRow(prep, rowIndex, isLast);
+        }
       });
       return api;
     },

@@ -16,6 +16,49 @@ import { confirmNegativeTreasury } from '../treasury-warning.js';
 
 const STATUS_TONE = { pending: 'neutral', cleared: 'positive', bounced: 'negative', cancelled: 'neutral' };
 
+/**
+ * The cheques Excel sheet: وارد/صادر in separate money columns with
+ * live-only totals per direction — never one sum of received + issued
+ * (the payments-sheet rule, CB-20, applied to its twin).
+ */
+export function chequesExcelSheet(all, partyById) {
+  const live = (all || []).filter((payment) => !['bounced', 'cancelled'].includes(payment.cheque.status));
+  const sum = (direction) => live.filter((payment) => payment.direction === direction)
+    .reduce((total, payment) => total + Math.trunc(payment.amount || 0), 0);
+  const inTotal = sum('in');
+  const outTotal = sum('out');
+  return {
+    columns: [
+      { label: t('cheque.number'), width: 16 },
+      { label: t('documents.party'), width: 28 },
+      { label: t('cheque.bank'), width: 22 },
+      { label: t('cheque.dueDate'), width: 14, type: 'date' },
+      { label: t('reports.columns.inflow'), width: 16, type: 'money' },
+      { label: t('reports.columns.outflow'), width: 16, type: 'money' },
+      { label: t('cheque.statusLabel'), width: 14 },
+      { label: t('documents.type'), width: 14 },
+    ],
+    rows: (all || []).map((payment) => {
+      const party = partyById.get(payment.partyId);
+      const amount = Math.trunc(payment.amount || 0);
+      return [
+        payment.cheque.number || '',
+        party ? party.name : '',
+        payment.cheque.bankName || '',
+        payment.cheque.dueDate || '',
+        payment.direction === 'in' ? amount : '',
+        payment.direction === 'out' ? amount : '',
+        t(chequeStatusLabelKey(payment.cheque.status)),
+        t(payment.direction === 'in' ? 'cheque.received' : 'cheque.issued'),
+      ];
+    }),
+    totals: [
+      t('common.totalLiveCheques'), '', '', '', inTotal, outTotal, '', '',
+    ],
+    summary: { inTotal, outTotal },
+  };
+}
+
 export async function render(ctx) {
   const { store, route, container } = ctx;
   const division = route.division;
@@ -54,32 +97,7 @@ export async function render(ctx) {
           fileName: reportFileName('cheques', today(), today(), 'xlsx'),
           title: t('cheque.title'),
           period: division === 'consolidated' ? t('cheque.allDivisions') : t(`divisions.${division}`),
-          columns: [
-            { label: t('cheque.number'), width: 16 },
-            { label: t('documents.party'), width: 28 },
-            { label: t('cheque.bank'), width: 22 },
-            { label: t('cheque.dueDate'), width: 14, type: 'date' },
-            { label: t('common.amount'), width: 16, type: 'money' },
-            { label: t('cheque.statusLabel'), width: 14 },
-            { label: t('documents.type'), width: 14 },
-          ],
-          rows: all.map((payment) => {
-            const party = partyById.get(payment.partyId);
-            return [
-              payment.cheque.number || '',
-              party ? party.name : '',
-              payment.cheque.bankName || '',
-              payment.cheque.dueDate || '',
-              payment.amount || 0,
-              t(chequeStatusLabelKey(payment.cheque.status)),
-              t(payment.direction === 'in' ? 'cheque.received' : 'cheque.issued'),
-            ];
-          }),
-          totals: [
-            t('common.total'), '', '', '',
-            all.filter((payment) => !['bounced', 'cancelled'].includes(payment.cheque.status))
-              .reduce((sum, payment) => sum + (payment.amount || 0), 0), '', '',
-          ],
+          ...chequesExcelSheet(all, partyById),
         });
       },
     }),
@@ -297,7 +315,7 @@ function openClearSheet(ctx, payment) {
   body.appendChild(field({ label: t('cheque.clearAccount'), control: accountNode }));
   body.appendChild(field({
     label: t('common.date'),
-    control: dateInput({ value: draft.date, onChange: (value) => { draft.date = value || today(); } }),
+    control: dateInput({ value: draft.date, onChange: (value) => { draft.date = value || ''; } }),
   }));
   const sheet = openSheet({
     title: t('cheque.clearTitle'),
@@ -317,6 +335,12 @@ function openClearSheet(ctx, payment) {
           }
           if (!draft.accountId) {
             sheet.showError(t('validation.accountRequired'));
+            return;
+          }
+          // CB-24: a cleared/partial date stays empty and refuses here —
+          // it must never silently become today in the treasury.
+          if (!draft.date) {
+            sheet.showError(t('validation.dateRequired'));
             return;
           }
           // Clearing an issued cheque is the moment money actually leaves the account.

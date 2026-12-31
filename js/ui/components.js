@@ -1,7 +1,7 @@
 // Small DOM building blocks shared by every view. No framework, no remote assets.
 
 import { t } from '../i18n/ar.js';
-import { parseScaled, toWesternDigits, mulDivRoundHalfUp, displayFromScaled, displayWhileTyping } from '../domain/money.js';
+import { parseScaled, toWesternDigits, mulDivRoundHalfUp, displayFromScaled, numberInputEdit } from '../domain/money.js';
 import { digits as formatDigits, dateTextFromIso, parseDateText, groupDateDigits } from './format.js';
 import { openSheet, closeTopSheet, closeSheetSilently } from './sheet.js';
 import { toast } from './toast.js';
@@ -176,26 +176,24 @@ export function numberInput({ value, onChange, scale = 2, placeholder, id, onEnt
     if (onChange) onChange(parsed);
     return parsed;
   };
+  // What the field itself last showed: its grouping commas must not be
+  // re-read as a decimal point when the user backspaces into them
+  // (12,345 -> backspace -> «12,34» is 1,234, never 12.34).
+  let shown = input.value;
   input.addEventListener('focus', () => input.select());
-  input.addEventListener('input', () => {
+  input.addEventListener('input', (event) => {
     const raw = input.value;
-    const caret = input.selectionStart || raw.length;
-    const digitsBefore = toWesternDigits(raw.slice(0, caret)).replace(/\u066B/g, '.').replace(/[^0-9.]/g, '').length;
-    const next = displayWhileTyping(raw, scale);
+    // ?? not ||: caret 0 (first digit just deleted) is a real position;
+    // treating it as missing jumped the caret to the end and the next
+    // digit landed last (1,234 -> delete 1 -> type 5 gave 2,345).
+    const caret = input.selectionStart ?? raw.length;
+    const { next, caret: position } = numberInputEdit(raw, caret, scale, shown, event.inputType);
+    shown = next;
     // Parse what is shown, not the raw keystrokes: the fraction is already capped at
     // `scale` digits there, so the value never rounds away from the visible text.
     emit(next);
     if (next !== raw) {
       input.value = next;
-      let seen = 0;
-      let position = next.length;
-      for (let index = 0; index < next.length; index += 1) {
-        if (/[0-9.]/.test(next[index])) seen += 1;
-        if (seen >= digitsBefore) {
-          position = index + 1;
-          break;
-        }
-      }
       input.setSelectionRange(position, position);
     }
   });
@@ -208,6 +206,7 @@ export function numberInput({ value, onChange, scale = 2, placeholder, id, onEnt
   if (autofocus) setTimeout(() => input.focus(), 30);
   input.setScaledValue = (next) => {
     input.value = displayFromScaled(next, scale);
+    shown = input.value;
   };
   return input;
 }

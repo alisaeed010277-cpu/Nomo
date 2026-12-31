@@ -49,6 +49,60 @@ export function paymentKindLabel(payment) {
   return t(KIND_LABEL[paymentKind(payment)] || 'payments.in');
 }
 
+/**
+ * The payments Excel sheet, one reading with the screen summary (CB-20):
+ * وارد and صادر are separate money columns, a bounced/cancelled cheque
+ * still prints for the record with its status named, but it feeds no
+ * total — the old sheet summed in + out + dead paper into one figure
+ * (10,000 in + 4,000 out + 6,000 bounced read «الإجمالي 20,000»).
+ */
+export function paymentsExcelSheet(rows, partyById, accountById) {
+  const counted = (rows || []).filter((row) => !deadCheque(row));
+  const sum = (list, pick) => list.reduce((total, row) => total + Math.trunc(pick(row) || 0), 0);
+  const inTotal = sum(counted.filter((row) => row.direction === 'in'), (row) => row.amount);
+  const outTotal = sum(counted.filter((row) => row.direction === 'out'), (row) => row.amount);
+  const discountTotal = sum(counted, (row) => row.discount);
+  return {
+    columns: [
+      { label: t('common.date'), width: 14, type: 'date' },
+      { label: t('documents.party'), width: 30 },
+      { label: t('payments.kind'), width: 20 },
+      { label: t('payments.method'), width: 16 },
+      { label: t('cheque.statusLabel'), width: 14 },
+      { label: t('accounts.name'), width: 22 },
+      { label: t('reports.columns.inflow'), width: 16, type: 'money' },
+      { label: t('reports.columns.outflow'), width: 16, type: 'money' },
+      { label: t('payments.discount'), width: 16, type: 'money' },
+      { label: t('common.notes'), width: 30 },
+    ],
+    rows: (rows || []).map((payment) => {
+      const party = partyById.get(payment.partyId);
+      const account = accountById.get(payment.accountId
+        || (payment.cheque && payment.cheque.clearedAccountId));
+      const amount = Math.trunc(payment.amount || 0);
+      return [
+        payment.date || '',
+        party ? party.name : '',
+        paymentKindLabel(payment),
+        t(`payments.methods.${payment.method || 'cash'}`),
+        payment.method === 'cheque' && payment.cheque
+          ? t(chequeStatusLabelKey(payment.cheque.status)) : '',
+        account ? account.name : '',
+        payment.direction === 'in' ? amount : '',
+        payment.direction === 'out' ? amount : '',
+        Math.trunc(payment.discount || 0),
+        payment.note || '',
+      ];
+    }),
+    totals: [
+      t('common.totalLiveCheques'), '', '', '', '', '',
+      inTotal, outTotal, discountTotal,
+      t('common.netMovement', { amount: money(inTotal - outTotal) }),
+    ],
+    summary: { inTotal, outTotal, discountTotal, net: inTotal - outTotal },
+  };
+}
+
 export async function render(ctx) {
   const { store, route, container } = ctx;
   const division = route.division;
@@ -165,38 +219,7 @@ export async function render(ctx) {
             fileName: reportFileName('payments', state.from || today(), state.to || today(), 'xlsx'),
             title: t('nav.payments'),
             period: division === 'consolidated' ? t('common.allDivisions') : t(`divisions.${division}`),
-            columns: [
-              { label: t('common.date'), width: 14, type: 'date' },
-              { label: t('documents.party'), width: 30 },
-              { label: t('payments.kind'), width: 20 },
-              { label: t('payments.method'), width: 16 },
-              { label: t('accounts.name'), width: 22 },
-              { label: t('common.amount'), width: 16, type: 'money' },
-              { label: t('payments.discount'), width: 16, type: 'money' },
-              { label: t('common.notes'), width: 30 },
-            ],
-            rows: rows.map((payment) => {
-              const party = partyById.get(payment.partyId);
-              const account = accountById.get(payment.accountId
-                || (payment.cheque && payment.cheque.clearedAccountId));
-              return [
-                payment.date || '',
-                party ? party.name : '',
-                paymentKindLabel(payment),
-                t(`payments.methods.${payment.method || 'cash'}`),
-                account ? account.name : '',
-                Math.trunc(payment.amount || 0),
-                Math.trunc(payment.discount || 0),
-                payment.note || '',
-              ];
-            }),
-            totals: [
-              t('common.total'), '', '', '', '',
-              // Totals are the sums of the columns exactly as displayed.
-              rows.reduce((sum, row) => sum + Math.trunc(row.amount || 0), 0),
-              rows.reduce((sum, row) => sum + Math.trunc(row.discount || 0), 0),
-              '',
-            ],
+            ...paymentsExcelSheet(rows, partyById, accountById),
           });
         },
       }),
@@ -803,7 +826,9 @@ export async function openPaymentSheet(ctx, { division, partyId, direction, role
             document.dispatchEvent(new CustomEvent('pt:saved'));
             afterSave(ctx, 'payments', sheet);
           } catch (error) {
-            const message = error && error.code ? t(error.code) : String(error && error.message ? error.message : error);
+            const message = error && error.code
+              ? t(error.code, (error.details && error.details.params) || undefined)
+              : String(error && error.message ? error.message : error);
             sheet.showError(message);
           }
         },

@@ -140,6 +140,8 @@ export function buildInvoicePlan({ document, party, items, settings, balance, di
       { key: 'total', label: 'الإجمالي', width: 1.9, render: (row) => moneyText(row.net, digits) },
     ],
     rows: totals.lines,
+    // total + cards + balance + signature stay with the last item row
+    keepWithNext: 760,
   });
   layout.space(10);
 
@@ -301,20 +303,32 @@ export function buildStatementPlan({
   const settlingSide = partyRole === 'supplier' ? 'debit' : 'credit';
   const refundSide = partyRole === 'supplier' ? 'credit' : 'debit';
   // A bounced cheque is neither paid nor refunded: its reversal cancels
-  // the settling side instead of inflating both cards.
+  // whichever card its ORIGINAL voucher fed (CB-16). A reversal sitting
+  // on the refund side undoes a settling cheque (collection / supplier
+  // payment), so it lowers «المدفوع»; a reversal on the settling side
+  // undoes a refund cheque (money handed back), so it lowers
+  // «المردود» — leaving it in the refund card broke the cards' equation
+  // against the closing balance.
   const totalPaid = cashMovements.reduce((sum, movement) => sum
     + (kindOf(movement) === 'chequeReversal'
       ? -(movement[refundSide] || 0) : (movement[settlingSide] || 0)), 0);
-  const totalRefunded = cashMovements
-    .filter((movement) => kindOf(movement) !== 'chequeReversal')
-    .reduce((sum, movement) => sum + (movement[refundSide] || 0), 0);
+  const totalRefunded = cashMovements.reduce((sum, movement) => sum
+    + (kindOf(movement) === 'chequeReversal'
+      ? -(movement[settlingSide] || 0) : (movement[refundSide] || 0)), 0);
   const totalReturnsOnly = sumKind(['saleReturn', 'purchaseReturn']);
   const totalDiscountNotices = sumKind(['purchaseCredit']);
   const totalCompensations = sumKind(['compensation']);
   const totalReturns = totalReturnsOnly + totalDiscountNotices + totalCompensations;
+  // The words follow the role (CB-16): a customer's negative closing is
+  // money held FOR him («له رصيد»), a supplier's negative closing is the
+  // opposite debt — he owes us / we hold a claim on him («لنا عنده
+  // رصيد»). Printing «له رصيد» on a supplier statement acknowledged the
+  // reverse of the truth.
   const balLabel = closing > 0
     ? (partyRole === 'supplier' ? 'مستحق للمورد' : 'مستحق عليه')
-    : closing < 0 ? 'له رصيد' : 'الحساب صافي';
+    : closing < 0
+      ? (partyRole === 'supplier' ? 'لنا عنده رصيد' : 'له رصيد')
+      : 'الحساب صافي';
   // The opening balance is its own card under its own name: it is not money
   // refunded or paid, and the cards must read opening + invoices - paid
   // - returns + refunded = closing.
@@ -377,6 +391,8 @@ export function buildStatementPlan({
         { key: 'balance', label: 'الرصيد', width: 1.8, render: (row) => row.balance },
       ],
       rows,
+      // detail note + closing balance line stay with the last movement
+      keepWithNext: (movements.some((movement) => (movement.details || []).length) ? 55 : 0) + 14 + 70,
     });
   } else {
     layout.text('لا توجد حركات', { size: 33, weight: 700, color: '#2c3e50', align: 'center' });
@@ -479,6 +495,7 @@ export function buildSummaryPlan({
       { key: 'net', label: 'الصافي', width: 1.8, render: (row) => row.net },
     ],
     rows: body,
+    keepWithNext: 620,
   });
 
   if (totals) {
@@ -534,6 +551,10 @@ export function buildLinesPlan({ settings, title, subtitle = '', rows = [], colu
   const profile = settings.public || {};
   const layout = createLayout({ division: 'consolidated', digits, measure: canvasMeasure }).start();
   drawHeader(layout, { profile, title, meta: subtitle ? `${title} · ${subtitle}` : title });
+  // Totals box + notes + accountant signature stay with the last row, so
+  // the signature never sits alone on an empty last page.
+  const keepWithNext = (totals && totals.length ? 14 + totals.length * 52 + 56 + 26 + 18 : 0)
+    + (notes.length ? 12 + notes.length * 41 : 0) + 210;
 
   if (columns && columns.length) {
     const body = rows.map((row, index) => {
@@ -557,6 +578,7 @@ export function buildLinesPlan({ settings, title, subtitle = '', rows = [], colu
         })),
       ],
       rows: body,
+      keepWithNext,
     });
   } else {
     layout.table({
@@ -570,6 +592,7 @@ export function buildLinesPlan({ settings, title, subtitle = '', rows = [], colu
         label: row.label || '',
         amount: moneyText(row.amount || 0, digits),
       })),
+      keepWithNext,
     });
   }
 

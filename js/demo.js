@@ -230,6 +230,10 @@ export async function generateDemoData(store) {
   // and demo setup died. Allocate while pending, then clear.
   const chequesToClear = [];
   const queuedClearIds = new Set();
+  // Per customer+item sold/returned quantity and net value, so a demo
+  // return is priced inside the store's return value cap (never above
+  // the highest net price that customer actually paid for the item).
+  const soldByCustomerItem = new Map();
   const owedToSupplier = { chicks: 0, feed: 0, meds: 0 };
   const owedByCustomer = { chicks: 0, feed: 0, meds: 0 };
   for (const division of DIVISION_IDS) for (const item of items[division]) stock.set(item.id, 0);
@@ -289,6 +293,7 @@ export async function generateDemoData(store) {
         const price = Math.round(item.defaultSalePrice * (1 + (random() - 0.5) * plan.salePriceSpread));
         const gross = qty * price;
         const paidNow = random() > 0.6 ? Math.round(gross * 0.4) : 0;
+        const discountValue = random() > 0.88 ? between(1, 4) * 10000 : 0;
         await store.createDocument({
           type: 'sale',
           division,
@@ -301,12 +306,20 @@ export async function generateDemoData(store) {
             unit: item.baseUnit,
             unitPrice: price,
           }],
-          invoiceDiscount: random() > 0.88 ? { type: 'amount', value: between(1, 4) * 10000 } : { type: 'amount', value: 0 },
+          invoiceDiscount: { type: 'amount', value: discountValue },
           paidNow,
           paidAccountId: paidNow ? account().id : null,
           notes: '',
         });
         stock.set(item.id, (stock.get(item.id) || 0) - qty);
+        const soldKey = `${customer.id}\u0000${item.id}`;
+        const sold = soldByCustomerItem.get(soldKey)
+          || { qty: 0, value: 0, returnedQty: 0, returnedValue: 0, maxUnit: 0 };
+        const net = gross - Math.min(discountValue, gross);
+        sold.qty += qty;
+        sold.value += net;
+        sold.maxUnit = Math.max(sold.maxUnit, Math.floor(net / qty));
+        soldByCustomerItem.set(soldKey, sold);
         soldToday.set(item.id, (soldToday.get(item.id) || 0) * 0.6 + qty * 0.4);
         owedByCustomer[division] += gross - paidNow;
       }
@@ -315,25 +328,37 @@ export async function generateDemoData(store) {
       if (dayOffset % 17 === 0 && dayOffset > 0) {
         const customer = pick(customers[division]);
         const item = pick(divisionItems);
-        const qty = Math.max(1, Math.round(sellQty(division, item) * 0.25));
-        await store.createDocument({
-          type: 'saleReturn',
-          division,
-          partyId: customer.id,
-          date,
-          dueDate: date,
-          lines: [{
-            itemId: item.id,
-            qty3: qty * 1000,
-            unit: item.baseUnit,
-            unitPrice: item.defaultSalePrice,
-          }],
-          invoiceDiscount: { type: 'amount', value: 0 },
-          paidNow: 0,
-          paidAccountId: null,
-          notes: 'مرتجع',
-        });
-        stock.set(item.id, (stock.get(item.id) || 0) + qty);
+        const sold = soldByCustomerItem.get(`${customer.id}\u0000${item.id}`);
+        const wanted = Math.max(1, Math.round(sellQty(division, item) * 0.25));
+        const qty = sold ? Math.min(wanted, sold.qty - sold.returnedQty) : wanted;
+        const price = sold
+          ? Math.min(item.defaultSalePrice, sold.maxUnit,
+            Math.floor((sold.value - sold.returnedValue) / Math.max(1, qty)))
+          : item.defaultSalePrice;
+        if (qty > 0 && price > 0) {
+          await store.createDocument({
+            type: 'saleReturn',
+            division,
+            partyId: customer.id,
+            date,
+            dueDate: date,
+            lines: [{
+              itemId: item.id,
+              qty3: qty * 1000,
+              unit: item.baseUnit,
+              unitPrice: price,
+            }],
+            invoiceDiscount: { type: 'amount', value: 0 },
+            paidNow: 0,
+            paidAccountId: null,
+            notes: 'مرتجع',
+          });
+          if (sold) {
+            sold.returnedQty += qty;
+            sold.returnedValue += qty * price;
+          }
+          stock.set(item.id, (stock.get(item.id) || 0) + qty);
+        }
       }
 
       // --- customers pay down their balance --------------------------------

@@ -4,7 +4,12 @@
 
 import { DIVISION_IDS } from '../config/divisions.js';
 import { replayStock, itemWithoutCost } from './stock.js';
-import { computePartyBalances, computeAccountBalances, computeDocumentTotals, allocationsByDocument, allocationAnomalies, linkedReturnCreditByDocument } from './ledger.js';
+import { computePartyBalances, computeAccountBalances, computeDocumentTotals, allocationsByDocument, allocationAnomalies } from './ledger.js';
+import { formatMoney } from './money.js';
+
+const moneyText = (piasters) => `${formatMoney(piasters)} ج.م`;
+const deadCheque = (payment) => Boolean(payment && payment.method === 'cheque' && payment.cheque
+  && ['bounced', 'cancelled'].includes(payment.cheque.status));
 
 const SEVERITY = {
   orphanReference: 'high',
@@ -153,23 +158,29 @@ export function checkIntegrity(dataset, options = {}) {
   const chequeBalanceAt = dataset.settingsPrivate ? dataset.settingsPrivate.chequeBalanceAt : 'receipt';
   const allocatedByInvoice = allocationsByDocument(payments, { chequeBalanceAt, documents });
   for (const payment of payments) {
+    // A bounced/cancelled cheque settles nothing, and the store lets its
+    // invoice be deleted while the dead allocation remains for the record:
+    // naming that «فاتورة مفقودة» is a false alarm (CB-14). A live voucher
+    // pointing at a missing/deleted invoice is still named.
+    if (payment.deletedAt || deadCheque(payment)) continue;
     for (const allocation of payment.allocations || []) {
-      if (allocation && allocation.documentId && !documentById.has(allocation.documentId)) {
+      const target = allocation && allocation.documentId ? documentById.get(allocation.documentId) : null;
+      if (allocation && allocation.documentId && (!target || target.deletedAt)) {
         over.push(`دفعة ${payment.number || ''} ← فاتورة مفقودة`);
       }
     }
   }
-  // P1-01: the floor an allocation may reach is what the list shows as
-  // «المتبقي» — total − paidNow − linked-return credit still owed back.
-  const linkedCredit = linkedReturnCreditByDocument(documents, payments, {
-    chequeBalanceAt, allocatedMap: allocatedByInvoice,
-  });
+  // The allocation cap is the invoice itself: total − paidNow. A linked
+  // return created AFTER the invoice was fully settled lowers what the
+  // party still owes (the list nets it in «المتبقي»), but it does not make
+  // the earlier, legitimate allocation an over-allocation (CB-14).
   for (const [invoiceId, allocated] of allocatedByInvoice) {
     const invoice = documentById.get(invoiceId);
-    if (!invoice) continue;
-    const remaining = computeDocumentTotals(invoice).total
-      - Math.trunc(invoice.paidNow || 0) - (linkedCredit.get(invoiceId) || 0);
-    if (allocated > remaining) over.push(`${invoice.number}: تخصيص ${allocated} > المتبقي ${remaining}`);
+    if (!invoice || invoice.deletedAt) continue;
+    const cap = computeDocumentTotals(invoice).total - Math.trunc(invoice.paidNow || 0);
+    if (allocated > cap) {
+      over.push(`${invoice.number}: تخصيص ${moneyText(allocated)} > قيمة الفاتورة بعد المدفوع الآن ${moneyText(cap)}`);
+    }
   }
   push(findings, 'overAllocation', over);
 
@@ -183,7 +194,7 @@ export function checkIntegrity(dataset, options = {}) {
     'not-array': (row) => `دفعة ${row.paymentNumber}: تخصيصات غير صالحة`,
     'bad-amount': (row) => `دفعة ${row.paymentNumber}: مبلغ تخصيص غير صالح`,
     'on-refund': (row) => `دفعة ${row.paymentNumber}: تخصيص على سند رد لا يسدد فاتورة`,
-    'exceeds-voucher': (row) => `دفعة ${row.paymentNumber}: تخصيص ${row.pointed} أكبر من قيمة السند ${row.value}`,
+    'exceeds-voucher': (row) => `دفعة ${row.paymentNumber}: تخصيص ${moneyText(row.pointed)} أكبر من قيمة السند ${moneyText(row.value)}`,
     'target-other-party': (row) => `دفعة ${row.paymentNumber} ← فاتورة طرف آخر ${row.documentNumber}`,
     'target-wrong-type': (row) => `دفعة ${row.paymentNumber} ← مستند ليس فاتورة ${row.documentNumber}`,
   };
@@ -229,8 +240,14 @@ export function checkIntegrity(dataset, options = {}) {
     for (const [partyId, balance] of fresh.partyBalances) {
       const shown = options.cached.partyBalances.get(partyId);
       if (!shown) { stale.push(`${(partyById.get(partyId) || {}).name || partyId}: رصيد غير محسوب`); continue; }
-      if (shown.customer !== balance.customer || shown.supplier !== balance.supplier) {
-        stale.push(`${(partyById.get(partyId) || {}).name || partyId}: ${shown.customer} ≠ ${balance.customer}`);
+      // Name the side that actually differs, in pounds: a supplier-only
+      // drift used to print the customer side as «0 ≠ 0» (CB-14).
+      const name = (partyById.get(partyId) || {}).name || partyId;
+      if (shown.customer !== balance.customer) {
+        stale.push(`${name}: رصيد عميل معروض ${moneyText(shown.customer)} ≠ إعادة الحساب ${moneyText(balance.customer)}`);
+      }
+      if (shown.supplier !== balance.supplier) {
+        stale.push(`${name}: رصيد مورد معروض ${moneyText(shown.supplier)} ≠ إعادة الحساب ${moneyText(balance.supplier)}`);
       }
     }
     push(findings, 'staleDerived', stale);
@@ -239,7 +256,7 @@ export function checkIntegrity(dataset, options = {}) {
     // folded into the total), so the honest check is the shown total against a fresh one.
     const freshTotal = Math.trunc(fresh.accountBalances.treasuryTotal || 0);
     const shownTotal = Math.trunc(options.cached.accountBalances.treasuryTotal || 0);
-    push(findings, 'treasuryMismatch', freshTotal === shownTotal ? [] : [`المعروض ${shownTotal} ≠ إعادة الحساب ${freshTotal}`]);
+    push(findings, 'treasuryMismatch', freshTotal === shownTotal ? [] : [`المعروض ${moneyText(shownTotal)} ≠ إعادة الحساب ${moneyText(freshTotal)}`]);
   }
 
   const counts = {};

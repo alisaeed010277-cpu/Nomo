@@ -2,7 +2,7 @@
 // M3: the new profit model (division profit, company net), credit and cheque alerts,
 // today's collections and payments, and per-division launcher badges.
 
-import { DIVISION_IDS, DIVISIONS } from '../../config/divisions.js';
+import { DIVISION_IDS, divisionCountsStockValue } from '../../config/divisions.js';
 import { computeProfit } from '../../domain/profit.js';
 import { computeOverdueList, computeSupplierDues, computePartyBalancesByDivision } from '../../domain/ledger.js';
 import { monthlyNetSales } from '../../domain/reports.js';
@@ -191,7 +191,7 @@ function divisionKpis(division, profit, previousProfit, figures, dataset, derive
     supplierBalance += Math.max(0, entry.supplier);
   }
   let stockValue = 0;
-  if (DIVISIONS[division].features.stockValue) {
+  if (divisionCountsStockValue(division)) {
     for (const item of dataset.items) {
       if (item.division !== division) continue;
       const itemState = derived.stock.itemState.get(item.id);
@@ -235,7 +235,7 @@ function divisionKpis(division, profit, previousProfit, figures, dataset, derive
       hint: duesHint,
       tone: duesHint ? 'warning' : null,
     }),
-    DIVISIONS[division].features.stockValue
+    divisionCountsStockValue(division)
       ? kpiCard({ label: t('dashboard.stockValue'), value: money(stockValue) })
       : null,
     kpiCard({ label: t('treasury.todayCollected'), value: money(figures.collected) }),
@@ -255,7 +255,7 @@ function consolidatedCards(profit, previousProfit, figures, dataset, derived, ov
   for (const item of dataset.items) {
     // Consolidated = sum of the divisions that show stock value; chicks
     // hides it on its own dashboard, so it stays out here too.
-    if (!DIVISIONS[item.division] || !DIVISIONS[item.division].features.stockValue) continue;
+    if (!divisionCountsStockValue(item.division)) continue;
     const itemState = derived.stock.itemState.get(item.id);
     if (itemState) stockValue += itemState.valuePiasters;
   }

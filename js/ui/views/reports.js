@@ -519,7 +519,11 @@ export async function render(ctx) {
     // font loads would measure with a fallback and wrap/overlap wrongly.
     await ensureDocumentFonts().catch(() => {});
     const title = t(`reports.titles.${id === 'incomeStatement' ? 'incomeStatement' : id}`);
-    const columns = report.columns.map((column) => ({
+    // Print-hidden columns (the cheques report's duplicated «المبلغ»,
+    // CB-33) stay on screen/Excel/CSV and leave the A4 table, whose
+    // remaining columns are sized to fit without overlapping.
+    const printColumns = report.columns.filter((column) => !column.printHidden);
+    const columns = printColumns.map((column) => ({
       key: column.key,
       // a printed header is one line inside a fixed column, so a wide report can carry a
       // shorter label there without changing what the screen shows
@@ -529,7 +533,7 @@ export async function render(ctx) {
     }));
     const rows = report.rows.map((row) => {
       const cells = {};
-      for (const column of report.columns) {
+      for (const column of printColumns) {
         cells[column.key] = column.key === 'scope' && row.scope
           ? t(`divisions.${row.scope}`)
           : formatCell(row[column.key], column.type, row, column);
@@ -542,17 +546,21 @@ export async function render(ctx) {
         // H2: two printed totals rows, وارد and صادر — never their sum
         for (const line of split) {
           const cells = {};
-          report.columns.forEach((column, index) => {
+          printColumns.forEach((column, index) => {
             if (index === 0) cells[column.key] = line.label;
             else if (DIRECTION_KEYS.includes(column.key)) cells[column.key] = line.direction;
             else if (column.key === 'amount') cells[column.key] = money(line.amount);
+            // «المبلغ» is print-hidden on the cheques report: the split
+            // total lands in its own وارد/صادر column instead.
+            else if (column.key === 'inflow' && line.direction === t('round61.in')) cells[column.key] = money(line.amount);
+            else if (column.key === 'outflow' && line.direction === t('round61.out')) cells[column.key] = money(line.amount);
             else cells[column.key] = '';
           });
           rows.push(cells);
         }
       } else {
         const totalsCells = {};
-        report.columns.forEach((column, index) => {
+        printColumns.forEach((column, index) => {
           if (index === 0) totalsCells[column.key] = t('common.total');
           else if (column.total) totalsCells[column.key] = formatCell(report.totals[column.key], column.type);
           else totalsCells[column.key] = '';
@@ -586,7 +594,11 @@ export async function render(ctx) {
       // on the transaction's single line, inside the row.
       tableOptions: id === 'itemHistory'
         ? { size: 23, headerSize: 23, padding: 10, minRowHeight: 52, indexWidth: 0.4 }
-        : null,
+        : id === 'cheques'
+          // Ten printed columns incl. «م»: smaller font/padding so every
+          // money column holds its amount on one line (CB-33).
+          ? { size: 24, headerSize: 24, padding: 10, minRowHeight: 52, indexWidth: 0.45 }
+          : null,
       title,
       subtitle: id === 'itemHistory'
         ? `${report.meta && report.meta.itemName ? `${report.meta.itemName} · ` : ''}${division === 'consolidated' ? t('common.allDivisions') : t(`divisions.${division}`)}`
