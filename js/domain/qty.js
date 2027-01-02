@@ -91,6 +91,26 @@ function factorMicro(item, unitName) {
   return Math.max(1, Math.round((factor > 0 ? factor : 1) * 1000000));
 }
 
+/**
+ * The unit a fresh editor line opens in when its item is picked. Feed is
+ * sold by the ton at the client's office (Sara, 2027-01-02), so a feed SALE
+ * line opens in طن whenever the item's bagsPerTon is recorded — with the
+ * factor beside it so the caller scales the per-sack auto price to a ton
+ * price instead of stranding a sack price on a ton. Without the datum there
+ * is no honest ton, so the line stays in sacks exactly as before. Purchases,
+ * returns and every other division keep the base unit: only the sale
+ * default was asked for, and a return line inherits its source invoice.
+ */
+export function defaultLineUnit(item, docType) {
+  if (item && docType === 'sale' && item.division === 'feed') {
+    const ton = unitsForItem(item).find((unit) => unit.name === 'طن');
+    if (ton && !ton.missing && Number(ton.factor) > 0) {
+      return { unit: 'طن', factor: Number(ton.factor) };
+    }
+  }
+  return { unit: item ? item.baseUnit : '', factor: 1 };
+}
+
 /** Line quantity converted to base units, in thousandths. */
 export function toBaseQty3(item, qty3, unitName) {
   const rational = feedRational(item, unitName);

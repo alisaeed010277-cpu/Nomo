@@ -15,10 +15,18 @@ function toPositiveInt(value) {
   return Number.isInteger(number) && number > 0 ? number : null;
 }
 
-/** Credit days for a party: the party's own value, else the settings default, else 35/30. */
-export function creditDaysFor(party, role, settings) {
+/**
+ * Credit days for a party: the party's own value, else the settings default,
+ * else 35/30. One named exception (Sara, 2027-01-02): a FEED supplier's
+ * purchase invoice is due 35 days after its date automatically, whatever
+ * the general supplier default says — feed terms are 35 at her office. A
+ * feed supplier with his own agreed days on his card still keeps them, and
+ * no other division or role is touched.
+ */
+export function creditDaysFor(party, role, settings, division) {
   const own = toPositiveInt(party && party.creditDays);
   if (own) return own;
+  if (role === 'supplier' && (division || (party && party.division)) === 'feed') return 35;
   const privateSettings = (settings && settings.private) || settings || {};
   const fromSettings = toPositiveInt(role === 'supplier' ? privateSettings.creditDaysSupplier : privateSettings.creditDaysCustomer);
   if (fromSettings) return fromSettings;

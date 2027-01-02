@@ -5,8 +5,8 @@ import { computeDocumentTotals, allocationsByDocument, documentRemaining, docume
 import { searchIncludes } from '../../domain/search.js';
 import { exportExcel } from '../../docs/exports.js';
 import { reportFileName } from '../../docs/files.js';
-import { saleExpiryHint, replayStock, negativeStockAfter, saleReturnExcess } from '../../domain/stock.js';
-import { unitsForItem, toBaseQty3, unitFactor } from '../../domain/qty.js';
+import { saleExpiryHint, replayStock, negativeStockAfter, saleReturnExcess, saleStockReleaseLines, saleStockReleaseDiff } from '../../domain/stock.js';
+import { unitsForItem, toBaseQty3, unitFactor, defaultLineUnit, formatQty } from '../../domain/qty.js';
 import { creditDaysFor, dueDateFor } from '../../domain/credit.js';
 import { can } from '../../auth/permissions.js';
 import { t } from '../../i18n/ar.js';
@@ -69,6 +69,25 @@ function noun(type) {
 
 function nounOne(type) {
   return t(`documents.nounsOne.${NOUN_BY_TYPE[type] || 'invoice'}`);
+}
+
+function stockReleaseText(entries) {
+  return entries.length
+    ? ` ${t('documents.stockReleaseWarning', {
+      lines: entries.map((entry) => t('documents.stockReleaseLine',
+        { qty: entry.qtyText, item: entry.itemName })).join(t('documents.stockReleaseSeparator')),
+    })}`
+    : '';
+}
+
+async function confirmStockRelease(entries, confirmLabel) {
+  if (!entries.length) return true;
+  return confirmSheet({
+    title: t('documents.stockReleaseTitle'),
+    message: stockReleaseText(entries).trim(),
+    confirmLabel,
+    tone: 'danger',
+  });
 }
 
 export async function renderList(ctx, { types, listKey = 'sales' }) {
@@ -399,6 +418,11 @@ async function openEditorInner(ctx, { type, existing, division, reuseHistoryEntr
     sourceDocumentId: existing ? existing.sourceDocumentId || null : null,
   };
 
+  const originalLineByDraft = new Map(existing
+    ? draft.lines.map((line, index) => [line, existing.lines[index]]) : []);
+  // Base quantities already confirmed at line deletion, so the save-time
+  // net-release check below does not warn twice for the same sacks.
+  const warnedReleaseBaseQty = new Map();
   const body = el('div', { class: 'stack' });
   // Prices this editor filled in itself, per line object: changing the item refreshes an
   // auto-filled price to the new item's default (cost on the purchase side, sale price
@@ -677,9 +701,22 @@ async function openEditorInner(ctx, { type, existing, division, reuseHistoryEntr
           line.itemId = value;
           const chosen = items.find((row) => row.id === value);
           if (chosen) {
-            line.unit = chosen.baseUnit;
+            // Feed sales open in tons (Sara, 2027-01-02): the auto price
+            // below is per base unit, so it is scaled by the default
+            // unit's factor and anchored in _baseUnitPrice — switching
+            // back to sacks returns the sack price, never a ton at a
+            // sack's price or the reverse.
+            // Re-picking the same item keeps the unit already on the line:
+            // resetting it under a hand-typed price would strand that price
+            // on the wrong unit.
+            const defaultUnit = previousItemId && previousItemId === value && line.unit
+              ? { unit: line.unit, factor: unitFactor(chosen, line.unit) || 1 }
+              : defaultLineUnit(chosen, docType);
+            line.unit = defaultUnit.unit;
             line._baseUnitPrice = null;
-            const price = isPurchaseSide ? (lastPurchasePrice(chosen) || chosen.defaultCost) : (lastPurchasePrice(chosen) || chosen.defaultSalePrice);
+            const basePrice = isPurchaseSide ? (lastPurchasePrice(chosen) || chosen.defaultCost) : (lastPurchasePrice(chosen) || chosen.defaultSalePrice);
+            const price = basePrice ? Math.round(basePrice * defaultUnit.factor) : basePrice;
+            if (basePrice && defaultUnit.factor !== 1) line._baseUnitPrice = basePrice;
             if (previousItemId && previousItemId !== value) {
               // A different item never inherits the old item's price — not
               // even a price typed by hand for the old item, and not on a
@@ -699,7 +736,16 @@ async function openEditorInner(ctx, { type, existing, division, reuseHistoryEntr
       lineCard.appendChild(el('div', { class: 'line-card__head' },
         el('span', { class: 'line-card__index' }, digits(index + 1)),
         itemPicker.node,
-        iconButton(t('common.remove'), '×', () => {
+        iconButton(t('common.remove'), '×', async () => {
+          const originalLine = originalLineByDraft.get(line);
+          const released = originalLine && existing && existing.type === 'sale'
+            ? saleStockReleaseLines({ ...existing, lines: [originalLine] }, dataset.items)
+            : [];
+          if (!(await confirmStockRelease(released, t('common.remove')))) return;
+          for (const entry of released) {
+            warnedReleaseBaseQty.set(entry.itemId,
+              (warnedReleaseBaseQty.get(entry.itemId) || 0) + entry.baseQty3);
+          }
           draft.lines.splice(index, 1);
           renderLines();
           updateTotals();
@@ -861,7 +907,7 @@ async function openEditorInner(ctx, { type, existing, division, reuseHistoryEntr
     if (dueDateTouched) return;
     const party = parties.find((row) => row.id === draft.partyId);
     if (!party) return;
-    const next = dueDateFor(draft.date || today(), creditDaysFor(party, isPurchaseSide ? 'supplier' : 'customer', settings));
+    const next = dueDateFor(draft.date || today(), creditDaysFor(party, isPurchaseSide ? 'supplier' : 'customer', settings, draft.division));
     draft.dueDate = next;
     if (dueDateInput && dueDateInput.setIsoValue) dueDateInput.setIsoValue(next);
   };
@@ -1055,6 +1101,13 @@ async function openEditorInner(ctx, { type, existing, division, reuseHistoryEntr
           if (!confirmed) return;
           allowNegativeStockTimeline = true;
         }
+      }
+      if (isEdit && docType === 'sale') {
+        const released = saleStockReleaseDiff(currentExisting, payload, freshItems)
+          .map((entry) => ({ ...entry, qty3: entry.qty3 - (warnedReleaseBaseQty.get(entry.itemId) || 0) }))
+          .filter((entry) => entry.qty3 > 0)
+          .map((entry) => ({ ...entry, qtyText: formatQty(entry.qty3, { unit: entry.unit }) }));
+        if (!(await confirmStockRelease(released, t('documents.stockReleaseConfirm')))) return;
       }
       if (docType === 'saleReturn') {
         const excess = saleReturnExcess({
@@ -1340,7 +1393,8 @@ export async function renderDetail(ctx) {
             documentTreasuryEffects(document), [])))) return;
           const confirmed = await confirmSheet({
             title: t('documents.deleteTitle', { noun: noun(document.type) }),
-            message: t('documents.deleteMessage', { noun: noun(document.type), number: document.number }) + warning,
+            message: t('documents.deleteMessage', { noun: noun(document.type), number: document.number }) + warning
+              + stockReleaseText(saleStockReleaseLines(document, dataset.items)),
             confirmLabel: t('common.delete'),
             requirePassword: true,
             tone: 'danger',

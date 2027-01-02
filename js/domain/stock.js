@@ -17,6 +17,69 @@ import { toBaseQty3, formatQty } from './qty.js';
 import { computeDocumentTotals, purchaseCreditApplied } from './ledger.js';
 import { itemDisplayName } from '../config/divisions.js';
 
+/**
+ * Tracked quantities a saved sale is holding out of stock. Deleting its
+ * line — or the whole invoice — puts exactly these back, where they can
+ * be sold again (Sara, 2027-01-02: the freed 10 sacks were then sold
+ * legitimately, which read as «sold without stock»). Non-tracked items,
+ * drafts, already-deleted rows and every non-sale type release nothing
+ * this warning is about, so ordinary deletions stay quiet.
+ */
+export function saleStockReleaseLines(document, items) {
+  if (!document || document.type !== 'sale' || document.deletedAt
+    || document.status === 'draft') return [];
+  const itemById = new Map((items || []).map((item) => [item.id, item]));
+  const byItemUnit = new Map();
+  for (const line of document.lines || []) {
+    const item = itemById.get(line && line.itemId);
+    const qty3 = Math.trunc((line && line.qty3) || 0);
+    if (!item || item.tracksStock === false || !(qty3 > 0)) continue;
+    const unit = line.unit || item.baseUnit;
+    const key = `${item.id}\u0000${unit}`;
+    const entry = byItemUnit.get(key) || {
+      itemId: item.id, itemName: itemDisplayName(item), qty3: 0, unit,
+      baseQty3: 0,
+    };
+    entry.qty3 += qty3;
+    entry.baseQty3 += toBaseQty3(item, qty3, unit);
+    byItemUnit.set(key, entry);
+  }
+  return [...byItemUnit.values()].map((entry) => ({
+    ...entry, qtyText: formatQty(entry.qty3, { unit: entry.unit }),
+  }));
+}
+
+/** Net tracked quantity an edit of a saved sale hands back to stock. */
+export function saleStockReleaseDiff(original, candidate, items) {
+  if (!original || original.type !== 'sale' || original.deletedAt
+    || original.status === 'draft') return [];
+  const itemById = new Map((items || []).map((item) => [item.id, item]));
+  const baseByItem = (document) => {
+    const totals = new Map();
+    for (const line of (document && document.lines) || []) {
+      const item = itemById.get(line && line.itemId);
+      const qty3 = Math.trunc((line && line.qty3) || 0);
+      if (!item || item.tracksStock === false || !(qty3 > 0)) continue;
+      totals.set(item.id, (totals.get(item.id) || 0)
+        + toBaseQty3(item, qty3, line.unit || item.baseUnit));
+    }
+    return totals;
+  };
+  const before = baseByItem(original);
+  const after = baseByItem(candidate);
+  return [...before.entries()]
+    .map(([itemId, qty3]) => ({ itemId, qty3: qty3 - (after.get(itemId) || 0) }))
+    .filter((entry) => entry.qty3 > 0)
+    .map((entry) => {
+      const item = itemById.get(entry.itemId);
+      return {
+        ...entry, itemName: itemDisplayName(item), unit: item.baseUnit,
+        qtyText: formatQty(entry.qty3, { unit: item.baseUnit }),
+      };
+    });
+}
+
+
 export const STOCK_EFFECT = {
   purchase: 1,
   sale: -1,
