@@ -275,8 +275,21 @@ export function buildWorkbook({ sheets, title = 'تقرير', rightToLeft = true
         return cellXml(`${columnName(index)}${totalsRowNumber}`, { ...value, type, style: STYLE.total });
       }).join('')}</row>`
       : '';
+    // Footer rows (split cheque totals, item-history summary) sit below the
+    // totals row and OUTSIDE the autoFilter range, which covers the header
+    // and data rows only — inside it they were filtered/summed as data.
+    const footerStart = totalsRowNumber + (totalRow ? 1 : 0);
+    const footerRows = (sheet.footerRows || []).map((row, rowIndex) => {
+      const number = footerStart + rowIndex;
+      const cells = row.map((cell, index) => {
+        const value = cell && typeof cell === 'object' && 'value' in cell ? cell : { value: cell };
+        const type = cellTypeOf(value, columns[index]);
+        return cellXml(`${columnName(index)}${number}`, { ...value, type, style: STYLE.total });
+      }).join('');
+      return `<row r="${number}" ht="22" customHeight="1">${cells}</row>`;
+    }).join('');
     const lastColumn = columnName(Math.max(columns.length - 1, 0));
-    const noteRowNumber = totalsRowNumber + 1;
+    const noteRowNumber = footerStart + (sheet.footerRows || []).length;
     const noteRow = sheet.note
       ? `<row r="${noteRowNumber}" ht="20" customHeight="1">${cellXml(`A${noteRowNumber}`, { value: sheet.note, style: STYLE.subtitle })}</row>`
       : '';
@@ -292,7 +305,7 @@ export function buildWorkbook({ sheets, title = 'تقرير', rightToLeft = true
 <sheetViews><sheetView${rightToLeft ? ' rightToLeft="1"' : ''} workbookViewId="0"><pane ySplit="${offset + 1}" topLeftCell="A${offset + 2}" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>
 <sheetFormatPr defaultRowHeight="20"/>
 <cols>${widths}</cols>
-<sheetData>${titleRows.join('')}${header}${body}${totalRow}${noteRow}</sheetData>
+<sheetData>${titleRows.join('')}${header}${body}${totalRow}${footerRows}${noteRow}</sheetData>
 <autoFilter ref="A${offset + 1}:${lastColumn}${Math.max(sheet.rows.length + offset + 1, 1)}"/>${mergeCells}
 <pageMargins left="0.4" right="0.4" top="0.5" bottom="0.5" header="0.3" footer="0.3"/>
 <pageSetup orientation="landscape" paperSize="9" fitToWidth="1" fitToHeight="0"/>

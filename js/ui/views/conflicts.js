@@ -13,6 +13,7 @@ import { el, card, pageHeader, emptyState, listRow, button, tabs } from '../comp
 import { confirmSheet } from '../sheet.js';
 import { t, hasKey } from '../../i18n/ar.js';
 import * as api from '../../sync/api.js';
+import { ensureFreshAccess } from '../../sync/ensure-access.js';
 import { getSession } from '../../auth/session.js';
 import { toast } from '../toast.js';
 import { dateTime, money } from '../format.js';
@@ -59,7 +60,7 @@ export async function render(ctx) {
   holder.appendChild(el('p', { class: 'muted' }, t('conflicts.loading')));
   let response;
   try {
-    response = await api.listConflicts(session.token);
+    response = await api.listConflicts((await ensureFreshAccess(store.db)).token);
   } catch (error) {
     holder.replaceChildren();
     if (error instanceof api.SyncHttpError && error.status === 403) {
@@ -144,8 +145,7 @@ async function dismissAllConflicts({ ctx, list }) {
   });
   if (!confirmed) return;
   try {
-    const session = getSession();
-    const result = await api.dismissConflicts(list.map((conflict) => conflict.id), session.token);
+    const result = await api.dismissConflicts(list.map((conflict) => conflict.id), (await ensureFreshAccess(ctx.store.db)).token);
     toast(t('conflicts.dismissAllDone', { count: result.dismissed || 0 }), { tone: 'success' });
     ctx.rerender();
   } catch {
@@ -155,8 +155,7 @@ async function dismissAllConflicts({ ctx, list }) {
 
 async function dismissConflict({ ctx, conflict }) {
   try {
-    const session = getSession();
-    await api.dismissConflict(conflict.id, session.token);
+    await api.dismissConflict(conflict.id, (await ensureFreshAccess(ctx.store.db)).token);
     toast(t('conflicts.dismissed'), { tone: 'success' });
     ctx.rerender();
   } catch {
@@ -200,8 +199,7 @@ async function restoreVersion({ ctx, store, conflict, which }) {
     return;
   }
   try {
-    const session = getSession();
-    await api.dismissConflict(conflict.id, session.token);
+    await api.dismissConflict(conflict.id, (await ensureFreshAccess(ctx.store.db)).token);
   } catch {
     /* the conflict stays listed until the next sync; the edit is already queued */
   }

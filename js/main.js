@@ -198,7 +198,11 @@ async function setupSync(db, store, afterSessionSync = async () => {}) {
     statusStore: state.statusStore,
     mode: state.mode,
     ensureAccess: state.mode === 'real' ? createSessionRenewal(db, () => {
-      if (state.router && parseRoute(location.hash).view === 'sync' && !document.querySelector('.sheet, .sync-overlay')) state.router.refresh();
+      // Passive renewal repaint: sync, devices and conflicts all read the
+      // session, so standing on any of them when the token renews must
+      // redraw instead of keeping the stale «انتهت الجلسة» face.
+      if (state.router && ['sync', 'devices', 'conflicts'].includes(parseRoute(location.hash).view)
+        && !document.querySelector('.sheet, .sync-overlay')) state.router.refresh();
     }) : null,
     pullBeforeFirstPush: true,
     onFirstPull: async () => { await seedWorkspaceDefaults(store); await applyPulledSettings(); state.router.refresh(); },
@@ -259,7 +263,9 @@ async function setupSync(db, store, afterSessionSync = async () => {}) {
 
 // Pulling already updates IndexedDB. Repaint open business screens too, without
 // moving the user away from a sheet, input in progress, or their current filters.
-const liveBusinessViews = new Set(['dashboard', 'sales', 'purchases', 'returns', 'compensations',
+// 'home' included: its overdue badges are business data too, and a pull
+// must repaint them like the dashboard's, not leave yesterday's counts.
+const liveBusinessViews = new Set(['home', 'dashboard', 'sales', 'purchases', 'returns', 'compensations',
   'documents', 'customers', 'suppliers', 'parties', 'items', 'item', 'payments', 'accounts', 'cheques', 'expenses']);
 let pendingRemoteView;
 let pendingSettingsRefresh = false;
@@ -415,6 +421,10 @@ function applySettings(settings) {
 export async function reloadSettings() {
   state.settings = await state.store.settings();
   applySettings(state.settings);
+  // Views read settings from the router context (the launcher's brand,
+  // division names and cheque mode): replacing only state.settings left
+  // home showing the boot-time snapshot until a full reload.
+  if (routerBaseContext) routerBaseContext.settings = state.settings;
   return state.settings;
 }
 

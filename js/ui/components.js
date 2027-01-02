@@ -711,12 +711,98 @@ function calendarPickerButton({ type, value, label, disabled, onPick }) {
 }
 
 /**
+ * Month text as the owner types it: '06/2027', '6/2027' and the short
+ * '06/27' (clear intent, 20xx) all mean 2027-06. Ambiguous scraps
+ * ('06/7', '06/202') and impossible months return null so the field can
+ * refuse them visibly instead of saving an empty expiry in silence.
+ */
+export function parseMonthText(text) {
+  const clean = toWesternDigits(String(text || '')).trim();
+  const match = /^(\d{1,2})\/(\d{2}|\d{4})$/.exec(clean) || /^(\d{2})(\d{4})$/.exec(clean);
+  if (!match) return null;
+  const month = Number(match[1]);
+  const year = match[2].length === 2 ? 2000 + Number(match[2]) : Number(match[2]);
+  if (month < 1 || month > 12 || year < 1900 || year > 2200) return null;
+  return `${year}-${String(month).padStart(2, '0')}`;
+}
+
+/**
+ * Typed date text: '28/12/2026', '1/2/2027' and '01/02/27' are real dates;
+ * '31/02/2027' is not a day that exists and returns null.
+ */
+export function parseTypedDateText(text) {
+  const clean = toWesternDigits(String(text || '')).trim();
+  const match = /^(\d{1,2})\/(\d{1,2})\/(\d{2}|\d{4})$/.exec(clean);
+  if (!match) return parseDateText(clean);
+  const day = match[1].padStart(2, '0');
+  const month = match[2].padStart(2, '0');
+  const year = match[3].length === 2 ? String(2000 + Number(match[3])) : match[3];
+  return parseDateText(`${day}/${month}/${year}`);
+}
+
+function markDateInvalid(input, message) {
+  if (message) {
+    input.classList.add('input--error');
+    input.dataset.dateInvalid = message;
+    if (input.setAttribute) input.setAttribute('aria-invalid', 'true');
+    if (input.setCustomValidity) input.setCustomValidity(message);
+  } else {
+    input.classList.remove('input--error');
+    delete input.dataset.dateInvalid;
+    if (input.removeAttribute) input.removeAttribute('aria-invalid');
+    if (input.setCustomValidity) input.setCustomValidity('');
+  }
+}
+
+/**
+ * A non-empty date/month the field cannot read must never reach a save:
+ * the draft behind it holds null, so saving would store an empty expiry /
+ * due date under a green «تم الحفظ». The guard runs in the capture phase
+ * on sheet primary buttons, first letting every date field normalize a
+ * short form it can read ('06/27' -> '06/2027'), then refusing the click
+ * with the reason beside the button when one is still unreadable.
+ */
+let dateSaveGuardInstalled = false;
+function installDateSaveGuard() {
+  if (dateSaveGuardInstalled || typeof document === 'undefined') return;
+  dateSaveGuardInstalled = true;
+  document.addEventListener('click', (event) => {
+    const button = event.target && event.target.closest
+      ? event.target.closest('.sheet__footer .button--primary') : null;
+    if (!button) return;
+    const sheet = button.closest('.sheet');
+    if (!sheet) return;
+    // Only fields actually on screen can block: a hidden section's date
+    // (another payment method, another division) is not being saved.
+    const fields = [...sheet.querySelectorAll('input[data-date-field]')]
+      .filter((field) => !field.disabled && field.getClientRects().length > 0);
+    for (const field of fields) {
+      if (field.__validateDateField) field.__validateDateField();
+    }
+    const invalid = fields.find((field) => field.dataset.dateInvalid);
+    if (!invalid) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const message = invalid.dataset.dateInvalid;
+    const errorNode = sheet.querySelector('.sheet__save-error');
+    if (errorNode) {
+      errorNode.textContent = message;
+      errorNode.hidden = false;
+    }
+    toast(message, { tone: 'danger', duration: 6000 });
+    if (invalid.scrollIntoView) invalid.scrollIntoView({ block: 'center' });
+    if (invalid.focus) invalid.focus();
+  }, true);
+}
+
+/**
  * Controlled date field: shown and typed as dd/mm/yyyy (accepts Arabic-Indic
  * digits, validates the calendar date, hands back an ISO date or null), with a
  * square calendar button beside it that picks the date from the native
  * calendar. Stored values stay ISO exactly as before.
  */
 export function dateInput({ value, onChange, id, placeholder, onEnter, disabled, allowClear }) {
+  installDateSaveGuard();
   const input = el('input', {
     class: 'input input--date',
     type: 'text',
@@ -728,7 +814,66 @@ export function dateInput({ value, onChange, id, placeholder, onEnter, disabled,
     value: value ? dateTextFromIso(value) : '',
     disabled,
   });
+  input.dataset.dateField = 'date';
   let lastIso = value || '';
+  let pendingClear = false;
+  const invalidMessage = () => `${t('validation.dateInvalid')}: ${t('common.datePlaceholder')} (28/12/2026)`;
+  const emit = (text, extra = {}) => {
+    const iso = parseTypedDateText(text);
+    const clean = digitsOnly(text, 8);
+    // Compare in one shape: iso is null while typing a partial date and
+    // lastIso is '', so `iso !== lastIso` fired onChange(null) on EVERY
+    // keystroke (F-18). A partial date now reports null once, when the
+    // previous complete value is actually lost — flagged partial, so a
+    // caller that re-renders around the field can leave the typing alone
+    // instead of rebuilding (and unfocusing) the field on the first
+    // Backspace. An emptied field reports cleared on blur (see below).
+    const nextIso = iso || '';
+    if (nextIso !== lastIso) {
+      lastIso = nextIso;
+      fire();
+    } else if (extra.force) {
+      // The clear applied on blur/picker must reach the caller even when
+      // the partial typing already reported null once.
+      fire();
+    }
+    function fire() {
+      if (onChange) {
+        onChange(iso, {
+          partial: !iso && clean.length > 0,
+          cleared: !iso && clean.length === 0,
+          ...extra,
+          force: undefined,
+        });
+      }
+    }
+    picker.native.value = lastIso;
+    return iso;
+  };
+  const validate = () => {
+    if (disabled) return true;
+    if (input.value.trim() === '') {
+      if (allowClear) {
+        markDateInvalid(input, null);
+        if (pendingClear || lastIso) emit('', { cleared: true, blur: true, force: true });
+        pendingClear = false;
+        return true;
+      }
+      markDateInvalid(input, `${t('validation.dateRequired')}: ${t('common.datePlaceholder')} (28/12/2026)`);
+      return false;
+    }
+    const iso = parseTypedDateText(input.value);
+    if (!iso) {
+      markDateInvalid(input, invalidMessage());
+      return false;
+    }
+    markDateInvalid(input, null);
+    pendingClear = false;
+    input.value = dateTextFromIso(iso);
+    emit(input.value, { blur: true });
+    return true;
+  };
+  input.__validateDateField = validate;
   const picker = calendarPickerButton({
     type: 'date',
     value: lastIso,
@@ -736,54 +881,50 @@ export function dateInput({ value, onChange, id, placeholder, onEnter, disabled,
     disabled,
     onPick: (iso) => {
       input.value = iso ? dateTextFromIso(iso) : '';
-      input.classList.remove('input--error');
-      emit(input.value);
-      if (!iso && allowClear) emit('');
+      markDateInvalid(input, null);
+      pendingClear = false;
+      emit(input.value, { picker: true, cleared: !iso, force: !iso });
     },
   });
-  const emit = (text) => {
-    const clean = digitsOnly(text, 8);
-    const iso = parseDateText(groupDateDigits(clean));
-    // Compare in one shape: iso is null while typing a partial date and
-    // lastIso is '', so `iso !== lastIso` fired onChange(null) on EVERY
-    // keystroke (F-18). A partial date now reports null once, when the
-    // previous complete value is actually lost — flagged partial, so a
-    // caller that re-renders around the field can leave the typing alone
-    // instead of rebuilding (and unfocusing) the field on the first
-    // Backspace. An emptied field reports cleared instead.
-    const nextIso = iso || '';
-    if (nextIso !== lastIso) {
-      lastIso = nextIso;
-      if (onChange) onChange(iso, { partial: !iso && clean.length > 0, cleared: !iso && clean.length === 0 });
-    }
-    picker.native.value = lastIso;
-    return iso;
-  };
   input.addEventListener('focus', () => input.select());
   input.addEventListener('input', () => {
-    const clean = digitsOnly(input.value, 8);
-    const formatted = groupDateDigits(clean);
-    input.value = formatDigits(formatted);
-    input.classList.remove('input--error');
-    emit(input.value);
-  });
-  input.addEventListener('blur', () => {
+    const raw = toWesternDigits(input.value);
+    if (raw.includes('/')) {
+      // The owner typed the slashes herself ('1/2/2027'): keep her grouping,
+      // only strip junk and cap each part, or digitsOnly would regroup
+      // '1/2/2027' into the impossible '12/20/27' and drop the date.
+      const parts = raw.replace(/[^0-9/]/g, '').split('/').slice(0, 3)
+        .map((part, index) => part.slice(0, index === 2 ? 4 : 2));
+      input.value = formatDigits(parts.join('/'));
+    } else {
+      input.value = formatDigits(groupDateDigits(digitsOnly(input.value, 8)));
+    }
     if (input.value.trim() === '') {
-      input.classList.remove('input--error');
-      if (allowClear) emit('');
+      // Mid-edit clear (select-all + Backspace): do not report it yet, or a
+      // caller that re-renders on change rebuilds the field, closes the
+      // keyboard and brings the old date back. Blur (or the save guard)
+      // applies the clear; a deliberate clear of an optional field stands.
+      pendingClear = true;
+      markDateInvalid(input, null);
       return;
     }
-    input.classList.toggle('input--error', !parseDateText(input.value));
+    pendingClear = false;
+    const complete = /^\d{1,2}\/\d{1,2}\/(\d{2}|\d{4})$/.test(toWesternDigits(input.value));
+    markDateInvalid(input, complete && !parseTypedDateText(input.value) ? invalidMessage() : null);
+    emit(input.value);
   });
+  input.addEventListener('blur', () => { validate(); });
   input.addEventListener('keydown', (event) => {
     if (event.key === 'Enter' && onEnter) {
       event.preventDefault();
-      onEnter();
+      if (validate()) onEnter();
     }
   });
   const wrapper = el('span', { class: 'date-field' }, input, picker.button);
   wrapper.setIsoValue = (next) => {
     lastIso = next || '';
+    pendingClear = false;
+    markDateInvalid(input, null);
     input.value = next ? dateTextFromIso(next) : '';
     picker.native.value = lastIso;
   };
@@ -792,6 +933,7 @@ export function dateInput({ value, onChange, id, placeholder, onEnter, disabled,
 
 /** Month field shown as mm/yyyy and stored as 'YYYY-MM', with a calendar button. */
 export function monthInput({ value, onChange, id, placeholder }) {
+  installDateSaveGuard();
   const iso = String(value || '');
   const initial = /^\d{4}-\d{2}$/.test(iso) ? `${iso.slice(5, 7)}/${iso.slice(0, 4)}` : '';
   const input = el('input', {
@@ -804,21 +946,43 @@ export function monthInput({ value, onChange, id, placeholder }) {
     placeholder: placeholder || t('common.monthPlaceholder'),
     value: initial ? formatDigits(initial) : '',
   });
+  input.dataset.dateField = 'month';
   let lastMonth = /^\d{4}-\d{2}$/.test(iso) ? iso : '';
+  const invalidMessage = `${t('documents.expiryMonth')}: ${t('validation.dateInvalid')} — ${t('common.monthPlaceholder')} (06/2027)`;
   const emitMonth = (next) => {
     const nextValue = next || '';
     if (nextValue === lastMonth) return;
     lastMonth = nextValue;
     onChange(next);
   };
+  const validate = () => {
+    if (input.value.trim() === '') {
+      markDateInvalid(input, null);
+      emitMonth(null);
+      return true;
+    }
+    const month = parseMonthText(input.value);
+    if (!month) {
+      markDateInvalid(input, invalidMessage);
+      return false;
+    }
+    markDateInvalid(input, null);
+    // '06/27' / '6/2027' normalize to the full form on screen too, so what
+    // she sees is exactly what was stored.
+    input.value = formatDigits(`${month.slice(5, 7)}/${month.slice(0, 4)}`);
+    picker.native.value = month;
+    emitMonth(month);
+    return true;
+  };
+  input.__validateDateField = validate;
   const picker = calendarPickerButton({
     type: 'month',
     value: /^\d{4}-\d{2}$/.test(iso) ? iso : '',
     label: t('common.pickMonth'),
     onPick: (picked) => {
+      markDateInvalid(input, null);
       if (/^\d{4}-\d{2}$/.test(picked)) {
         input.value = formatDigits(`${picked.slice(5, 7)}/${picked.slice(0, 4)}`);
-        input.classList.remove('input--error');
         emitMonth(picked);
       } else {
         input.value = '';
@@ -827,17 +991,37 @@ export function monthInput({ value, onChange, id, placeholder }) {
     },
   });
   input.addEventListener('input', () => {
-    const clean = digitsOnly(input.value, 6);
-    const formatted = clean.length <= 2 ? clean : `${clean.slice(0, 2)}/${clean.slice(2)}`;
-    input.value = formatDigits(formatted);
-    const month = Number(clean.slice(0, 2));
-    const year = Number(clean.slice(2, 6));
-    const valid = clean.length === 6 && month >= 1 && month <= 12 && year >= 1900 && year <= 2200;
-    input.classList.toggle('input--error', clean.length === 6 && !valid);
-    const next = valid ? `${year}-${String(month).padStart(2, '0')}` : null;
-    picker.native.value = next || '';
-    emitMonth(next);
+    const raw = toWesternDigits(input.value);
+    if (raw.includes('/')) {
+      const parts = raw.replace(/[^0-9/]/g, '').split('/').slice(0, 2)
+        .map((part, index) => part.slice(0, index === 1 ? 4 : 2));
+      input.value = formatDigits(parts.join('/'));
+    } else {
+      const clean = digitsOnly(input.value, 6);
+      input.value = formatDigits(clean.length <= 2 ? clean : `${clean.slice(0, 2)}/${clean.slice(2)}`);
+    }
+    if (input.value.trim() === '') {
+      markDateInvalid(input, null);
+      picker.native.value = '';
+      emitMonth(null);
+      return;
+    }
+    const month = parseMonthText(input.value);
+    const yearPart = (toWesternDigits(input.value).split('/')[1] || '');
+    if (month && yearPart.length === 4) {
+      // A full month/year is unambiguous: report it as she types. A short
+      // '06/27' waits for blur/save normalization, because she may still be
+      // on her way to '06/2027' and 2020 must never land in the draft.
+      markDateInvalid(input, null);
+      picker.native.value = month;
+      emitMonth(month);
+    } else if (!month && yearPart.length >= 2 && /^\d{1,2}\/\d{2}(\d{2})?$/.test(toWesternDigits(input.value))) {
+      markDateInvalid(input, invalidMessage);
+    } else {
+      markDateInvalid(input, null);
+    }
   });
+  input.addEventListener('blur', () => { validate(); });
   return el('span', { class: 'date-field' }, input, picker.button);
 }
 

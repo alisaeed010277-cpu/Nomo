@@ -12,8 +12,9 @@ import { downloadText, buildBackupFile, backupFileName } from '../../backup.js';
 import { SYNCED_STORES, SCHEMA_VERSION } from '../../db.js';
 import { today, date as fmtDate } from '../format.js';
 import * as api from '../../sync/api.js';
+import { ensureFreshAccess } from '../../sync/ensure-access.js';
 import { apiBase, validateBase, setApiBase } from '../../config/backend.js';
-import { getSession, clearSession, isSignedIn } from '../../auth/session.js';
+import { getSession, clearSession } from '../../auth/session.js';
 import { openSetupFlow, openDeviceLogin, openPairIssue, openPairRedeem } from './login.js';
 import { toast } from '../toast.js';
 import { dateTime, digits } from '../format.js';
@@ -193,8 +194,14 @@ export async function render(ctx) {
   // to: a configured apiBase (custom domain included) must not hide the
   // button. Only a missing address hides it — there is nowhere to issue
   // the code from.
-  if (session.role === 'owner' && isSignedIn() && apiBase()) {
-    actionRows.appendChild(listRow({ title: t('sync.pairNew'), subtitle: t('sync.pairShowHint'), onClick: () => openPairIssue(session) }));
+  // An expired access token must not hide this button: the device renews
+  // silently, so renew first and hand the pair sheet the fresh session.
+  if (session.role === 'owner' && session.token && apiBase()) {
+    actionRows.appendChild(listRow({ title: t('sync.pairNew'), subtitle: t('sync.pairShowHint'), onClick: async () => {
+      let fresh = session;
+      try { fresh = await ensureFreshAccess(store.db); } catch { /* the sheet shows the honest error */ }
+      openPairIssue(fresh);
+    } }));
   }
   actionRows.appendChild(listRow({ title: t('sync.now'), subtitle: t('sync.nowHint'), onClick: async () => { await app.syncNow(); ctx.rerender(); } }));
   actionRows.appendChild(listRow({
@@ -360,7 +367,7 @@ async function exportServerCopy(ctx) {
   try {
     const session = getSession();
     if (!session || !session.token) throw new Error('login-required');
-    const payload = await api.exportAll(session.token);
+    const payload = await api.exportAll((await ensureFreshAccess(ctx.store.db)).token);
     const name = `nomo-server-export-${today()}.json`;
     downloadText(name, JSON.stringify(payload));
     await ctx.store.setMeta('lastServerExportAt', new Date().toISOString());

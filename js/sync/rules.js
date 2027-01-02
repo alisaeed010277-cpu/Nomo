@@ -34,8 +34,10 @@ export const SYNC_LIMITS = {
   protocolVersion: 5,
   maxChangesPerPush: 200,
   maxPushBytes: 1048576,
-  maxPullLimit: 500,
-  defaultPullLimit: 200,
+  // CPU-safe page caps (free-tier 10ms): the client follows hasMore/nextSeq,
+  // so a smaller page only costs one more request, never correctness.
+  maxPullLimit: 200,
+  defaultPullLimit: 100,
   clockSkewMs: 300000,
   tokenTtlSeconds: 86400,
   pinMinLength: 6,

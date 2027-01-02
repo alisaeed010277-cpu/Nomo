@@ -229,6 +229,41 @@ export async function dismissConflicts(conflictIds, token) {
   return request(`${ENDPOINTS.conflicts}/dismiss`, { method: 'POST', body: { ids: conflictIds }, token });
 }
 
+/**
+ * The server export, assembled page by page: one bounded request per page
+ * keeps every request inside the Worker's free-tier CPU budget however big
+ * the book grows, and the assembled payload is the same
+ * nomo-server-export shape the backup importer already accepts. An older
+ * Worker that ignores the paging parameters answers with the whole export
+ * at once — that shape is returned as-is.
+ */
 export async function exportAll(token) {
-  return request(ENDPOINTS.export, { token });
+  const records = [];
+  const counts = {};
+  let cursor = '';
+  let workspaceId = null;
+  for (let page = 0; page < 1000; page += 1) {
+    const query = `?limit=200${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
+    const payload = await request(`${ENDPOINTS.export}${query}`, { token });
+    if (payload.format === 'nomo-server-export') return payload;
+    workspaceId = payload.workspaceId || workspaceId;
+    for (const record of payload.records || []) {
+      records.push(record);
+      counts[record.store] = (counts[record.store] || 0) + 1;
+    }
+    if (!payload.hasMore) break;
+    if (!payload.nextCursor || payload.nextCursor === cursor) {
+      throw new SyncHttpError(0, 'invalid-response');
+    }
+    cursor = payload.nextCursor;
+  }
+  return {
+    format: 'nomo-server-export',
+    formatVersion: 1,
+    workspaceId,
+    createdAt: new Date().toISOString(),
+    records,
+    counts,
+    serverTime: new Date().toISOString(),
+  };
 }

@@ -142,6 +142,17 @@ function isPayloadTooLarge(error) {
     && (error.status === 413 || error.code === 'payload-too-large' || error.code === 'too-many-changes');
 }
 
+/**
+ * A 500/503 on push is how Cloudflare reports Error 1102 (the Worker was
+ * killed over the free-tier CPU budget) — the batch itself was too heavy.
+ * Retrying the same size forever never drains; halving like a 413 does.
+ * A single record that still 500s is NOT rejected: it stays queued and the
+ * normal backoff retries it, because a server fault is not the record's.
+ */
+function isServerCpuFailure(error) {
+  return error instanceof api.SyncHttpError && (error.status === 500 || error.status === 503);
+}
+
 function isOnline() {
   if (typeof navigator === 'undefined') return true;
   return navigator.onLine !== false;
@@ -1545,11 +1556,12 @@ export function createSyncEngine({ store, db, getSession, statusStore, mode = 'r
           }, session.token);
           break;
         } catch (error) {
-          if (!isPayloadTooLarge(error)) throw error;
+          if (!isPayloadTooLarge(error) && !isServerCpuFailure(error)) throw error;
           if (attempt.length > 1) {
             attempt = attempt.slice(0, Math.ceil(attempt.length / 2));
             continue;
           }
+          if (isServerCpuFailure(error)) throw error;
           // A settings record refused for size needs the same repair repull
           // as any other settings rejection, or the refused local settings
           // stay on screen past the cursor. Flag first, then the row. A

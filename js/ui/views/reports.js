@@ -115,11 +115,11 @@ export function normalizeChequesReport(report, payments = []) {
   const totals = { ...(report.totals || {}) };
   const nested = [totals.totalsByDirection, report.meta && report.meta.totalsByDirection,
     report.meta && report.meta.totals];
-  let amountIn = splitTotalValue(totals, ['amountIn', 'inAmount', 'incoming', 'received', 'in']);
-  let amountOut = splitTotalValue(totals, ['amountOut', 'outAmount', 'outgoing', 'issued', 'out']);
+  let amountIn = splitTotalValue(totals, ['amountIn', 'inAmount', 'inflow', 'incoming', 'received', 'in']);
+  let amountOut = splitTotalValue(totals, ['amountOut', 'outAmount', 'outflow', 'outgoing', 'issued', 'out']);
   for (const source of nested) {
-    if (amountIn === undefined) amountIn = splitTotalValue(source, ['amountIn', 'inAmount', 'incoming', 'received', 'in']);
-    if (amountOut === undefined) amountOut = splitTotalValue(source, ['amountOut', 'outAmount', 'outgoing', 'issued', 'out']);
+    if (amountIn === undefined) amountIn = splitTotalValue(source, ['amountIn', 'inAmount', 'inflow', 'incoming', 'received', 'in']);
+    if (amountOut === undefined) amountOut = splitTotalValue(source, ['amountOut', 'outAmount', 'outflow', 'outgoing', 'issued', 'out']);
   }
   if ((amountIn === undefined || amountOut === undefined) && rows.some((row) => row.direction)) {
     let computedIn = 0;
@@ -146,9 +146,30 @@ function chequeSplitTotals(report) {
   const totals = report && report.totals;
   if (!totals || totals.amountIn === undefined || totals.amountOut === undefined) return null;
   return [
-    { label: t('round61.totalIn'), direction: t('round61.in'), amount: totals.amountIn },
-    { label: t('round61.totalOut'), direction: t('round61.out'), amount: totals.amountOut },
+    { label: t('round61.totalIn'), direction: t('round61.in'), code: 'in', amount: totals.amountIn },
+    { label: t('round61.totalOut'), direction: t('round61.out'), code: 'out', amount: totals.amountOut },
   ];
+}
+
+/** Split cheque totals as Excel footer cells: وارد lands in the inflow
+ * column and صادر in the outflow column, never a copy in «المبلغ» that a
+ * column sum would count twice. Amounts leave as pounds, like every cell. */
+export function chequeSplitExportCells(report) {
+  const split = chequeSplitTotals(report);
+  if (!split) return null;
+  return split.map((line) => report.columns.map((column, index) => {
+    if (index === 0) return { value: line.label, type: 'text' };
+    if (DIRECTION_KEYS.includes(column.key)) return { value: line.direction, type: 'text' };
+    if (column.key === 'inflow' && line.code === 'in') return { value: Number(line.amount || 0) / 100, type: 'number' };
+    if (column.key === 'outflow' && line.code === 'out') return { value: Number(line.amount || 0) / 100, type: 'number' };
+    // An old-shape report has no inflow/outflow columns: «المبلغ» is the
+    // only money column there, so the split total has nowhere else to go.
+    if (column.key === 'amount'
+      && !report.columns.some((entry) => entry.key === 'inflow' || entry.key === 'outflow')) {
+      return { value: Number(line.amount || 0) / 100, type: 'number' };
+    }
+    return '';
+  }));
 }
 
 export async function render(ctx) {
@@ -380,7 +401,7 @@ export async function render(ctx) {
             control: dateInput({
               value: r2.from, allowClear: true,
               onChange: (value, meta) => {
-                if (meta && meta.partial) return; // still typing: never rebuild the field
+                if (meta && (meta.partial || (meta.cleared && !meta.blur && !meta.picker))) return; // still typing/clearing: never rebuild the field
                 state.supplierFrom = value || ''; renderBody();
               },
             }),
@@ -390,7 +411,7 @@ export async function render(ctx) {
             control: dateInput({
               value: r2.to, allowClear: true,
               onChange: (value, meta) => {
-                if (meta && meta.partial) return;
+                if (meta && (meta.partial || (meta.cleared && !meta.blur && !meta.picker))) return;
                 state.supplierTo = value || ''; renderBody();
               },
             }),
@@ -687,27 +708,22 @@ export async function render(ctx) {
             })
             : null,
         };
+        // Totals/summary live in footerRows, BELOW the autoFilter range:
+        // pushed into sheet.rows they were filtered and summed as if they
+        // were data, counting every cheque/item movement twice.
+        sheet.footerRows = [];
         // Item-history summary under the rows: the label (with the base unit)
         // in the date column, then the quantity and the money as real
         // numbers the client can sum and check, like every other figure.
         if (report.meta && report.meta.summary) {
           for (const line of report.meta.summary) {
-            sheet.rows.push(summaryExcelRow(report.columns, line, t(line.labelKey)));
+            sheet.footerRows.push(summaryExcelRow(report.columns, line, t(line.labelKey)));
           }
         }
-        // H2: «إجمالي الوارد» / «إجمالي الصادر» as their own rows: the label
-        // forced text in the date column (H17), the amount a real number.
-        const split = chequeSplitTotals(report);
-        if (split) {
-          for (const line of split) {
-            sheet.rows.push(report.columns.map((column, index) => {
-              if (index === 0) return { value: line.label, type: 'text' };
-              if (DIRECTION_KEYS.includes(column.key)) return { value: line.direction, type: 'text' };
-              if (column.key === 'amount') return { value: Number(line.amount || 0) / 100, type: 'number' };
-              return '';
-            }));
-          }
-        }
+        // H2: «إجمالي الوارد» / «إجمالي الصادر» as their own footer rows,
+        // each in its inflow/outflow column.
+        const splitCells = chequeSplitExportCells(report);
+        if (splitCells) sheet.footerRows.push(...splitCells);
         return buildWorkbook({ sheets: [sheet], title });
       },
     });
@@ -810,7 +826,8 @@ export async function render(ctx) {
           control: dateInput({
             value: state.from,
             allowClear: true,
-            onChange: (value) => {
+            onChange: (value, meta) => {
+              if (meta && (meta.partial || (meta.cleared && !meta.blur && !meta.picker))) return;
               state.from = value || '';
               refreshPeriodSummary();
               renderBody();
@@ -822,7 +839,8 @@ export async function render(ctx) {
           control: dateInput({
             value: state.to,
             allowClear: true,
-            onChange: (value) => {
+            onChange: (value, meta) => {
+              if (meta && (meta.partial || (meta.cleared && !meta.blur && !meta.picker))) return;
               state.to = value || '';
               refreshPeriodSummary();
               renderBody();
@@ -874,12 +892,23 @@ function exportCsv(report, filename, heading = '') {
   // under the same label as print and Excel. H2: cheques end with two rows,
   // «إجمالي الوارد» and «إجمالي الصادر», never their combined sum.
   const split = chequeSplitTotals(report);
+  const hasSummary = Boolean(report.meta && report.meta.summary && report.meta.summary.length);
+  if (split || hasSummary || (report.totals && Object.keys(report.totals).length)) {
+    // A blank line ends the data block: opened in Excel, the totals below
+    // are not swept into the filter/sum range of the rows above them.
+    lines.push('');
+  }
   if (split) {
     for (const line of split) {
       lines.push(report.columns.map((column, index) => {
         if (index === 0) return csvText(line.label);
         if (DIRECTION_KEYS.includes(column.key)) return csvText(line.direction);
-        if (column.key === 'amount') return csvCell(column, line.amount);
+        if (column.key === 'inflow' && line.direction === t('round61.in')) return csvCell(column, line.amount);
+        if (column.key === 'outflow' && line.direction === t('round61.out')) return csvCell(column, line.amount);
+        if (column.key === 'amount'
+          && !report.columns.some((entry) => entry.key === 'inflow' || entry.key === 'outflow')) {
+          return csvCell(column, line.amount);
+        }
         return '';
       }).join(','));
     }

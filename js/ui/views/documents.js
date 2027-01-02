@@ -191,7 +191,11 @@ export async function renderList(ctx, { types, listKey = 'sales' }) {
         }
         if (column.key === 'remaining') {
           const totals = computeDocumentTotals(document);
-          const remaining = totals.total - Math.trunc(document.paidNow || 0) - (allocatedByDoc.get(document.id) || 0) - (linkedCreditByDoc.get(document.id) || 0);
+          // linkedCreditByDoc is the return credit APPLIED to this invoice
+          // (its own linked return capped at what it owes, plus any excess
+          // carried from an earlier paid invoice); floored at zero so an
+          // overpaid invoice never reads a negative remaining.
+          const remaining = Math.max(0, totals.total - Math.trunc(document.paidNow || 0) - (allocatedByDoc.get(document.id) || 0) - (linkedCreditByDoc.get(document.id) || 0));
           if (remaining <= 0) return chip(t('documents.paid'), 'positive');
           // A return/compensation remainder is credit owed TO the party,
           // not a debt: never the red debt badge.
@@ -285,7 +289,10 @@ export async function renderList(ctx, { types, listKey = 'sales' }) {
               const party = partyById.get(document.partyId);
               const totals = totalsOf(document);
               const paidNow = Math.trunc(document.paidNow || 0);
-              const remaining = totals.total - paidNow - (allocatedByDoc.get(document.id) || 0) - (linkedCreditByDoc.get(document.id) || 0);
+              // Floored: settled (total − remaining) must never exceed the
+              // invoice total, and one party's negative must never net
+              // against another party's debt in the totals row below.
+              const remaining = Math.max(0, totals.total - paidNow - (allocatedByDoc.get(document.id) || 0) - (linkedCreditByDoc.get(document.id) || 0));
               return [
                 document.number,
                 document.date,
@@ -301,7 +308,7 @@ export async function renderList(ctx, { types, listKey = 'sales' }) {
               const cells = all.map((document) => {
                 const totals = totalsOf(document);
                 const paidNow = Math.trunc(document.paidNow || 0);
-                const remaining = totals.total - paidNow - (allocatedByDoc.get(document.id) || 0) - (linkedCreditByDoc.get(document.id) || 0);
+                const remaining = Math.max(0, totals.total - paidNow - (allocatedByDoc.get(document.id) || 0) - (linkedCreditByDoc.get(document.id) || 0));
                 return [totals.total, paidNow, totals.total - remaining, remaining];
               });
               const sum = (index) => cells.reduce((acc, row) => acc + row[index], 0);
@@ -1366,17 +1373,26 @@ export async function renderDetail(ctx) {
   // the same three terms the printed invoice shows, in the same order, from the same function
   if (single.allocated) infoCells.push(infoCell(t('documents.paidByVouchers'), money(single.allocated)));
   infoCells.push(
-    infoCell(t('documents.remaining'), money(single.remaining)),
+    infoCell(t('documents.remaining'), money(Math.max(0, single.remaining))),
     infoCell(t('common.total'), money(totals.total)));
   // Return credit beside the invoice, display only: linked returns net against
   // this invoice on paper; unallocated ones already reduce the party balance,
   // so naming them stops «المتبقي» reading higher than what is actually owed.
+  // The net reads the credit APPLIED to this invoice — its own linked
+  // return capped at what it owes, plus excess carried from an earlier
+  // paid invoice — and never goes negative: a paid invoice with a 4,000
+  // linked return nets to 0 here (the 4,000 covers the next invoice),
+  // not −4,000.
   const returnCredit = documentReturnCredit(document, dataset.documents, dataset.payments,
     { chequeBalanceAt: settings.private.chequeBalanceAt });
-  if (returnCredit.linked) {
-    infoCells.push(
-      infoCell(t('documents.linkedReturns'), money(returnCredit.linked)),
-      infoCell(t('documents.netAfterLinkedReturns'), money(single.remaining - returnCredit.linked)));
+  const appliedReturnCredit = linkedReturnCreditByDocument(dataset.documents, dataset.payments,
+    { chequeBalanceAt: settings.private.chequeBalanceAt }).get(document.id) || 0;
+  if (returnCredit.linked || appliedReturnCredit) {
+    if (returnCredit.linked) {
+      infoCells.push(infoCell(t('documents.linkedReturns'), money(returnCredit.linked)));
+    }
+    infoCells.push(infoCell(t('documents.netAfterLinkedReturns'),
+      money(Math.max(0, single.remaining - appliedReturnCredit))));
   }
   if (returnCredit.unallocated) {
     infoCells.push(infoCell(
@@ -1496,8 +1512,16 @@ export async function previewDocument(ctx, document, party) {
     settings,
     balance,
     allocated: documentRemaining(document, dataset.payments, { chequeBalanceAt: settings.private.chequeBalanceAt }).allocated,
-    returnCredit: documentReturnCredit(document, dataset.documents, dataset.payments,
-      { chequeBalanceAt: settings.private.chequeBalanceAt }),
+    // Print reads the credit APPLIED to this invoice (excess from a paid
+    // invoice's linked return covers the next one), never the raw linked
+    // sum — otherwise a paid invoice prints a negative net and the next
+    // invoice prints a phantom remaining with no return in sight.
+    returnCredit: {
+      ...documentReturnCredit(document, dataset.documents, dataset.payments,
+        { chequeBalanceAt: settings.private.chequeBalanceAt }),
+      linked: linkedReturnCreditByDocument(dataset.documents, dataset.payments,
+        { chequeBalanceAt: settings.private.chequeBalanceAt }).get(document.id) || 0,
+    },
     creatorName: userNames[document.createdBy] || '',
   });
   return openDocumentPreview({

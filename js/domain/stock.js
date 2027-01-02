@@ -371,9 +371,20 @@ function lineCost(item, state, line, document, baseQty3, context) {
     if (state.creditApplied > 0 && state.qty3 > 0) {
       return { costMilli: state.costMilli, provisional: state.provisional };
     }
-    const sourceLine = findSourceLine(context.documents.get(document.sourceDocumentId), line);
+    const sourceRecord = context.documents.get(document.sourceDocumentId);
+    const sourceLine = findSourceLine(sourceRecord, line);
     if (sourceLine && sourceLine.costMilli !== undefined) {
-      return { costMilli: sourceLine.costMilli, provisional: sourceLine.provisionalCost === true };
+      return {
+        costMilli: sourceLine.costMilli,
+        provisional: sourceLine.provisionalCost === true,
+        // Priced from its own purchase batch: the caller may let it leave
+        // at that batch cost instead of the shelf average (see replay).
+        sourceCost: true,
+        sourceOrder: sourceRecord ? sourceRecord.order : 0,
+        sourceLineIndex: sourceLine.index,
+        sourceBaseQty3: sourceLine.baseQty3,
+        sourceShortfallVariance: sourceLine.shortfallVariance || 0,
+      };
     }
   }
   if (effect < 0 && state.qty3 <= 0) {
@@ -658,6 +669,20 @@ export function replayStock({ documents, items }) {
   // first one left, never re-read the allocation from the start and push
   // the earliest expiry past what was bought from it.
   const returnedBySourceLineExpiry = new Map();
+  // Linked purchase returns at batch cost (round 66): a return whose
+  // source batch is still identifiable on the shelf leaves at that
+  // batch's cost, not capped at the weighted-average share — returning
+  // the new 10 @1,000 beside the old 10 @800 otherwise booked 1,000 of
+  // phantom profit and inflated the old stock to 9,000. Identification
+  // is only exact while nothing has averaged the shelf since the source
+  // purchase: any movement other than a purchase or another linked
+  // purchase return (a sale, a compensation, an unlinked return, a sale
+  // return, a discount notice) disturbs it, and the proportional-share
+  // cap stands from then on (the H7 readings). Cumulative linked
+  // returns per source line are tracked so a return beyond the source
+  // quantity never claims batch cost for goods that were never in it.
+  const disturbedAtOrderByItem = new Map();
+  const linkedReturnedQtyBySourceLine = new Map();
   const ordered = sortDocuments((documents || []).filter((document) => document
     && !document.deletedAt && document.status !== 'draft'));
   const context = { documents: new Map(), itemMap };
@@ -929,12 +954,46 @@ export function replayStock({ documents, items }) {
         docRecord.totalCost += costPiasters;
         docRecord.cogsAdjustment += shortfallVariance;
         itemState.lastMovementDate = document.date;
+        // A plain purchase adds its own batch and disturbs nothing; a
+        // sale return re-entering, or a receipt settling a shortfall at
+        // a variance, means shelf value is no longer the sum of batches.
+        if (document.type !== 'purchase' || shortfallVariance !== 0) {
+          disturbedAtOrderByItem.set(item.id, replayOrder);
+        }
         continue;
       }
       if (effect < 0) {
         if (costInfo.provisional === true) itemState.provisional = true;
         costPiasters = costFor(baseQty3, costInfo.costMilli);
-        if (itemState.qty3 > 0 && baseQty3 > 0 && baseQty3 <= itemState.qty3) {
+        // Batch-cost identification (round 66): the linked return's own
+        // batch is still on the shelf untouched — no averaging movement
+        // since its purchase, cumulative returns within the source
+        // quantity, and the source receipt itself settled no shortfall.
+        // Then shelf value is still the sum of its batches, so the return
+        // leaves at its batch cost (capped only at the whole shelf value,
+        // never driving the remainder negative) and what stays is worth
+        // exactly the other batches: 10@800 + 10@1,000 returning the new
+        // 10 leaves 8,000 and books no gain at a 1,000 refund.
+        let batchCostApplied = false;
+        if (document.type === 'purchaseReturn' && costInfo.sourceCost
+          && itemState.qty3 > 0 && baseQty3 > 0 && baseQty3 <= itemState.qty3
+          && !costInfo.sourceShortfallVariance
+          && (disturbedAtOrderByItem.get(item.id) || 0) <= (costInfo.sourceOrder || 0)) {
+          const sourceKey = [document.sourceDocumentId, item.id, costInfo.sourceLineIndex].join('\u0000');
+          const alreadyReturned = linkedReturnedQtyBySourceLine.get(sourceKey) || 0;
+          if (alreadyReturned + baseQty3 <= (costInfo.sourceBaseQty3 || 0)) {
+            batchCostApplied = true;
+            costPiasters = Math.min(costPiasters, Math.max(0, itemState.valuePiasters));
+            if (baseQty3 === itemState.qty3) costPiasters = itemState.valuePiasters;
+            costInfo.costMilli = mulDivRoundHalfUp(costPiasters, 1000000, baseQty3);
+          }
+        }
+        if (document.type === 'purchaseReturn' && costInfo.sourceCost) {
+          const sourceKey = [document.sourceDocumentId, item.id, costInfo.sourceLineIndex].join('\u0000');
+          linkedReturnedQtyBySourceLine.set(sourceKey,
+            (linkedReturnedQtyBySourceLine.get(sourceKey) || 0) + baseQty3);
+        }
+        if (!batchCostApplied && itemState.qty3 > 0 && baseQty3 > 0 && baseQty3 <= itemState.qty3) {
           // Goods leaving a weighted-average shelf never carry out more
           // than their proportional share of the shelf's value, and the
           // last units carry the whole remaining value. A linked purchase
@@ -1005,6 +1064,10 @@ export function replayStock({ documents, items }) {
         });
         docRecord.totalCost += costPiasters;
         itemState.lastMovementDate = document.date;
+        // Anything leaving at the average (or a linked return that fell
+        // back to it) averages the shelf: later linked returns can no
+        // longer claim an untouched batch.
+        if (!batchCostApplied) disturbedAtOrderByItem.set(item.id, replayOrder);
         continue;
       }
       // purchaseCredit: no quantity movement. The applied discount is spread
@@ -1050,6 +1113,8 @@ export function replayStock({ documents, items }) {
         creditStockValueBefore: stockValueBefore,
       });
       docRecord.totalCost -= cogsReduction;
+      // The notice lowered shelf value below the sum of its batches.
+      disturbedAtOrderByItem.set(item.id, replayOrder);
     }
     docCosts.set(document.id, docRecord);
   }

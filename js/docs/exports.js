@@ -90,7 +90,53 @@ export function summaryCsvRow(columns, line, label) {
   return cells;
 }
 
+/**
+ * Invoice-list export guard: a displayed «المتبقي» never goes below zero.
+ * A linked return on a paid invoice left remaining -4,000 (and «المسدد»
+ * 14,000 on a 10,000 invoice) in Excel, and the totals row netted that
+ * customer's credit against another customer's 4,000 debt. Rows clamp at
+ * zero, settled caps at the invoice total, and the totals are re-summed
+ * from the clamped rows. Other exports (a party's credit balance) keep
+ * their negatives: only a column actually labelled «المتبقي» is touched.
+ */
+export function clampRemainingExport(columns, rows, totals) {
+  const remainingAt = (columns || []).findIndex((column) => column
+    && (column.key === 'remaining' || column.label === t('documents.remaining')));
+  if (remainingAt < 0) return { rows, totals };
+  const settledAt = columns.findIndex((column) => column
+    && (column.key === 'settled' || column.label === t('documents.settled')));
+  const totalAt = columns.findIndex((column) => column
+    && (column.key === 'total' || column.label === t('common.total')));
+  const numeric = (value) => (value && typeof value === 'object' && 'value' in value
+    ? Number(value.value) : Number(value));
+  const clampedRows = (rows || []).map((row) => {
+    const next = [...row];
+    const remaining = numeric(next[remainingAt]);
+    if (Number.isFinite(remaining)) next[remainingAt] = Math.max(0, remaining);
+    if (settledAt >= 0 && totalAt >= 0) {
+      const settled = numeric(next[settledAt]);
+      const total = numeric(next[totalAt]);
+      if (Number.isFinite(settled) && Number.isFinite(total)) {
+        next[settledAt] = Math.min(settled, Math.max(0, total));
+      }
+    }
+    return next;
+  });
+  let clampedTotals = totals;
+  if (totals) {
+    clampedTotals = [...totals];
+    clampedTotals[remainingAt] = clampedRows
+      .reduce((sum, row) => sum + (Number.isFinite(numeric(row[remainingAt])) ? numeric(row[remainingAt]) : 0), 0);
+    if (settledAt >= 0) {
+      clampedTotals[settledAt] = clampedRows
+        .reduce((sum, row) => sum + (Number.isFinite(numeric(row[settledAt])) ? numeric(row[settledAt]) : 0), 0);
+    }
+  }
+  return { rows: clampedRows, totals: clampedTotals };
+}
+
 export function exportExcel({ fileName, title, period, columns, rows, totals, settings }) {
+  ({ rows, totals } = clampRemainingExport(columns, rows, totals));
   const sheet = {
     name: (title || t('reports.document')).slice(0, 31),
     titleBlock: {

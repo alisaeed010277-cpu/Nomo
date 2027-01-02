@@ -44,12 +44,27 @@ export async function render(ctx) {
   // stale categories draft overwrite the other tab silently.)
   const cloneSetting = (value) => (value && typeof value === 'object'
     ? JSON.parse(JSON.stringify(value)) : value);
-  const savePrivate = (patch, baseValues) => store.saveSettings('private', patch, { baseValues });
+  // Every private save reloads the shared settings snapshot: division
+  // names and cheque mode used to save without it, so home and the
+  // division header kept the old values until a full reload.
+  const savePrivate = async (patch, baseValues) => {
+    const saved = await store.saveSettings('private', patch, { baseValues });
+    // The save already landed: a failed snapshot reload must not
+    // report it as a failed save.
+    try { if (ctx.app.reloadSettings) await ctx.app.reloadSettings(); } catch { /* snapshot only */ }
+    return saved;
+  };
   // Group cards (division names, categories, thresholds) merge per
   // sub-field/group/item instead of refusing on the whole object: two
   // tabs editing disjoint names/groups both land, and only a same-leaf
   // clash is refused — with the clashing path named in the error.
-  const savePrivateMerged = (patch, mergeFields) => store.saveSettings('private', patch, { mergeFields });
+  const savePrivateMerged = async (patch, mergeFields) => {
+    const saved = await store.saveSettings('private', patch, { mergeFields });
+    // The save already landed: a failed snapshot reload must not
+    // report it as a failed save.
+    try { if (ctx.app.reloadSettings) await ctx.app.reloadSettings(); } catch { /* snapshot only */ }
+    return saved;
+  };
   const isStaleSave = (error) => Boolean(error && error.code === 'validation.recordChangedElsewhere');
   // Autosave scalar cards (theme, cheque mode, credit days, chicks
   // stock) have no draft to discard: on a same-field clash the exit is

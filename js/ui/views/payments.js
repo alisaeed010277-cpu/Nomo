@@ -3,7 +3,7 @@
 // open invoices. A cheque carries its number, bank and due date and stays pending until
 // it is cleared from the cheques screen.
 
-import { computeAging, autoAllocate, movementHistoricalBalance, paymentKind, paymentSettles, canonicalAllocations } from '../../domain/ledger.js';
+import { computeAging, autoAllocate, openingAllocationReserve, movementHistoricalBalance, paymentKind, paymentSettles, canonicalAllocations } from '../../domain/ledger.js';
 import { filterPayments } from '../../domain/search.js';
 import { exportExcel } from '../../docs/exports.js';
 import { PAYMENT_METHODS, METHOD_ACCOUNT_KINDS, chequeStatusLabelKey } from '../../domain/cheques.js';
@@ -654,7 +654,16 @@ export async function openPaymentSheet(ctx, { division, partyId, direction, role
       renderAllocationSummary();
       return;
     }
-    if (!allocationTouched) draft.allocations = autoAllocate(open, Math.trunc(draft.amount || 0) + Math.trunc(draft.discount || 0));
+    // Oldest first includes the opening balance, which no allocation can
+    // name: reserve its still-open amount (net of credit already standing
+    // on the account) and point only the excess at invoices. Pointing the
+    // whole voucher at a fresh invoice left the opening overdue forever.
+    if (!allocationTouched) {
+      draft.allocations = autoAllocate(
+        open,
+        Math.trunc(draft.amount || 0) + Math.trunc(draft.discount || 0),
+        openingAllocationReserve(aging));
+    }
     if (!orphanAllocations.length) allocationsNode.appendChild(sectionTitle(t('payments.allocate')));
     allocationsNode.appendChild(el('p', { class: 'muted' }, t(allocationTouched ? 'payments.allocateHint' : 'payments.allocateAutoHint')));
     for (const invoice of open) {
@@ -765,9 +774,17 @@ export async function openPaymentSheet(ctx, { division, partyId, direction, role
             if (!draft.partyId) throw new Error(t('validation.partyRequired'));
             const isCheque = draft.method === 'cheque';
             if (!isCheque && !draft.accountId) {
-              // the mistake belongs beside the empty field, not at the top of a long sheet
+              // Beside the empty field AND impossible to miss: the inline
+              // error alone sat far above the allocation rows the user had
+              // scrolled to, so «حفظ» looked frozen. Show the sheet error
+              // (footer + toast, the same pattern as every other save
+              // refusal) and bring the account field back into view.
               accountError = t('validation.accountRequired');
               renderAccount();
+              sheet.showError(accountError);
+              accountNode.scrollIntoView({ behavior: 'smooth', block: 'center' });
+              const focusable = accountNode.querySelector('input, button, select');
+              if (focusable) focusable.focus({ preventScroll: true });
               return;
             }
             if (isCheque && !draft.cheque.dueDate) throw new Error(t('validation.chequeDueDateRequired'));

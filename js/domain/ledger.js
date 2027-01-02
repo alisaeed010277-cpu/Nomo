@@ -677,8 +677,34 @@ export function compareOpenItems(a, b) {
   return 0;
 }
 
-export function autoAllocate(openItems, amount) {
-  let left = Math.max(0, Math.trunc(amount || 0));
+/**
+ * How much of a new auto-allocation must stay unallocated against the
+ * opening balance before any invoice is pointed at. Allocations cannot
+ * name the opening balance as a document, so oldest-first is honoured by
+ * reserving its still-open amount: a 10,000 collection against a 10,000
+ * opening and a fresh 10,000 invoice covers the opening, and pointing it
+ * at the invoice instead left the opening «overdue 91 days» forever while
+ * the party had in fact paid. `standingCredit` is credit already on the
+ * account covering that opening in the aging reading (the caller says
+ * how much of it is not the money being spread right now); it is spent
+ * against the opening items first so the reserve is never taken twice.
+ */
+export function openingAllocationReserve(aging, standingCredit) {
+  let credit = Math.max(0, Math.trunc(
+    standingCredit === undefined ? (aging && aging.creditRemaining) : standingCredit) || 0);
+  let reserve = 0;
+  for (const item of (aging && aging.items) || []) {
+    if (item.kind !== 'opening') continue;
+    const uncovered = Math.max(0, Math.trunc(item.remaining || 0));
+    const covered = Math.min(credit, uncovered);
+    credit -= covered;
+    reserve += uncovered - covered;
+  }
+  return reserve;
+}
+
+export function autoAllocate(openItems, amount, reserve = 0) {
+  let left = Math.max(0, Math.trunc(amount || 0) - Math.max(0, Math.trunc(reserve || 0)));
   const rows = [];
   const ordered = [...(openItems || [])].sort(compareOpenItems);
   for (const item of ordered) {
@@ -739,23 +765,34 @@ export function documentReturnCredit(document, documents, payments, options = {}
 }
 
 /**
- * Linked-return credit per original invoice, for a whole list at once
- * (P1-01): Map(sourceDocumentId -> credit still owed back to the party).
- * The invoice list and its Excel deduct this from «المتبقي» — a fully
+ * Linked-return credit APPLIED per invoice, for a whole list at once
+ * (P1-01): Map(documentId -> credit deducted from that invoice's
+ * «المتبقي»). The invoice list and its Excel deduct this — a fully
  * settled invoice with a linked return read as a red debt before, because
- * only the detail screen netted the return. Same credit definition as
- * documentReturnCredit().linked: return total − refunded now − vouchers
- * pointed at the return, floored at zero; a return whose party/division
- * does not match its source invoice credits nothing.
+ * only the detail screen netted the return. Same raw credit definition
+ * as documentReturnCredit().linked: return total − refunded now −
+ * vouchers pointed at the return, floored at zero; a return whose
+ * party/division does not match its source invoice credits nothing.
+ *
+ * The raw credit is applied to its own invoice only up to what that
+ * invoice still owes (total − paidNow − allocations). Any excess — the
+ * classic case is a return against an invoice already paid in full —
+ * is party credit and carries forward, oldest first, to the same
+ * party's later invoices of the same type and division, each capped at
+ * its own remaining. Before this, the excess stayed trapped on the paid
+ * invoice: it showed remaining −4,000 and «settled 14,000» on a 10,000
+ * invoice while the next invoice showed a red +4,000 forever, although
+ * the party balance was 0. Excess beyond every later invoice stays
+ * unapplied party credit; no invoice here ever reads negative.
  */
 export function linkedReturnCreditByDocument(documents, payments, options = {}) {
   const allocated = options.allocatedMap
     || allocationsByDocument(payments, { ...options, documents: options.documents || documents });
-  const byId = new Map((documents || []).filter(isLiveDocument)
-    .map((document) => [document.id, document]));
-  const map = new Map();
-  for (const row of documents || []) {
-    if (!isLiveDocument(row) || !row.sourceDocumentId) continue;
+  const live = (documents || []).filter(isLiveDocument);
+  const byId = new Map(live.map((document) => [document.id, document]));
+  const rawBySource = new Map();
+  for (const row of live) {
+    if (!row.sourceDocumentId) continue;
     const returnType = row.type === 'saleReturn' ? 'sale'
       : row.type === 'purchaseReturn' ? 'purchase' : null;
     if (!returnType) continue;
@@ -765,7 +802,39 @@ export function linkedReturnCreditByDocument(documents, payments, options = {}) 
     const totals = computeDocumentTotals(row);
     const credit = Math.max(0,
       totals.total - Math.trunc(row.paidNow || 0) - (allocated.get(row.id) || 0));
-    if (credit) map.set(source.id, (map.get(source.id) || 0) + credit);
+    if (credit) rawBySource.set(source.id, (rawBySource.get(source.id) || 0) + credit);
+  }
+  const map = new Map();
+  if (!rawBySource.size) return map;
+  const chronological = (a, b) => compareChronological(a, b) || compareOpenItems(a, b);
+  const invoices = live
+    .filter((document) => document.type === 'sale' || document.type === 'purchase')
+    .sort(chronological);
+  const position = new Map(invoices.map((document, index) => [document.id, index]));
+  const capacityOf = (invoice) => Math.max(0,
+    computeDocumentTotals(invoice).total - Math.trunc(invoice.paidNow || 0)
+    - (allocated.get(invoice.id) || 0) - (map.get(invoice.id) || 0));
+  const sources = [...rawBySource.keys()]
+    .map((id) => byId.get(id))
+    .sort(chronological);
+  for (const source of sources) {
+    let left = rawBySource.get(source.id) || 0;
+    const own = Math.min(left, capacityOf(source));
+    if (own > 0) {
+      map.set(source.id, (map.get(source.id) || 0) + own);
+      left -= own;
+    }
+    if (left <= 0) continue;
+    for (const invoice of invoices) {
+      if (left <= 0) break;
+      if (position.get(invoice.id) <= position.get(source.id)) continue;
+      if (invoice.type !== source.type || invoice.partyId !== source.partyId
+        || invoice.division !== source.division) continue;
+      const take = Math.min(left, capacityOf(invoice));
+      if (take <= 0) continue;
+      map.set(invoice.id, (map.get(invoice.id) || 0) + take);
+      left -= take;
+    }
   }
   return map;
 }
@@ -847,10 +916,23 @@ export function planAllocationRepair({ partyId, role, documents, payments, openi
   // id as the final tiebreak so same-instant vouchers spread deterministically.
   money.sort((a, b) => compareChronological(a, b)
     || (String(a.paymentId) < String(b.paymentId) ? -1 : String(a.paymentId) > String(b.paymentId) ? 1 : 0));
+  // Oldest first includes the opening balance: allocations cannot name
+  // it, so the first money stays unallocated against it and only the
+  // excess is pointed at invoices. Credit already standing on the
+  // account that is NOT this free money (an excess allocation, a
+  // negative opening) already covers the opening in the aging reading,
+  // so it is spent first and the reserve is never taken twice.
+  const freeTotal = money.reduce((sum, payment) => sum + payment.free, 0);
+  const standingCredit = Math.max(0, Math.trunc(aging.creditRemaining || 0) - freeTotal);
+  const openingReserved = Math.min(freeTotal, openingAllocationReserve(aging, standingCredit));
+  let reserveLeft = openingReserved;
   const rows = [];
   let left = 0;
   for (const payment of money) {
     let available = payment.free;
+    const reserved = Math.min(available, reserveLeft);
+    reserveLeft -= reserved;
+    available -= reserved;
     const allocations = [];
     for (const invoice of open) {
       if (available <= 0) break;
@@ -864,8 +946,12 @@ export function planAllocationRepair({ partyId, role, documents, payments, openi
       left += payment.free;
       continue;
     }
-    rows.push({ ...payment, allocations, applied: payment.free - available });
-    left += available;
+    rows.push({
+      ...payment,
+      allocations,
+      applied: allocations.reduce((sum, row) => sum + row.amount, 0),
+    });
+    left += available + reserved;
   }
   return {
     rows,
@@ -873,8 +959,9 @@ export function planAllocationRepair({ partyId, role, documents, payments, openi
     invoiceCount: new Set(rows.flatMap((row) => row.allocations.map((allocation) => allocation.documentId))).size,
     openBefore,
     openAfter: open.reduce((sum, item) => sum + Math.max(0, item.remaining), 0),
-    unallocatedBefore: money.reduce((sum, payment) => sum + payment.free, 0),
+    unallocatedBefore: freeTotal,
     unallocatedAfter: left,
+    openingReserved,
   };
 }
 
@@ -891,6 +978,7 @@ export function planBulkAllocationRepair({ parties, documents, payments, opening
   let unallocatedBefore = 0;
   let unallocatedAfter = 0;
   let totalToApply = 0;
+  let openingReserved = 0;
   const invoiceIds = new Set();
   for (const party of parties || []) {
     for (const role of ['customer', 'supplier']) {
@@ -898,6 +986,9 @@ export function planBulkAllocationRepair({ parties, documents, payments, opening
       // that side of the book moved — not in the preview and not in the write.
       if (typeof allow === 'function' && !allow(party, role)) continue;
       const plan = planAllocationRepair({ partyId: party.id, role, documents, payments, openingBalances, asOf, items }, options);
+      // Counted even when nothing is pointed: money held against an
+      // opening balance is a deliberate outcome of the plan, not a gap.
+      openingReserved += plan.openingReserved || 0;
       if (plan.rows.length === 0) continue;
       rows.push(...plan.rows);
       byParty.push({
@@ -929,6 +1020,7 @@ export function planBulkAllocationRepair({ parties, documents, payments, opening
     openAfter,
     unallocatedBefore,
     unallocatedAfter,
+    openingReserved,
   };
 }
 

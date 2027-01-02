@@ -1181,6 +1181,34 @@
   }
 }
 
+/* Phone sheet forms: a DD/MM/YYYY date in a half-width grid-2 column was
+   clipped ('28/12/20' on 360px: 160px column - 78px picker/padding = 82px
+   for ~101px of digits). The date column gets the wider share and the
+   field compacts (picker, gap, padding, letter-spacing) like the period
+   bar already does; desktop (>=1024px) keeps its layout untouched. */
+@media (max-width: 430px) {
+  .sheet__body .grid-2:has(> :first-child .date-field):not(:has(> :last-child .date-field)) {
+    grid-template-columns: 1.25fr 1fr;
+  }
+
+  .sheet__body .grid-2:has(> :last-child .date-field):not(:has(> :first-child .date-field)) {
+    grid-template-columns: 1fr 1.25fr;
+  }
+
+  .sheet__body .date-field {
+    gap: 4px;
+  }
+
+  .sheet__body .input--date {
+    padding-inline: 5px;
+    letter-spacing: 0;
+  }
+
+  .sheet__body .date-field__picker {
+    width: 40px;
+  }
+}
+
 @media (min-width: 640px) {
   .line-card__grid {
     grid-template-columns: repeat(4, 1fr);

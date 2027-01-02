@@ -3,7 +3,7 @@
 
 import { DIVISIONS, PURCHASE_TYPES, divisionNameAr } from '../config/divisions.js';
 import { computeDocumentTotals, isOpenInvoiceType } from '../domain/ledger.js';
-import { createLayout, canvasMeasure, DIVISION_COLOR, DOC_BLUE, DOC_TITLE, PAGE, moneyText } from './renderer.js';
+import { createLayout, canvasMeasure, approximateMeasure, fontString, DIVISION_COLOR, DOC_BLUE, DOC_TITLE, PAGE, moneyText } from './renderer.js';
 import { amountInWords } from './amount-words.js';
 import { toWesternDigits } from '../domain/money.js';
 import { chequeStatusLabelKey } from '../domain/cheques.js';
@@ -71,26 +71,46 @@ function drawHeader(layout, { profile, title, meta = '' }) {
   // No company logo set: the brand mark, never an empty grey box or the
   // product logo (3.3.19 live note). The client's own logo wins as before.
   const logo = profile.logoDataUrl || BRAND_LOGO;
-  let textWidth = contentWidth;
+  // The meta box (document title + number) owns the left 34% of the header
+  // (wide enough for title + number at 31px, narrow enough that a long
+  // business name still fits one line in what remains).
+  // Company lines are right-aligned in what remains — logo on the right,
+  // meta on the left — or a long name/address/phones line wraps across the
+  // full width and prints over the invoice number.
+  const metaWidth = meta ? contentWidth * 0.34 : 0;
+  const metaGap = meta ? 30 : 0;
+  const logoWidth = logo ? logoSize + 25 : 0;
+  const textX = page.margin + metaWidth + metaGap;
+  const textWidth = contentWidth - metaWidth - metaGap - logoWidth;
   if (logo) {
-    textWidth = contentWidth - logoSize - 25;
     layout.image(logo, { x: page.margin + contentWidth - logoSize, y: top, width: logoSize, height: logoSize });
   }
+  let metaHeight = 0;
   if (meta) {
-    layout.textAt(meta, { x: page.margin, y: top + 30, width: contentWidth * 0.4, size: 31, weight: 700, color: '#1c2833', align: 'left' });
+    metaHeight = 30 + layout.textAt(meta, { x: page.margin, y: top + 30, width: metaWidth, size: 31, weight: 700, color: '#1c2833', align: 'left' });
   }
-  const nameSize = 50;
-  layout.textAt(profile.businessName || 'المستقبل للدواجن والأعلاف', {
-    x: page.margin, y: top, width: textWidth, size: nameSize, weight: 700, color: DOC_TITLE,
+  // A long business name shrinks to fit its column on one line instead of
+  // wrapping and pushing the whole document down; short names keep 50px.
+  const businessName = profile.businessName || 'المستقبل للدواجن والأعلاف';
+  const nameWidthAt50 = approximateMeasure(businessName, fontString(700, 50));
+  const nameSize = nameWidthAt50 > textWidth
+    ? Math.max(34, Math.floor(50 * textWidth / nameWidthAt50))
+    : 50;
+  const nameHeight = layout.textAt(businessName, {
+    x: textX, y: top, width: textWidth, size: nameSize, weight: 700, color: DOC_TITLE,
   });
-  let cursor = top + 72;
+  // In the narrower column a long business name wraps: the lines below it
+  // start under the wrapped name, never over its second line.
+  let cursor = top + Math.max(72, nameHeight);
   if (profile.activity) {
-    cursor += layout.textAt(profile.activity, { x: page.margin, y: cursor, width: textWidth, size: 27, weight: 700, color: '#717d7e' });
+    cursor += layout.textAt(profile.activity, { x: textX, y: cursor, width: textWidth, size: 27, weight: 700, color: '#717d7e' });
   }
   const contact = companyLines(profile);
-  if (contact) cursor += layout.textAt(contact, { x: page.margin, y: cursor, width: textWidth, size: 25, weight: 700, color: '#717d7e' });
-  if (profile.address) cursor += layout.textAt(profile.address, { x: page.margin, y: cursor, width: textWidth, size: 25, weight: 700, color: '#717d7e' });
-  const headerHeight = Math.max(logoSize, cursor - top) + 29;
+  if (contact) cursor += layout.textAt(contact, { x: textX, y: cursor, width: textWidth, size: 25, weight: 700, color: '#717d7e' });
+  if (profile.address) cursor += layout.textAt(profile.address, { x: textX, y: cursor, width: textWidth, size: 25, weight: 700, color: '#717d7e' });
+  // A wrapped meta (long subtitle) is part of the header too: the rule
+  // must clear it, not strike through its second line.
+  const headerHeight = Math.max(logoSize, cursor - top, metaHeight) + 29;
   layout.space(headerHeight);
   layout.line({ color: DOC_BLUE, width: 6 });
   layout.space(38);
@@ -162,11 +182,15 @@ export function buildInvoicePlan({ document, party, items, settings, balance, di
   if (allocated) cards.push({ value: moneyText(allocated, digits), label: 'مسدّد بسندات' });
   const settled = [];
   if (isOpenInvoiceType(document.type) || document.type === 'saleReturn' || document.type === 'purchaseReturn') {
-    const remaining = totals.total - Math.trunc(document.paidNow || 0) - Math.trunc(allocated || 0);
+    // A displayed remaining never goes below zero: a linked return on a
+    // paid invoice is credit (named in the settled lines below), not a
+    // negative «المتبقي» on the customer's copy.
+    const remaining = Math.max(0,
+      totals.total - Math.trunc(document.paidNow || 0) - Math.trunc(allocated || 0));
     cards.push({ value: moneyText(remaining, digits), label: 'المتبقي' });
     if (returnCredit && returnCredit.linked) {
       settled.push(`مرتجعات مرتبطة بهذه الفاتورة: ${moneyText(returnCredit.linked, digits)} جنيه`);
-      settled.push(`صافي المستحق بعد المرتجعات المرتبطة: ${moneyText(remaining - returnCredit.linked, digits)} جنيه`);
+      settled.push(`صافي المستحق بعد المرتجعات المرتبطة: ${moneyText(Math.max(0, remaining - returnCredit.linked), digits)} جنيه`);
     }
     if (returnCredit && returnCredit.unallocated) {
       settled.push(`${document.type === 'purchase'

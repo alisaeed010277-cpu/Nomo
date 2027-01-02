@@ -5,6 +5,7 @@
 import { el, card, pageHeader, emptyState, listRow, button, inlineError, field, textInput } from '../components.js';
 import { t } from '../../i18n/ar.js';
 import * as api from '../../sync/api.js';
+import { ensureFreshAccess } from '../../sync/ensure-access.js';
 import { getSession } from '../../auth/session.js';
 import { openSheet, confirmSheet } from '../sheet.js';
 import { toast } from '../toast.js';
@@ -24,7 +25,7 @@ export async function render(ctx) {
 
   let response = null;
   try {
-    response = await api.listDevices(session.token);
+    response = await api.listDevices((await ensureFreshAccess(ctx.store.db)).token);
   } catch (error) {
     holder.replaceChildren();
     if (error instanceof api.SyncHttpError && error.status === 401) {
@@ -77,8 +78,7 @@ function signOutAll({ ctx }) {
     tone: 'danger',
     onConfirm: async () => {
       try {
-        const session = getSession();
-        await api.signOutAll(session.token);
+        await api.signOutAll((await ensureFreshAccess(ctx.store.db)).token);
         toast(t('sync.signOutAllDone'), { tone: 'success' });
         if (ctx.app && ctx.app.openLogin) ctx.app.openLogin('expired');
       } catch (error) {
@@ -108,8 +108,7 @@ function openRename({ ctx, device }) {
             return;
           }
           try {
-            const session = getSession();
-            await api.renameDevice(device.id, state.label.trim(), session.token);
+            await api.renameDevice(device.id, state.label.trim(), (await ensureFreshAccess(ctx.store.db)).token);
             toast(t('common.saved'), { tone: 'success' });
             sheet.close();
             ctx.rerender();
@@ -130,8 +129,7 @@ function revoke({ ctx, device }) {
     tone: 'danger',
     onConfirm: async () => {
       try {
-        const session = getSession();
-        await api.revokeDevice(device.id, session.token);
+        await api.revokeDevice(device.id, (await ensureFreshAccess(ctx.store.db)).token);
         toast(t('sync.devicesRevoked'), { tone: 'success' });
         ctx.rerender();
       } catch (error) {
@@ -148,8 +146,7 @@ function unrevoke({ ctx, device }) {
     confirmLabel: t('sync.devicesUnrevoke'),
     onConfirm: async () => {
       try {
-        const session = getSession();
-        await api.unrevokeDevice(device.id, session.token);
+        await api.unrevokeDevice(device.id, (await ensureFreshAccess(ctx.store.db)).token);
         toast(t('sync.devicesUnrevoked'), { tone: 'success' });
         ctx.rerender();
       } catch (error) {

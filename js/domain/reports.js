@@ -914,14 +914,25 @@ export function slowMovingReport({ items, documents, itemState, division, asOf, 
   ];
   const asOfTime = new Date(`${asOf}T00:00:00Z`).getTime();
   const lastSale = new Map();
+  const lastMovement = new Map();
   for (const document of documents || []) {
-    // A draft (or deleted) sale never sold anything; it must not make a
-    // never-sold item look recently sold.
-    if (document.type !== 'sale' || document.status === 'draft' || document.deletedAt) continue;
+    // A draft (or deleted) document never moved anything; it must not
+    // make a never-sold item look recently sold, or fresh stock look old.
+    if (document.status === 'draft' || document.deletedAt) continue;
     if (String(document.date || '') > String(asOf || '')) continue;
+    // Idle age runs from the last movement that says the shelf is alive:
+    // a sale, or goods entering (a purchase, a sale return coming back).
+    // Reading lastSale alone put stock bought yesterday at the top of
+    // the slow-moving report (+60) simply because it had never sold.
+    const isSale = document.type === 'sale';
+    if (!isSale && document.type !== 'purchase' && document.type !== 'saleReturn') continue;
     for (const line of document.lines || []) {
-      const current = lastSale.get(line.itemId);
-      if (!current || document.date > current) lastSale.set(line.itemId, document.date);
+      if (isSale) {
+        const current = lastSale.get(line.itemId);
+        if (!current || document.date > current) lastSale.set(line.itemId, document.date);
+      }
+      const current = lastMovement.get(line.itemId);
+      if (!current || document.date > current) lastMovement.set(line.itemId, document.date);
     }
   }
   const rows = [];
@@ -931,11 +942,19 @@ export function slowMovingReport({ items, documents, itemState, division, asOf, 
     const state = itemState.get(item.id);
     if (!state || state.qty3 <= 0) continue;
     const date = lastSale.get(item.id) || null;
-    const daysIdle = date ? Math.floor((asOfTime - new Date(`${date}T00:00:00Z`).getTime()) / DAY_MS) : null;
-    if (date && daysIdle < days) continue;
-    // Never sold: days is null (the table prints «—» beside a «—» last-sale),
-    // not a -1 the reader has to decode.
-    rows.push({ itemId: item.id, name: itemDisplayName(item), division: item.division, unit: item.baseUnit, qty3: state.qty3, lastSale: date, days: daysIdle, value: state.valuePiasters });
+    const movementDate = lastMovement.get(item.id) || null;
+    const daysIdle = movementDate
+      ? Math.floor((asOfTime - new Date(`${movementDate}T00:00:00Z`).getTime()) / DAY_MS)
+      : null;
+    if (movementDate && daysIdle < days) continue;
+    // No movement record at all (legacy stock): days is null (the table
+    // prints «—»), not a -1 the reader has to decode, and the row stays
+    // — unknown age is not proof the stock is fresh.
+    rows.push({
+      itemId: item.id, name: itemDisplayName(item), division: item.division, unit: item.baseUnit,
+      qty3: state.qty3, lastSale: date, lastMovement: movementDate, days: daysIdle,
+      value: state.valuePiasters,
+    });
   }
   rows.sort((a, b) => (b.days === null ? 999999 : b.days) - (a.days === null ? 999999 : a.days));
   const totals = emptyTotals(columns);
